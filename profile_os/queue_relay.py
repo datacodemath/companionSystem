@@ -9,6 +9,7 @@ import os
 import re
 import sqlite3
 import time
+from datetime import datetime, timezone
 from typing import Any, Callable
 from uuid import uuid4
 
@@ -64,6 +65,16 @@ WORKER_OPTIONAL_FIELDS = {
     "heartbeat": {"queued_local", "running_local"},
     "reconcile": {"job_id"},
 }
+ACTIVE_SNAPSHOT_FIELDS = {
+    "state", "worker_instance_id", "worker_pid", "worker_start_identity",
+    "heartbeat_at", "elapsed_seconds", "provider_pid", "provider_start_identity",
+    "provider_alive", "session_id", "receipt_status", "productive_progress", "telemetry",
+}
+ACTIVE_SNAPSHOT_OPTIONAL_FIELDS = {"provider_started"}
+ACTIVE_STALE_SECONDS = 0.75
+MAX_WORKER_CLOCK_SKEW_SECONDS = 60.0
+QUOTA_SOURCE = "account rate-limit snapshots expose integer usedPercent values with sparse rolling updates"
+QUOTA_SUITABILITY = "not suitable for incremental per-execution enforcement"
 
 
 class Conflict(ValueError):
@@ -117,6 +128,7 @@ def _normalize_task_request(arguments: dict[str, Any]) -> tuple[str, dict[str, A
         "companion",
         "task_kind",
         "delegation_mode",
+        "environment",
     }
     if arguments.keys() - allowed:
         raise ValueError("Unexpected queue argument")
@@ -161,6 +173,12 @@ def _normalize_task_request(arguments: dict[str, Any]) -> tuple[str, dict[str, A
         "codex_fallback_authorized": codex_fallback,
         "delegation_mode": delegation_mode,
     }
+
+    if "environment" in arguments and arguments["environment"] is not None:
+        environment = _string(arguments["environment"], 32).strip().lower()
+        if environment not in ("development", "production"):
+            raise ValueError("Invalid environment")
+        payload["environment"] = environment
 
     if "tier" in arguments and arguments["tier"] is not None:
         tier = _string(arguments["tier"], 16).strip().lower()
@@ -280,6 +298,27 @@ class QueueRelayStore:
             )
             db.execute(
                 """
+                CREATE TABLE IF NOT EXISTS relay_active_snapshots (
+                    seq INTEGER PRIMARY KEY,
+                    worker_instance_id TEXT NOT NULL,
+                    snapshot TEXT NOT NULL,
+                    heartbeat_at REAL NOT NULL,
+                    observed_at REAL NOT NULL
+                )
+                """
+            )
+            db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS relay_retired_worker_instances (
+                    seq INTEGER NOT NULL,
+                    worker_instance_id TEXT NOT NULL,
+                    retired_at REAL NOT NULL,
+                    PRIMARY KEY (seq, worker_instance_id)
+                )
+                """
+            )
+            db.execute(
+                """
                 CREATE INDEX IF NOT EXISTS relay_route_delivery
                 ON relay_requests (route, delivery, seq)
                 """
@@ -316,12 +355,16 @@ class QueueRelayStore:
         row: sqlite3.Row,
         now: float,
         *,
+        db: sqlite3.Connection,
         worker_heartbeat_at: float | None = None,
     ) -> dict[str, Any]:
         delivery = row["delivery"]
         if delivery == "leased" and row["deadline"] <= now:
             delivery = "delivery_uncertain"
         snapshot = json.loads(row["snapshot"]) if row["snapshot"] else None
+        active = self._active_snapshot(
+            db=db, seq=row["seq"], now=now, terminal=bool(row["terminal"]),
+        )
         observed = row["observed_at"]
         state = snapshot["state"] if snapshot else None
         stale = (
@@ -341,6 +384,8 @@ class QueueRelayStore:
             if key in payload
         }
         routing["queue_route"] = row["route"]
+        if payload.get("environment") is not None:
+            routing["environment"] = payload["environment"]
         return {
             "job_id": row["job_id"],
             "request_id": row["request_id"],
@@ -351,6 +396,10 @@ class QueueRelayStore:
             "requester": row["requester"],
             "executor": row["executor"],
             "snapshot": snapshot,
+            "active_snapshot": active["snapshot"] if active else None,
+            "active_observed_at": active["observed_at"] if active else None,
+            "active_stale": active["stale"] if active else None,
+            "disconnected": active["stale"] if active else None,
             "receipt": snapshot["result"] if snapshot else None,
             "observed_at": observed,
             "worker_heartbeat_at": worker_heartbeat_at,
@@ -363,6 +412,31 @@ class QueueRelayStore:
             "instructions": task,
             "routing": routing,
             "created_at": row["created_at"],
+        }
+
+    def _active_snapshot(
+        self,
+        db: sqlite3.Connection | None,
+        seq: int,
+        now: float,
+        *,
+        terminal: bool = False,
+    ) -> dict[str, Any] | None:
+        if db is None:
+            with self._transaction() as owned_db:
+                return self._active_snapshot(owned_db, seq, now, terminal=terminal)
+        row = db.execute(
+            "SELECT snapshot, observed_at FROM relay_active_snapshots WHERE seq = ?", (seq,)
+        ).fetchone()
+        if row is None:
+            return None
+        observed = float(row["observed_at"])
+        age = now - observed
+        return {
+            "snapshot": json.loads(row["snapshot"]),
+            "observed_at": observed,
+            # A wall clock rollback makes receipt age unknown, never fresh.
+            "stale": terminal or age < 0 or age >= ACTIVE_STALE_SECONDS,
         }
 
     def _route_heartbeat_at(self, db: sqlite3.Connection, route: str) -> float | None:
@@ -422,9 +496,12 @@ class QueueRelayStore:
                     row = db.execute(lookup, key).fetchone()
                 elif row["payload"] != payload_json:
                     raise Conflict("Request ID already belongs to a different task")
+                elif row["route"] != route:
+                    raise Conflict("Request ID already belongs to a different environment route")
                 return self._receipt(
                     row,
                     now,
+                    db=db,
                     worker_heartbeat_at=self._route_heartbeat_at(db, row["route"]),
                 )
 
@@ -492,7 +569,7 @@ class QueueRelayStore:
                 rows = rows[:limit]
                 now = self.clock()
                 items = [
-                    self._receipt(row, now, worker_heartbeat_at=self._route_heartbeat_at(db, row["route"]))
+                    self._receipt(row, now, db=db, worker_heartbeat_at=self._route_heartbeat_at(db, row["route"]))
                     for row in rows
                 ]
             return {
@@ -549,6 +626,7 @@ class QueueRelayStore:
                 return self._receipt(
                     row,
                     self.clock(),
+                    db=db,
                     worker_heartbeat_at=self._route_heartbeat_at(db, row["route"]),
                 )
 
@@ -567,8 +645,12 @@ class QueueRelayStore:
         _string(worker_id)
         if operation not in WORKER_FIELDS or not isinstance(payload, dict):
             raise ValueError("Invalid worker request")
-        required_keys = WORKER_FIELDS[operation] | {"version"}
-        optional_keys = WORKER_OPTIONAL_FIELDS.get(operation, set())
+        if operation == "heartbeat" and set(payload) == {"version", "bridge_id", "job_id", "snapshot"}:
+            required_keys = {"version", "bridge_id", "job_id", "snapshot"}
+            optional_keys = set()
+        else:
+            required_keys = WORKER_FIELDS[operation] | {"version"}
+            optional_keys = WORKER_OPTIONAL_FIELDS.get(operation, set())
         if (
             not (required_keys <= payload.keys() <= (required_keys | optional_keys))
             or type(payload["version"]) is not int
@@ -583,6 +665,8 @@ class QueueRelayStore:
             if operation == "uncertain":
                 return self._uncertain(db, route, payload["limit"], now)
             if operation == "heartbeat":
+                if "snapshot" in payload:
+                    return self._active_heartbeat(db, route, payload, now)
                 return self._heartbeat(db, route, worker_id, payload, now)
             bridge_id = _string(payload["bridge_id"])
             if operation == "reconcile":
@@ -611,6 +695,156 @@ class QueueRelayStore:
             else:
                 self._status(db, row, job_id, payload["snapshot"], now)
             return {"version": 1, "ok": True}
+
+    def _active_heartbeat(
+        self,
+        db: sqlite3.Connection,
+        route: str,
+        payload: dict[str, Any],
+        now: float,
+    ) -> dict[str, Any]:
+        bridge_id = _string(payload["bridge_id"])
+        job_id = payload["job_id"]
+        _worker_job_id(job_id)
+        snapshot = payload["snapshot"]
+        if not isinstance(snapshot, dict) or snapshot.keys() not in (
+            ACTIVE_SNAPSHOT_FIELDS, ACTIVE_SNAPSHOT_FIELDS | ACTIVE_SNAPSHOT_OPTIONAL_FIELDS,
+        ):
+            raise ValueError("Invalid active snapshot")
+        instance_id = snapshot["worker_instance_id"]
+        if (
+            snapshot["state"] != "running"
+            or not isinstance(instance_id, str)
+            or not instance_id.strip()
+            or len(instance_id) > 128
+            or not instance_id.isascii()
+        ):
+            raise ValueError("Invalid active snapshot")
+        worker_pid = snapshot["worker_pid"]
+        provider_pid = snapshot["provider_pid"]
+        provider_started = snapshot.get(
+            "provider_started", bool(provider_pid or snapshot.get("session_id"))
+        )
+        if type(provider_started) is not bool or not provider_started:
+            raise ValueError("Active heartbeat requires observed provider start")
+        if type(worker_pid) is not int or not 0 < worker_pid < 2**31:
+            raise ValueError("Invalid active worker PID")
+        if provider_pid is not None and (type(provider_pid) is not int or not 0 < provider_pid < 2**31):
+            raise ValueError("Invalid active provider PID")
+        for field in ("worker_start_identity", "provider_start_identity", "session_id", "receipt_status"):
+            value = snapshot[field]
+            if value is not None and (not isinstance(value, str) or len(value) > 256):
+                raise ValueError(f"Invalid active {field}")
+        if snapshot["provider_alive"] is not None and type(snapshot["provider_alive"]) is not bool:
+            raise ValueError("Invalid active provider liveness")
+        if not isinstance(snapshot["productive_progress"], str) or len(snapshot["productive_progress"]) > 64:
+            raise ValueError("Invalid productive progress")
+        elapsed = snapshot["elapsed_seconds"]
+        if type(elapsed) not in (int, float) or not math.isfinite(elapsed) or elapsed < 0:
+            raise ValueError("Invalid active elapsed time")
+        timestamp = snapshot["heartbeat_at"]
+        if not isinstance(timestamp, str) or not 1 <= len(timestamp) <= 64:
+            raise ValueError("Invalid active heartbeat timestamp")
+        try:
+            parsed_timestamp = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+            if parsed_timestamp.tzinfo is None:
+                raise ValueError
+            heartbeat_at = parsed_timestamp.astimezone(timezone.utc).timestamp()
+        except (ValueError, OverflowError):
+            raise ValueError("Invalid active heartbeat timestamp") from None
+        if not math.isfinite(heartbeat_at) or abs(now - heartbeat_at) > MAX_WORKER_CLOCK_SKEW_SECONDS:
+            raise ValueError("Active heartbeat clock skew exceeds limit")
+        telemetry = snapshot["telemetry"]
+        quota = telemetry.get("quota") if isinstance(telemetry, dict) else None
+        observed_at = telemetry.get("observed_at") if isinstance(telemetry, dict) else None
+        observed_at_valid = observed_at is None
+        if isinstance(observed_at, str) and len(observed_at) <= 64:
+            try:
+                parsed_observed_at = datetime.fromisoformat(observed_at.replace("Z", "+00:00"))
+                observed_at_valid = parsed_observed_at.tzinfo is not None
+            except (ValueError, OverflowError):
+                observed_at_valid = False
+        if (
+            not isinstance(telemetry, dict)
+            or telemetry.keys() != {"quota", "freshness", "observed_at", "age_seconds", "missing_is_zero"}
+            or (quota is not None and not isinstance(quota, dict))
+            or telemetry["freshness"] not in {"unavailable", "unknown", "fresh", "stale"}
+            or not observed_at_valid
+            or (telemetry["age_seconds"] is not None and (
+                type(telemetry["age_seconds"]) not in (int, float)
+                or not math.isfinite(telemetry["age_seconds"]) or telemetry["age_seconds"] < 0
+            ))
+            or type(telemetry["missing_is_zero"]) is not bool
+        ):
+            raise ValueError("Invalid active telemetry")
+        # Rebuild from the allowlist before JSON encoding. The quota contract is
+        # intentionally limited to the static not-integrated metadata shape.
+        snapshot = dict(snapshot)
+        telemetry = dict(telemetry)
+        if quota is not None:
+            # Unknown quota payloads are discarded and replaced with the
+            # server's canonical unsupported-data record. Never echo caller
+            # strings, even under otherwise allowlisted-looking keys.
+            telemetry["quota"] = {
+                "status": "not_integrated", "consumption": None,
+                "missing_is_zero": False, "source_capability": QUOTA_SOURCE,
+                "suitability": QUOTA_SUITABILITY,
+            }
+            telemetry["freshness"] = "unavailable"
+            telemetry["observed_at"] = None
+            telemetry["age_seconds"] = None
+            telemetry["missing_is_zero"] = False
+        snapshot["telemetry"] = telemetry
+        encoded = _json(snapshot)
+
+        row = db.execute(
+            "SELECT * FROM relay_requests WHERE route = ? AND bridge_id = ?", (route, bridge_id)
+        ).fetchone()
+        if row is None:
+            raise LookupError("Binding was not found")
+        if row["delivery"] != "delivered" or row["worker_job_id"] != job_id:
+            raise Conflict("Local job binding mismatch")
+        if row["terminal"]:
+            raise Conflict("Terminal snapshot already recorded")
+        if db.execute(
+            "SELECT 1 FROM relay_retired_worker_instances WHERE seq = ? AND worker_instance_id = ?",
+            (row["seq"], instance_id),
+        ).fetchone():
+            raise Conflict("Worker instance has been replaced")
+        prior = db.execute(
+            "SELECT * FROM relay_active_snapshots WHERE seq = ?", (row["seq"],)
+        ).fetchone()
+        if prior is not None:
+            previous_timestamp = float(prior["heartbeat_at"])
+            if prior["worker_instance_id"] == instance_id:
+                if heartbeat_at <= previous_timestamp:
+                    # Equal timestamps are retries/replays. They may receive an
+                    # idempotent acknowledgement, but never refresh receipt age
+                    # or replace the previously accepted snapshot body.
+                    return {"version": 1, "ok": True, "ignored": True}
+            else:
+                if heartbeat_at <= previous_timestamp:
+                    raise Conflict("Replacement worker heartbeat is not newer")
+                prior_age = now - float(prior["observed_at"])
+                if 0 <= prior_age < ACTIVE_STALE_SECONDS:
+                    raise Conflict("Current worker instance is still fresh")
+                db.execute(
+                    "INSERT OR IGNORE INTO relay_retired_worker_instances (seq, worker_instance_id, retired_at) VALUES (?, ?, ?)",
+                    (row["seq"], prior["worker_instance_id"], now),
+                )
+        db.execute(
+            """
+            INSERT INTO relay_active_snapshots (seq, worker_instance_id, snapshot, heartbeat_at, observed_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(seq) DO UPDATE SET
+                worker_instance_id = excluded.worker_instance_id,
+                snapshot = excluded.snapshot,
+                heartbeat_at = excluded.heartbeat_at,
+                observed_at = excluded.observed_at
+            """,
+            (row["seq"], instance_id, encoded, heartbeat_at, now),
+        )
+        return {"version": 1, "ok": True}
 
     def _heartbeat(
         self,
@@ -678,6 +912,7 @@ class QueueRelayStore:
                     "lease_id": lease_id,
                     "deadline": deadline,
                     "request": json.loads(row["payload"]),
+                    "route": route,
                 }
             )
         bindings = db.execute(

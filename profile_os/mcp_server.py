@@ -1008,6 +1008,11 @@ QUEUE_MCP_TOOLS = [
                 "default": "queue_only",
                 "description": "Delegation mode; only queue_only is supported.",
             },
+            "environment": {
+                "type": "string",
+                "enum": ["development", "production"],
+                "description": "Optional explicit worker environment. Requires this authenticated caller to be scoped to the configured environment route. Omit to preserve the legacy yoga-primary default.",
+            },
         },
         ["request_id", "task"],
     ),
@@ -1061,12 +1066,28 @@ QUEUE_MCP_TOOLS = [
 QUEUE_MCP_TOOL_NAMES = {tool["name"] for tool in QUEUE_MCP_TOOLS}
 
 
-def _advertised_tools(*, include_queue_tools: bool = False) -> list[dict[str, Any]]:
+def _advertised_tools(
+    *, include_queue_tools: bool = False,
+    environment_choices: list[str] | None = None,
+) -> list[dict[str, Any]]:
     # ChatGPT's connector setup rejects the full tool list when it cannot
     # validate an output schema.  Keep discovery reliably available by
     # default; operators with a host that supports output schemas can opt in
     # with MCP_OMIT_OUTPUT_SCHEMAS=0.
     tools = MCP_TOOLS + QUEUE_MCP_TOOLS if include_queue_tools else MCP_TOOLS
+    if include_queue_tools and environment_choices is not None:
+        tools = [dict(tool) for tool in tools]
+        queue_tool = next(tool for tool in tools if tool["name"] == "queue_task")
+        schema = dict(queue_tool["inputSchema"])
+        properties = dict(schema["properties"])
+        if environment_choices:
+            environment = dict(properties["environment"])
+            environment["enum"] = list(environment_choices)
+            properties["environment"] = environment
+        else:
+            properties.pop("environment", None)
+        schema["properties"] = properties
+        queue_tool["inputSchema"] = schema
     if os.environ.get("MCP_OMIT_OUTPUT_SCHEMAS", "1") == "0":
         return tools
     return [{k: v for k, v in tool.items() if k != "outputSchema"} for tool in tools]
@@ -1078,6 +1099,7 @@ class QueueCallerBinding:
     owner: str
     route: str
     label: str = ""
+    routes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1094,6 +1116,7 @@ class AuthenticatedCaller:
     session_id: str | None = None
     queue_authorized: bool = False
     queue_route: str | None = None
+    queue_routes: tuple[str, ...] = ()
 
 
 def _parse_queue_callers_env(raw: str | None) -> list[QueueCallerBinding]:
@@ -1110,9 +1133,16 @@ def _parse_queue_callers_env(raw: str | None) -> list[QueueCallerBinding]:
         owner = str(item.get("owner") or "")
         route = str(item.get("route") or "")
         label = str(item.get("label") or "")
-        if not token or not owner or not route:
+        raw_routes = item.get("routes", [])
+        if not isinstance(raw_routes, list) or any(
+            not isinstance(value, str) or not value or value != value.strip() or len(value) > 128
+            for value in raw_routes
+        ):
+            raise ValueError("Queue caller routes must be an array of non-empty route names")
+        routes = tuple(dict.fromkeys((route, *raw_routes)))
+        if not token or not owner or not route or route != route.strip() or len(route) > 128:
             raise ValueError("Queue caller entry requires non-empty token, owner, and route")
-        bindings.append(QueueCallerBinding(token=token, owner=owner, route=route, label=label))
+        bindings.append(QueueCallerBinding(token=token, owner=owner, route=route, label=label, routes=routes))
     return bindings
 
 
@@ -1171,9 +1201,12 @@ class MCPSettings:
     # Authenticated Queue API configuration (fail-closed by default).
     queue_db_path: str | None = None
     queue_default_route: str | None = None
+    queue_environment_routes: dict[str, str] = field(default_factory=dict)
     queue_oauth_owner: str | None = None
     queue_oauth_allowed_clients: list[str] = field(default_factory=list)
+    queue_oauth_allowed_routes: list[str] = field(default_factory=list)
     queue_connector_owner: str | None = None
+    queue_connector_allowed_routes: list[str] = field(default_factory=list)
     queue_callers: list[QueueCallerBinding] = field(default_factory=list)
     queue_workers: list[QueueWorkerBinding] = field(default_factory=list)
     queue_lease_seconds: float = 60.0
@@ -1192,6 +1225,14 @@ class MCPSettings:
         if not redirect_hosts:
             redirect_hosts = ["claude.ai", "*.claude.ai", "127.0.0.1", "localhost"]
         queue_default_route = os.environ.get("MCP_QUEUE_DEFAULT_ROUTE") or None
+        environment_routes_raw = os.environ.get("MCP_QUEUE_ENVIRONMENT_ROUTES_JSON")
+        environment_routes = json.loads(environment_routes_raw) if environment_routes_raw else {}
+        if (not isinstance(environment_routes, dict)
+                or any(key not in ("development", "production") or not isinstance(value, str)
+                       or not value or value != value.strip() or len(value) > 128
+                       for key, value in environment_routes.items())
+                or len(set(environment_routes.values())) != len(environment_routes)):
+            raise ValueError("MCP_QUEUE_ENVIRONMENT_ROUTES_JSON must map development/production to route names")
         queue_lease_raw = os.environ.get("MCP_QUEUE_LEASE_SECONDS")
         queue_stale_raw = os.environ.get("MCP_QUEUE_STALE_SECONDS")
         queue_rate_raw = os.environ.get("MCP_QUEUE_WORKER_RATE_LIMIT_PER_MINUTE")
@@ -1222,11 +1263,18 @@ class MCPSettings:
             oauth_allowed_redirect_hosts=redirect_hosts,
             queue_db_path=os.environ.get("MCP_QUEUE_DB_PATH") or None,
             queue_default_route=queue_default_route,
+            queue_environment_routes=environment_routes,
             queue_oauth_owner=os.environ.get("MCP_QUEUE_OAUTH_OWNER") or None,
             queue_oauth_allowed_clients=_split_csv(
                 os.environ.get("MCP_QUEUE_OAUTH_ALLOWED_CLIENTS")
             ),
+            queue_oauth_allowed_routes=_split_csv(
+                os.environ.get("MCP_QUEUE_OAUTH_ALLOWED_ROUTES")
+            ),
             queue_connector_owner=os.environ.get("MCP_QUEUE_CONNECTOR_OWNER") or None,
+            queue_connector_allowed_routes=_split_csv(
+                os.environ.get("MCP_QUEUE_CONNECTOR_ALLOWED_ROUTES")
+            ),
             queue_callers=_parse_queue_callers_env(os.environ.get("MCP_QUEUE_CALLERS_JSON")),
             queue_workers=_parse_queue_workers_env(
                 os.environ.get("MCP_QUEUE_WORKERS_JSON"),
@@ -2040,6 +2088,27 @@ def _match_worker(settings: MCPSettings, token: str) -> QueueWorkerBinding | Non
     return matched
 
 
+def _select_queue_route(
+    settings: MCPSettings,
+    caller: AuthenticatedCaller,
+    tool_name: str,
+    arguments: dict[str, Any],
+) -> str:
+    """Resolve the authenticated default or explicitly authorized environment route."""
+    if not caller.queue_authorized or not caller.queue_route:
+        raise PermissionError("caller is not authorized for queue access")
+    selected_route = caller.queue_route
+    if tool_name == "queue_task" and arguments.get("environment") is not None:
+        environment = arguments.get("environment")
+        if not isinstance(environment, str):
+            raise PermissionError("invalid environment route")
+        selected_route = settings.queue_environment_routes.get(environment)
+        if (not selected_route or selected_route not in caller.queue_routes
+                or not any(worker.route == selected_route for worker in settings.queue_workers)):
+            raise PermissionError("caller is not authorized for the selected environment route")
+    return selected_route
+
+
 def _match_queue_caller(settings: MCPSettings, token: str) -> tuple[int, QueueCallerBinding] | None:
     matched: tuple[int, QueueCallerBinding] | None = None
     for idx, caller in enumerate(settings.queue_callers):
@@ -2090,16 +2159,22 @@ def _authenticate_mcp_caller(
             session_id=binding.label or f"caller:{idx}",
             queue_authorized=True,
             queue_route=binding.route,
+            queue_routes=binding.routes or (binding.route,),
         )
     connector_idx = _match_connector_token(settings, token)
     if connector_idx is not None:
         queue_ok = bool(settings.queue_connector_owner and settings.queue_default_route)
+        connector_routes = (
+            tuple(dict.fromkeys((settings.queue_default_route, *settings.queue_connector_allowed_routes)))
+            if queue_ok and settings.queue_default_route else ()
+        )
         return None, AuthenticatedCaller(
             principal_id=settings.queue_connector_owner or "connector",
             auth_method="connector_token",
             session_id=f"connector:{connector_idx}",
             queue_authorized=queue_ok,
             queue_route=settings.queue_default_route if queue_ok else None,
+            queue_routes=connector_routes,
         )
     oauth_payload = _validate_oauth_token(settings, request, token)
     if oauth_payload is not None:
@@ -2113,12 +2188,17 @@ def _authenticate_mcp_caller(
             and settings.queue_default_route
             and client_allowed
         )
+        oauth_routes = (
+            tuple(dict.fromkeys((settings.queue_default_route, *settings.queue_oauth_allowed_routes)))
+            if queue_ok and settings.queue_default_route else ()
+        )
         return None, AuthenticatedCaller(
             principal_id=settings.queue_oauth_owner or f"client:{client_id}",
             auth_method="oauth",
             session_id=client_id or None,
             queue_authorized=queue_ok,
             queue_route=settings.queue_default_route if queue_ok else None,
+            queue_routes=oauth_routes,
         )
     LOGGER.warning("mcp 401: bearer token rejected (%s %s)",
                    request.method, request.url.path)
@@ -2212,6 +2292,7 @@ def _handle_rpc(
     request_id = message.get("id")
     method = message.get("method")
     params = message.get("params") or {}
+    settings: MCPSettings = app.state.settings
     verified_caller = caller or AuthenticatedCaller(
         principal_id="anonymous",
         auth_method="unauthenticated",
@@ -2254,9 +2335,18 @@ def _handle_rpc(
             and verified_caller.queue_authorized
             and verified_caller.queue_route
         )
+        allowed_environment_choices = [
+            environment
+            for environment, route in settings.queue_environment_routes.items()
+            if route in verified_caller.queue_routes
+            and any(worker.route == route for worker in settings.queue_workers)
+        ]
         return _rpc_result(
             request_id,
-            {"tools": _advertised_tools(include_queue_tools=include_queue)},
+            {"tools": _advertised_tools(
+                include_queue_tools=include_queue,
+                environment_choices=allowed_environment_choices,
+            )},
         )
 
     if method == "tools/call":
@@ -2287,9 +2377,17 @@ def _handle_rpc(
                     _tool_error("caller is not authorized for queue access", 403),
                 )
             try:
+                try:
+                    selected_route = _select_queue_route(settings, verified_caller, name, arguments)
+                except PermissionError as exc:
+                    LOGGER.warning(
+                        "mcp_queue_call name=%s principal=%s session=%s outcome=route_forbidden",
+                        name, verified_caller.principal_id, verified_caller.session_id or "-",
+                    )
+                    return _rpc_result(request_id, _tool_error(str(exc), 403))
                 value = queue_store.principal(
                     verified_caller.principal_id,
-                    verified_caller.queue_route,
+                    selected_route,
                     name,
                     arguments,
                 )
@@ -2302,10 +2400,12 @@ def _handle_rpc(
                     )
                 else:
                     LOGGER.info(
-                        "mcp_queue_call name=%s principal=%s session=%s job_id=%s request_id=%s delivery_state=%s state=%s outcome=ok elapsed_ms=%s",
+                        "mcp_queue_call name=%s principal=%s session=%s route=%s environment=%s job_id=%s request_id=%s delivery_state=%s state=%s outcome=ok elapsed_ms=%s",
                         name,
                         verified_caller.principal_id,
                         verified_caller.session_id or "-",
+                        selected_route,
+                        arguments.get("environment") or "default",
                         value["job_id"],
                         value["request_id"],
                         value["delivery_state"],
