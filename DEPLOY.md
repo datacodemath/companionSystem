@@ -1,5 +1,9 @@
 # Deploy runbook: rumbo.datacodemath.com
 
+> **Historical Compose record.** Use the [VPS deployment runbook](ops/vps/DEPLOYMENT_RUNBOOK.md)
+> for the current rootless Podman and Quadlet deployment. The commands below describe
+> the pre-cutover Docker Compose deployment.
+
 ## Current pinned release — 2026-11-21
 
 Backend: `profile-os-backend:closeout-search-20261114`; MCP:

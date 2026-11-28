@@ -1,0 +1,12 @@
+{
+  "services": {
+    "companions-canary": {
+      "allowed_repo": "ghcr.io/andresmejiaro/companions-platform",
+      "socket_path": "/run/platform-services/companions-canary/deploy.sock"
+    },
+    "companions": {
+      "allowed_repo": "ghcr.io/andresmejiaro/companions-platform",
+      "socket_path": "/run/platform-services/companions/deploy.sock"
+    }
+  }
+}

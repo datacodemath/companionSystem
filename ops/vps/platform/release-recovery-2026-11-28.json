@@ -1,0 +1,73 @@
+{
+  "application_repository": "https://github.com/datacodemath/companionSystem",
+  "candidate": {
+    "archive_sha256": "e005d1b401824fc36f46ae65e6db418cbbe7ddd0d6f98b0938a0ff677ef8a1cb",
+    "base_image_id": "sha256:e6221b98066f85f8bcac6edcdede6ad8218bcc6c0eee176d8402a43efe0dde8f",
+    "base_local_manifest": "sha256:a495caaecc731d581166b80786257e26a6c9a9d97377802b52809a4864c493cf",
+    "base_registry_digest_historical": "sha256:5ec7f8cb5e011d1d2f8772eca1a0300ea8dea95a1033748fbd55c151d204554b",
+    "documented_patch_base": "22141f48b51b6421f28445b284fffae3e9da5795",
+    "git_ref": "refs/heads/recovery/staging-canary-2026-11-28",
+    "image_id": "sha256:9903047a4582770adbb7d5da21d7f065c4aa44a798bff331778f4cdc39e4b478",
+    "live_release_id": null,
+    "local_manifest_digest": "sha256:286544ececdefdc3b14ed452b01a804267caf9d0fa5805b4711ddad4997a9d9e",
+    "parent_revision": "0a6a6130d4d45ed448173486a5ba61d1d79300ff",
+    "patch_sha256": "069b6d8f947991e22c9cf7e4b7638f2d081ad42b18ae117e22205f3dc5be6836",
+    "platform": "linux/amd64",
+    "registry_manifest_digest": null,
+    "source_revision": "33abea9727776b55c52e6f3300d06f0bc22074e7",
+    "target_service": "companions-canary",
+    "tests": {
+      "asgi_mcp_routing_exercise": "passed",
+      "container_runtime_smoke": "pending",
+      "focused_application_tests_passed": 13,
+      "focused_tests_used_app_extracted_from_archive": true,
+      "platform_unit_tests_passed": 8,
+      "testclient_startup": "timed_out_in_sandbox"
+    }
+  },
+  "historical_build": {
+    "build_context_paths": [
+      "Dockerfile",
+      "requirements.txt",
+      "profile_os",
+      "life_mcp"
+    ],
+    "builder": "Yoga",
+    "current_runtime_verified": false,
+    "execution_record": {
+      "build_call": "call_c803a480ec98406d805cd0784d39ff81",
+      "push_call": "call_1f994735a7dc4a5a94616d100ed49609",
+      "session_id": "01a2052d-c4bc-7372-b0be-29777f25d79b"
+    },
+    "format": "oci",
+    "git_ref": "refs/heads/recovery/production-0a6a613",
+    "image": "ghcr.io/andresmejiaro/companions-platform@sha256:5ec7f8cb5e011d1d2f8772eca1a0300ea8dea95a1033748fbd55c151d204554b",
+    "image_id": "sha256:e6221b98066f85f8bcac6edcdede6ad8218bcc6c0eee176d8402a43efe0dde8f",
+    "platform": "linux/amd64",
+    "python_base_amd64_manifest": "sha256:05a994d2344eb364cc186910f4fc8786a38215f39f00d0acc25bff33a08f4177",
+    "receipts": [
+      {
+        "release_id": "rel-1795383913-8fc7d13c9484",
+        "service": "companions-canary",
+        "status": "promoted",
+        "timestamp": "2026-11-22T21:45:13Z"
+      },
+      {
+        "release_id": "rel-1795383957-c212a7f10fa3",
+        "service": "companions",
+        "status": "failed_canary",
+        "timestamp": "2026-11-22T21:45:57Z"
+      },
+      {
+        "release_id": "rel-1795384022-cc434a682354",
+        "service": "companions",
+        "status": "promoted",
+        "timestamp": "2026-11-22T21:47:02Z"
+      }
+    ],
+    "source_revision": "0a6a6130d4d45ed448173486a5ba61d1d79300ff",
+    "source_tree": "749495d79bc7e00b89a87a6d9cd0ca6f1545fccb",
+    "yoga_local_manifest": "sha256:a495caaecc731d581166b80786257e26a6c9a9d97377802b52809a4864c493cf"
+  },
+  "schema_version": 1
+}

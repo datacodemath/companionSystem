@@ -1,0 +1,14 @@
+[Unit]
+Description=Unprivileged rootless Podman deployer for companions
+After=default.target
+
+[Service]
+Type=simple
+Environment=PLATFORM_SERVICE_POLICY=/etc/platform/services/companions/policy.json
+ExecStart=/usr/bin/python3 /usr/local/libexec/platform/service_deployer.py
+Restart=always
+RestartSec=2
+UMask=0007
+
+[Install]
+WantedBy=default.target

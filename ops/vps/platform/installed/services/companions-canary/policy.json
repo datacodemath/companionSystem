@@ -1,0 +1,17 @@
+{
+  "service": "companions-canary",
+  "allowed_repo": "ghcr.io/andresmejiaro/companions-platform",
+  "socket_path": "/run/platform-services/companions-canary/deploy.sock",
+  "state_file": "/var/lib/platform/companions-canary/state/current-release.json",
+  "authfile": "/etc/platform/services/companions-canary/registry-auth.json",
+  "secrets_env_file": "/etc/platform/services/companions-canary/secrets.env",
+  "identity_file": "/etc/platform/services/companions-canary/identity.md",
+  "active_tag": "localhost/platform-companions-canary:active",
+  "backend_unit": "companions-canary-backend.service",
+  "mcp_unit": "companions-canary-mcp.service",
+  "canary_backend_port": 18100,
+  "canary_mcp_port": 18180,
+  "live_health_url": "https://rumbo.datacodemath.com/_canary/companions/health",
+  "live_mcp_url": "https://rumbo.datacodemath.com/_canary/companions/mcp",
+  "startup_timeout_seconds": 45
+}

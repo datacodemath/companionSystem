@@ -1,0 +1,36 @@
+[Unit]
+Description=Companions Canary Backend (rootless Podman Quadlet)
+After=network-online.target
+
+[Container]
+Image=localhost/platform-companions-canary:active
+ContainerName=companions-canary-backend
+Network=companions-canary.network
+UserNS=keep-id
+ReadOnly=true
+Tmpfs=/tmp:rw,noexec,nosuid,size=64m
+DropCapability=ALL
+NoNewPrivileges=true
+PidsLimit=128
+PodmanArgs=--memory=512m --cpus=1.0
+EnvironmentFile=/etc/platform/services/companions-canary/secrets.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PROFILE_OS_DATA_DIR=/app/data
+Environment=PROFILE_OS_AUTH_ENABLED=1
+Environment=PROFILE_OS_READ_ONLY=0
+Environment=PROFILE_OS_SEED_DEMO_PROFILES=1
+Environment=PROFILE_OS_MCP_BACKEND_PROFILES=*
+Environment=PROFILE_OS_IDENTITY_FILE=/app/identity.md
+Volume=/var/lib/platform/companions-canary/data:/app/data:rw
+Volume=/etc/platform/services/companions-canary/identity.md:/app/identity.md:ro
+PublishPort=127.0.0.1:18000:8000
+Exec=/bin/sh -c 'python -m profile_os.bootstrap_bridge --data-dir /app/data --secret "$PROFILE_OS_MCP_BACKEND_BEARER" --profiles "*" && uvicorn profile_os.api:app --host 0.0.0.0 --port 8000'
+HealthCmd=python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).read()"
+HealthInterval=10s
+HealthTimeout=3s
+HealthRetries=6
+
+[Service]
+Restart=on-failure
+RestartSec=3
+TimeoutStartSec=90

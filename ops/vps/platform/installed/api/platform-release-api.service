@@ -1,0 +1,28 @@
+[Unit]
+Description=Locked Image-Only Platform Release API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=platform-api
+Group=platform-api
+EnvironmentFile=/etc/platform/api/api.env
+ExecStart=/usr/bin/python3 /usr/local/libexec/platform/platform_api.py
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryMax=128M
+TasksMax=64
+ReadWritePaths=/var/lib/platform/receipts
+
+[Install]
+WantedBy=multi-user.target

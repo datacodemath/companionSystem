@@ -1,0 +1,5 @@
+[Unit]
+Description=Isolated rootless Podman network for companions-canary
+
+[Network]
+NetworkName=companions-canary-net

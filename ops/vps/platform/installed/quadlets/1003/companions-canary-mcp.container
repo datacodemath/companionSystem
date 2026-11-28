@@ -1,0 +1,38 @@
+[Unit]
+Description=Companions Canary MCP (rootless Podman Quadlet)
+After=companions-canary-backend.service
+Requires=companions-canary-backend.service
+
+[Container]
+Image=localhost/platform-companions-canary:active
+ContainerName=companions-canary-mcp
+Network=companions-canary.network
+UserNS=keep-id
+ReadOnly=true
+Tmpfs=/tmp:rw,noexec,nosuid,size=64m
+DropCapability=ALL
+NoNewPrivileges=true
+PidsLimit=128
+PodmanArgs=--memory=512m --cpus=1.0
+EnvironmentFile=/etc/platform/services/companions-canary/secrets.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PROFILE_OS_BRIDGE_BASE_URL=http://companions-canary-backend:8000
+Environment=MCP_PUBLIC_BASE_URL=https://rumbo.datacodemath.com/_canary/companions
+Environment=MCP_ALLOWED_ORIGINS=https://claude.ai,https://*.claude.ai
+Environment=MCP_OAUTH_ALLOWED_REDIRECT_HOSTS=claude.ai,*.claude.ai
+Environment=MCP_AUTH_REQUIRED=1
+Environment=MCP_OMIT_OUTPUT_SCHEMAS=1
+Environment=MCP_OAUTH_STATE_FILE=/app/oauth-state/clients.json
+Environment=MCP_CLOSEOUT_CODE_STATE_FILE=/app/oauth-state/closeout-codes.sqlite3
+Volume=/var/lib/platform/companions-canary/oauth-state:/app/oauth-state:rw
+PublishPort=127.0.0.1:18080:8080
+Exec=uvicorn profile_os.mcp_server:app --host 0.0.0.0 --port 8080
+HealthCmd=python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2).read()"
+HealthInterval=10s
+HealthTimeout=3s
+HealthRetries=6
+
+[Service]
+Restart=on-failure
+RestartSec=3
+TimeoutStartSec=90

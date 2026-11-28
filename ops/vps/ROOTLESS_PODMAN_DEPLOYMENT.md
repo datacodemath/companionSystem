@@ -1,5 +1,8 @@
 # Companions rootless Podman deployment runbook
 
+> This November 22 inventory is historical. Use the [VPS deployment runbook](DEPLOYMENT_RUNBOOK.md)
+> for image builds, the release API, current inspection commands and rollback.
+
 **Captured:** 2026-11-22. **Status:** operational guide based on a read-only VPS process inventory, repository documentation, and a verified rootless Podman account test. This is **not** proof of all production deployment details. Do not treat commands here as authorization for a live cutover.
 
 ## Where Companions is deployed

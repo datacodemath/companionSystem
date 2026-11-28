@@ -1,0 +1,5 @@
+[Unit]
+Description=Isolated rootless Podman network for companions
+
+[Network]
+NetworkName=companions-net
