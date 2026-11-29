@@ -34,6 +34,7 @@ from starlette.concurrency import run_in_threadpool
 from pydantic import ValidationError
 from .invocation import InvocationOptions, input_properties
 from .bridge import ToolBridge, ToolBridgeError
+from .staging_queue import StagingQueue
 from .queue_relay import (
     COMPANION_PATTERN as QUEUE_COMPANION_PATTERN,
     Conflict as QueueConflict,
@@ -2486,6 +2487,7 @@ def create_mcp_app(
     _validate_queue_credentials(settings)
     app = FastAPI(title="Profile OS Remote MCP", version=SERVER_VERSION)
     app.state.settings = settings
+    app.state.staging_queue = StagingQueue.from_env()
     app.state.oauth = oauth_state or OAuthState(
         state_file=os.environ.get("MCP_OAUTH_STATE_FILE"))
     closeout_state_file = settings.closeout_code_state_file or os.path.join(
@@ -2917,7 +2919,13 @@ def create_mcp_app(
         if "method" not in message:
             return Response(status_code=202, headers=headers)
 
-        response = _handle_rpc(message, app, caller)
+        staging = app.state.staging_queue
+        if staging is not None and message.get("method") in {"tools/list", "tools/call"}:
+            response = await run_in_threadpool(
+                staging.dispatch, message, caller, lambda: _handle_rpc(message, app, caller),
+            )
+        else:
+            response = _handle_rpc(message, app, caller)
         if initializing:
             headers["MCP-Protocol-Version"] = response["result"]["protocolVersion"]
         # Handshake diagnostics only: never log tokens, params, tool arguments,

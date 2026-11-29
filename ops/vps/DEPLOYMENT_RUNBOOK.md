@@ -1,6 +1,50 @@
 # Companions VPS deployment runbook
 
-2026-11-28 · Limo · Canonical operator guide for the image release API, rootless Podman and Quadlets. The Git location is `ops/vps/DEPLOYMENT_RUNBOOK.md` in `datacodemath/companionSystem`. The introductory banners in `DEPLOY.md` and `ops/vps/ROOTLESS_PODMAN_DEPLOYMENT.md` identify those older guides as historical.
+2026-11-29 · Limo · Canonical operator guide for the image release API, rootless Podman and Quadlets. The Git location is `ops/vps/DEPLOYMENT_RUNBOOK.md` in `datacodemath/companionSystem`. The introductory banners in `DEPLOY.md` and `ops/vps/ROOTLESS_PODMAN_DEPLOYMENT.md` identify those older guides as historical.
+
+## Single Companions connection
+
+The owner decision in the shared-shelf file `autonomy-single-companions-connection-decision-2026-11-29.md` requires exactly one client-facing connection. The existing **Companions** connector always uses `https://rumbo.datacodemath.com/mcp`. The production MCP process owns authentication, the canonical OAuth issuer and audience, registered clients, companion hydration, and ordinary tool routing. Staging uses its own backend, MCP process, queue database, worker credential, and worker. The separate Companions Canary ChatGPT enrollment instructions are superseded.
+
+Only the verified existing ChatGPT OAuth client, authenticated as the configured production queue owner, can select staging. All other production tools and ordinary queue requests continue through the production path. Deployment mode `production` closes staging submission, and mode `development` enables it for that client. The same `queue_task` tool accepts an explicit `environment=development` with a stable `request_id` beginning with `development:`. The prefix also selects development when ChatGPT is using an older cached schema. A disabled or unauthorized development request fails closed before reaching the production queue.
+
+The production MCP forwards staged queue calls over a host-only Unix socket to the existing canary MCP, using a dedicated queue-owner credential bound to `yoga-staging`. Production OAuth tokens never cross that boundary. Keep the socket and mode directory mounts read-only in the production MCP container. Keep the two queue files and worker bindings separate. The single `get_task` tool can retrieve staging receipts by qualified request ID or public job ID, including after staging submission is closed. Use public job IDs across environments. `list_jobs` continues to list production jobs.
+
+### Switch, verify, and roll back
+
+Use the authorized VPS maintenance session and [single_companions_connection.py](platform/single_companions_connection.py) from this revision. For a fresh installation from the recovered Git checkout, run the script's `package` command on Yoga. Write its output to a file and run that payload on the VPS with `install <existing-chatgpt-oauth-client-id>`. The installer verifies the pinned production source, registered ChatGPT client, reserved prefix, and fresh staging heartbeat. It starts in `production` mode. The initial installation uses a small source overlay on the existing production MCP image and retains root-only backups in `/etc/platform/services/companions/single-connection-backup`. Production backend and image identity stay in place. When releasing a future production image that integrates these source changes, retire the two source-file overlay mounts as part of that release and retain the IPC, control mount, and protected environment configuration.
+
+```sh
+python3 single_companions_connection.py status
+python3 single_companions_connection.py development
+journalctl -t companions-stage-switch --since '1 hour ago'
+python3 single_companions_connection.py production
+```
+
+1. Confirm public `/health`, the production OAuth challenge at `/mcp`, hydration through the existing plugin, and a recent staging worker heartbeat. `status` also probes private staging discovery from the production MCP container.
+2. Open the development gate and record its journal event. Create a new ChatGPT conversation with the existing **Companions** plugin. Call `queue_task` with a unique prefixed request ID, `backend=codex`, `model=gpt-6-luna`, `tier=cheap`, and `effort=low`. Include `environment=development` when the current tool schema supports it. Use a synthetic task on the isolated staging worktree. Poll the same plugin's `get_task` using its public job ID until terminal. Check `routing.environment`, `routing.queue_route`, model, effort, and receipt.
+3. To roll back, run the `production` command. The atomic mode update needs no Caddy, service, or connector restart. Verify a new prefixed submission is denied and a prior staging receipt remains readable. Work already admitted to staging may complete. The worker remains up and production queue operations continue. Reopen after verifying worker and private-path health if development access is needed again.
+4. For an overlay fault during maintenance, close admission first. Review the protected installation backups and restore the production MCP source and environment by removing its overlay drop-in through the existing user manager. Keep the public canary MCP and OAuth paths closed. Before retiring the prefix guard, stop ChatGPT development submissions and verify clients have ceased sending prefixed requests. Reapply the guard before reopening development. Use deployment rollback only for an image failure, as described below.
+
+### Yoga staging worker
+
+Yoga runs `companions-canary-staging.service` as an enabled systemd user unit in `~/.config/systemd/user`. The unit is wanted by `default.target` and `agent` has lingering enabled, so the worker starts at boot without an interactive login. The staged unit and worker live in `artifacts/canary-development-2026-11-29` on Yoga's persistent filesystem. Keep this directory and the unit's Python environment available at boot.
+
+```sh
+loginctl show-user agent -p Linger
+systemctl --user is-enabled companions-canary-staging.service
+systemctl --user show companions-canary-staging.service -p FragmentPath -p MainPID -p Restart -p KillMode
+journalctl --user -u companions-canary-staging.service -n 40
+systemctl --user restart companions-canary-staging.service
+```
+
+The service locks staging intake and uses the staging-only relay credential and the dedicated persistent Codex login in `/home/agent/work/companions-dev-codex-home`. Keep the authentication file and relay credential file owner-only. When Codex login is unavailable, the worker pauses claims and retries the login check. Renew the dedicated login in that home if the account revokes it. The production workers use separate units, state and credentials.
+
+On SIGTERM the service stops claiming work, lets the current execution finish, and publishes completed receipts. Systemd bounds the drain at two minutes. After an abrupt stop or a lost acknowledgment, restart reconciles expired leases against durable intake, requeues only jobs that never arrived locally, and publishes terminal receipts that were unable to reach the server. A job found running after a forced stop is marked interrupted and is never automatically executed again. Local queued jobs only start after delivery is confirmed.
+
+### Refresh ChatGPT tools
+
+With the development gate open, the existing registered ChatGPT OAuth client receives one `queue_task` with an optional string `environment` and the only permitted value `development`. In ChatGPT web open the existing **Companions** plugin's details, select **Manage tools → Refresh tools**, then confirm the updated argument in a fresh conversation using that same plugin. The `development:` prefix still selects staging with a cached schema and remains required on explicit development requests. OAuth consent and client credentials stay with the existing Companions connection.
 
 ## Recovered production release
 
@@ -30,7 +74,7 @@ The original Dockerfile used `python:3.12-slim` and resolved dependencies at bui
 
 ## Installed deployment path
 
-- Caddy strips `/_platform/deploy` and forwards to the API on `127.0.0.1:18443`. Production backend and MCP use loopback ports 8000 and 8080. Canary backend and MCP use 18000 and 18080, with the MCP public base under `/_canary/companions`.
+- Caddy strips `/_platform/deploy` and forwards to the API on `127.0.0.1:18443`. Production backend and MCP use loopback ports 8000 and 8080. Canary backend and MCP use 18000 and 18080. The canary release verifier uses those loopback endpoints. The only public canary-prefixed route is the separately authenticated `/_canary/companions/queue/worker/*` transport for the remote Yoga worker.
 - `platform-release-api.service` runs as `platform-api`, reads `/etc/platform/api/{api.env,policy.json}` and writes receipts to `/var/lib/platform/receipts`.
 - `svc-companions` (UID 1004) and `svc-companions-canary` (UID 1003) each have a lingering user manager. Their root-owned Quadlets are under `/etc/containers/systemd/users/<UID>`. Each service shares one image across its backend and MCP roles. The active tag is `localhost/platform-<service>:active`.
 - The per-service deployer units use policy files under `/etc/platform/services/<service>`, sockets at `/run/platform-services/<service>/deploy.sock` and release state in `/var/lib/platform/<service>/state/current-release.json`. Socket directories use mode 2750 and group `platform-api`. Managed sockets use 0660.
@@ -79,8 +123,8 @@ The single current bearer can read and deploy either service. Keep it in an owne
 
 - Candidate application commit `33abea9727776b55c52e6f3300d06f0bc22074e7` has the exact production commit as its parent. The handoff patch SHA-256 is `069b6d8f947991e22c9cf7e4b7638f2d081ad42b18ae117e22205f3dc5be6836`. All build inputs are identical between the documented patch base `22141f48b51b6421f28445b284fffae3e9da5795` and the production parent. The port preserves the production-only documentation and tests.
 - `companions-staging-canary.oci.tar` is a single linux/amd64 image assembled from the eight verified production DiffIDs and one layer with the three changed application files. It preserves the production runtime, dependency bytes, command and environment. Its local manifest is `sha256:286544ececdefdc3b14ed452b01a804267caf9d0fa5805b4711ddad4997a9d9e`. The accompanying JSON records the archive checksum and image ID. Use the digest actually returned by the registry push for release.
-- Local acceptance covers 8 controller tests, 13 focused routing and telemetry tests, and a separate ASGI MCP exercise of authentication, discovery, default and explicit staging routes, and unauthorized route rejection. The stock TestClient startup stalled in this sandbox. A rootless Podman runtime smoke and live canary exercise remain owner-run gates.
-- The exact baseline and candidate/operations commits are in the verified Git bundle under refs `recovery/production-0a6a613` and `recovery/staging-canary-2026-11-28`. Publish both to the private application upstream from an authorized runner. The GitHub App call on Yoga had a DNS failure. Review candidate source at `33abea9` and the operational follow-up commit at the candidate branch tip.
+- The candidate was promoted to the isolated canary as `rel-1795958114-d3a2ffffb2ac` with image ID `9903047a4582770adbb7d5da21d7f065c4aa44a798bff331778f4cdc39e4b478`. This image is the current private staging relay. The production image remains `rel-1795384022-cc434a682354`.
+- The exact baseline and candidate/operations commits are in the verified Git bundle under refs `recovery/production-0a6a613` and `recovery/staging-canary-2026-11-28`. Review candidate source at `33abea9` and the operational follow-up commit at the candidate branch tip.
 
 ### Publish and verify the candidate
 
@@ -88,7 +132,7 @@ On the existing Yoga release runner, verify the archive hash using its JSON rece
 
 ### Configure and accept canary
 
-The owner prepares an equivalent isolated canary configuration. The canary MCP currently reads its `secrets.env` and inline Quadlet settings. Adding a nonsecret config file requires an explicit `EnvironmentFile` attachment, followed by user-manager daemon-reload and restart when approved. Use a persistent canary-only queue DB under the existing writable MCP mount, for example `MCP_QUEUE_DB_PATH=/app/oauth-state/canary-queue.sqlite3`. Keep the effective default route and give it a canary-only worker binding. Set `MCP_QUEUE_ENVIRONMENT_ROUTES_JSON={"development":"yoga-staging"}` and enable `MCP_QUEUE_OAUTH_ALLOWED_ROUTES=yoga-staging` or `MCP_QUEUE_CONNECTOR_ALLOWED_ROUTES=yoga-staging` only for the intended auth paths. Keep the OAuth client allowlist narrow. The server advertises an environment only when its route is authorized for the caller and a worker binding exists.
+Keep the isolated canary configuration. The canary MCP reads its `secrets.env`, protected queue environment file, and inline Quadlet settings. Adding an environment file requires an explicit `EnvironmentFile` attachment, user-manager daemon-reload, and restart. Preserve `MCP_QUEUE_DB_PATH=/app/oauth-state/canary-queue.sqlite3` and `MCP_QUEUE_ENVIRONMENT_ROUTES_JSON={"development":"yoga-staging"}`. Keep the private bridge caller and distinct worker bindings in protected canary configuration. Keep ChatGPT authorization and discovery at the production front door.
 
 Append the distinct staging worker entry (`token`, `route`, `worker_id`) to `MCP_QUEUE_WORKERS_JSON` in protected configuration. The parser expects the actual token in the process environment. Resolve the owner's secret reference during provisioning and retain existing JSON entries and the legacy single-worker token, route and ID. Use canary-specific credentials and an isolated staging test worker. Confirm the canary proxy forwards the prefixed `/queue/worker/*` endpoints. Verify the existing production worker target before any later routing change. Avoid duplicate keys across sources and confirm the connector token used by the deployer's live verifier matches the effective token.
 
@@ -105,7 +149,7 @@ jq -nc --arg service companions-canary --arg image "$IMAGE" '{service:$service,i
 jq '{release_id,status,verified_image_id,active_image,active_image_id}' "$RESPONSE"
 ```
 
-The deployer pulls by digest, verifies `RepoDigests`, runs an isolated synthetic backend/MCP pair, then retags and restarts the managed backend and MCP. Require a `promoted` receipt and both container IDs matching the receipt. Check HTTPS health, unauthenticated 401, forbidden Origin 403, MCP initialization, notification 202 and authenticated discovery. Obtain a fresh connector tool schema and verify the `development` option appears only to authorized callers. Using approved synthetic jobs, verify the omitted environment keeps the default route, explicit development claims through the staging worker and reaches a terminal receipt, and cross-route claims are rejected. Verify OAuth with the allowed client and check the execution stays within its designated protected worktree. Save the exact digest, config revision, receipt and test outcome. Production promotion requires separate owner approval after canary acceptance.
+The deployer pulls by digest, verifies `RepoDigests`, runs an isolated synthetic backend/MCP pair, then retags and restarts the managed backend and MCP. Require a `promoted` receipt and both container IDs matching the receipt. Verify loopback health, unauthenticated 401, forbidden Origin 403, MCP initialization, notification 202, and private authenticated discovery. Use the existing Companions connection for OAuth, hydration, and ChatGPT acceptance. Record the digest, configuration revision, job receipt, and verified worktree. Production image promotion requires separate owner approval after canary acceptance.
 
 ## Failure and rollback
 
@@ -116,8 +160,7 @@ The deployer pulls by digest, verifies `RepoDigests`, runs an isolated synthetic
 
 ## Owner handoff
 
-1. Publish both verified Git refs to the private upstream, then verify their remote SHAs and preserve the bundle off Yoga.
-2. Import, smoke-test and push the OCI archive on the existing authorized builder. Verify the returned GHCR digest and retain the build receipt with Git provenance. This session had no usable Podman runtime or external DNS for GitHub, GHCR or the release API.
-3. Reconcile current live IDs and receipts read-only. Apply the owner-approved canary-only configuration, promote just the verified canary digest through the existing API, and capture the functional staging and rollback evidence before considering a separately approved production change.
+1. Preserve the verified recovery refs and bundle with the build and release receipts. Reconcile live images and state before changing either release.
+2. Operate development admission using the existing Companions connection and the switch procedure above. The November 29 acceptance job `qjob_fac10d8fc977479d` reached terminal `done` on `yoga-staging` with marker `CANARY_CHATGPT_LUNA_LOW`. During rollback the same connector could retrieve that receipt while further development submissions returned 403. Reopening the gate restored the same idempotent result.
 
-Evidence for the operational inventory and staging handoff is on the shared shelf in `platform-deployment-audit-2026-11-28.md` and `vps-deployment-recovery-2026-11-28.md`. No release or live credential change was made in this recovery session.
+Evidence for the November 28 operational inventory and staging handoff is on the shared shelf in `platform-deployment-audit-2026-11-28.md` and `vps-deployment-recovery-2026-11-28.md`.

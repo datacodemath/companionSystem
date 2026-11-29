@@ -11,7 +11,7 @@
   "mcp_unit": "companions-canary-mcp.service",
   "canary_backend_port": 18100,
   "canary_mcp_port": 18180,
-  "live_health_url": "https://rumbo.datacodemath.com/_canary/companions/health",
-  "live_mcp_url": "https://rumbo.datacodemath.com/_canary/companions/mcp",
+  "live_health_url": "http://127.0.0.1:18080/health",
+  "live_mcp_url": "http://127.0.0.1:18080/mcp",
   "startup_timeout_seconds": 45
 }
