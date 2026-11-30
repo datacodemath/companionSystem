@@ -1,6 +1,7 @@
 """Cross-repository protocol check for task-system's real relay client."""
 from __future__ import annotations
 
+from contextlib import closing
 import importlib.util
 import json
 import os
@@ -8,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from textwrap import dedent
 
 import pytest
 from fastapi.testclient import TestClient
@@ -151,24 +153,83 @@ def test_task_system_relay_round_trip_against_companions_app(tmp_path):
 
 
 
-def test_development_partial_snapshot_round_trip_against_companions_app(tmp_path, monkeypatch):
+@pytest.mark.parametrize("scenario,expected", [
+    ("done", "done"),
+    ("partial", "partial"),
+    ("blocked", "blocked"),
+    ("failed", "failed"),
+    ("no_patch", "failed"),
+    ("wrong_repository", "blocked"),
+    ("revision_drift", "blocked"),
+])
+def test_development_executor_round_trip_against_companions_app(tmp_path, monkeypatch, scenario, expected):
     monkeypatch.syspath_prepend(str(TASK_SYSTEM / "vendor/task-system-executor"))
     development, task_queue = _load_task_system_relay("development_worker")
-    from executor_slice_01.contracts import ExecutionOutput
     from test_queue_relay import _call_tool, _make_client, CHAT1_TOKEN, WORKER_YOGA_TOKEN
 
-    checkout = tmp_path / "workspace"
-    checkout.mkdir()
+    workspaces = tmp_path / "workspaces"
+    checkout = workspaces / "task-system"
+    checkout.mkdir(parents=True)
+    source = "companions-platform-private" if scenario == "wrong_repository" else "task-system"
     git = ["git", "-C", str(checkout)]
     for args in (
         ["init", "-b", "staging"],
-        ["remote", "add", "origin", "https://github.com/datacodemath/task-system.git"],
+        ["remote", "add", "origin", f"https://github.com/datacodemath/{source}.git"],
         ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
          "commit", "--allow-empty", "-m", "fixture"],
     ):
         subprocess.run(git + args, check=True, capture_output=True)
+    head = subprocess.check_output(git + ["rev-parse", "HEAD"], text=True).strip()
     mapping = json.dumps({"datacodemath/task-system": {"staging": str(checkout)}})
     monkeypatch.setenv("TASK_REPOSITORY_WORKTREES", mapping)
+    home = tmp_path / "codex-home"
+    home.mkdir(mode=0o700)
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    monkeypatch.setenv("TASK_PROVIDER_STATE_ROOT", str(tmp_path))
+    marker = home / "provider-started"
+    outcome = "done" if scenario == "no_patch" else scenario
+    report = {
+        "task_outcome": outcome, "summary": "Fixture report", "evidence": ["fixture evidence"],
+        "blocker": "A required interface is unavailable" if outcome == "blocked" else None,
+        "remaining_work": "Finish the review" if outcome == "partial" else None,
+        "result": '{"answer":"reference bodies received"}',
+    }
+    stub = tmp_path / "codex"
+    stub.write_text(f"#!{sys.executable}\n" + dedent(f"""
+        import json
+        from pathlib import Path
+        import subprocess
+        import sys
+
+        Path({str(marker)!r}).touch()
+        assert Path.cwd() == Path({str(checkout)!r})
+        assert subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == {head!r}
+        prompt = sys.stdin.read()
+        assert "Return the final task report as JSON" in prompt
+        assert "CLOSEOUT_FIXTURE" in prompt and "RUNBOOK_FIXTURE" in prompt
+        if {scenario in {"done", "partial"}!r}:
+            Path("deliverable.txt").write_text("candidate patch")
+        print('{{"type":"thread.started","thread_id":"11111111-2222-4333-8444-555555555555"}}')
+        Path(sys.argv[sys.argv.index("--output-last-message") + 1]).write_text({json.dumps(report)!r})
+    """))
+    stub.chmod(0o700)
+    executor = development.DevelopmentExecutor(str(stub), home, tmp_path, workspaces)
+    monkeypatch.setattr(executor.hydrator, "hydrate", lambda *args: ({}, {"status": "hydrated"}))
+    closeout = {"kind": "companions_closeout", "profile_id": "limo",
+                "closeout_id": "938cb5a9-0515-4b28-a896-32c5640eaa10"}
+    github_file = {"kind": "github_file", "repository": "datacodemath/companions-platform-private",
+                   "path": "ops/vps/DEPLOYMENT_RUNBOOK.md", "revision": "a" * 40}
+
+    def resolve_reference(tool, arguments, _deadline):
+        if tool == "companions.get_closeout":
+            assert arguments["closeout_id"] == closeout["closeout_id"]
+            content = {"id": closeout["closeout_id"], "profile_id": "limo", "facts": "CLOSEOUT_FIXTURE"}
+        else:
+            assert tool == "github.fetch_file" and arguments["ref"] == github_file["revision"]
+            content = {"content": "RUNBOOK_FIXTURE", "encoding": "utf-8", "sha": "b" * 40}
+        return {"isError": False, "structuredContent": content}
+
+    monkeypatch.setattr(executor.hydrator, "reference", resolve_reference)
 
     with _make_client(
         tmp_path, queue_default_route="yoga-staging",
@@ -176,8 +237,16 @@ def test_development_partial_snapshot_round_trip_against_companions_app(tmp_path
         queue_callers=[QueueCallerBinding(token=CHAT1_TOKEN, owner="andres", route="yoga-staging")],
         queue_workers=[QueueWorkerBinding(token=WORKER_YOGA_TOKEN, route="yoga-staging", worker_id="staging")],
     ) as http:
-        request = {"request_id": "development:a04-integration", "task": "Review fixture",
-                   "environment": "development", "companion": "limo"}
+        request = {
+            "request_id": "development:a04-integration", "environment": "development",
+            "companion": "limo", "task_kind": "implementation",
+            "task": json.dumps({
+                "contract_version": "1.1", "working_directory": str(checkout), "prompt": "Implement fixture",
+                "references": [closeout, github_file],
+                "output_schema": {"type": "object", "properties": {"answer": {"type": "string"}},
+                                  "required": ["answer"]},
+            }),
+        }
         submitted = _call_tool(http, CHAT1_TOKEN, "queue_task", request).json()["result"]
         assert not submitted["isError"]
         job_id = submitted["structuredContent"]["job_id"]
@@ -197,19 +266,45 @@ def test_development_partial_snapshot_round_trip_against_companions_app(tmp_path
         )
         relay.initialize()
         assert relay.poll_once() == {"delivered": 1, "published": 0, "rejected": 0}
-
-        def execute(payload, **_):
-            assert payload["development_target"]["repository"] == "datacodemath/task-system"
-            return ExecutionOutput(
-                status="completed", session_id=None,
-                result=json.dumps({"task_outcome": "partial", "remaining_work": "Finish the review"}),
-                error=None, execution_metadata={"domain_state": "partial", "result_partial": True},
-            )
-
-        task_queue.work(database, execution_executor=execute, require_acknowledgment=True)
+        if scenario == "revision_drift":
+            subprocess.run(git + ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                                  "commit", "--allow-empty", "-m", "advance after intake"],
+                           check=True, capture_output=True)
+        task_queue.work(database, execution_executor=executor.execute, require_acknowledgment=True)
         relay.flush_completed()
         fetched = _call_tool(http, CHAT1_TOKEN, "get_task", {"job_id": job_id}).json()["result"]
-        receipt = fetched["structuredContent"]["receipt"]
-        assert fetched["structuredContent"]["state"] == "partial"
-        assert receipt["status"] == "completed" and receipt["task_outcome"] == "partial"
-        assert receipt["result_is_partial"] is True
+        job = fetched["structuredContent"]
+        assert job["routing"]["queue_route"] == "yoga-staging"
+        assert job["state"] == expected
+        with closing(task_queue._connect(database)) as db:
+            bridge_id = db.execute("SELECT bridge_id FROM relay_bindings").fetchone()[0]
+        local = task_queue.get_task(database, request_id=bridge_id)
+        receipt = job["receipt"]
+        assert local["state"] == expected
+        assert receipt == local["receipt"] == job["snapshot"]["result"]
+        atomic = task_queue._result_path(database, local["task_id"])
+        if scenario != "wrong_repository":
+            assert receipt == json.loads(atomic.read_text())
+        if scenario == "wrong_repository":
+            assert not marker.exists() and job["snapshot"]["attempts"] == 0
+            assert "origin does not match" in receipt["blocker"]
+            assert not atomic.exists()
+        elif scenario == "revision_drift":
+            assert not marker.exists() and job["snapshot"]["attempts"] == 1
+            metadata = receipt["execution_metadata"]
+            assert receipt["status"] == "blocked" and metadata["provider_started"] is False
+            assert metadata["workspace_requested"]["revision"] == head
+        else:
+            assert marker.exists() and job["snapshot"]["attempts"] == 1
+            metadata = receipt["execution_metadata"]
+            assert receipt["status"] == "completed" and receipt["task_outcome"] == outcome
+            assert receipt["result_is_partial"] == (expected == "partial")
+            assert metadata["domain_state"] == expected
+            assert metadata["workspace_observed"] == {
+                "repository": "datacodemath/task-system", "branch": "staging", "revision": head,
+            }
+            assert [entry["status"] for entry in metadata["reference_outcomes"]] == ["resolved", "resolved"]
+            if scenario == "done":
+                assert receipt["result_validation"]["status"] == "valid"
+            if scenario == "no_patch":
+                assert receipt["error"]["code"] == "implementation_changes_missing"
