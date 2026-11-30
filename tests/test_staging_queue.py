@@ -109,8 +109,7 @@ def test_development_control_and_listing_pass_existing_oauth_gate(tmp_path, monk
                      environment="development"))["error"]["status"] == 400
     assert len(value(rpc("list_jobs", environment="development"))["items"]) == 1
     assert rpc("list_jobs") == {"production": True}
-    mode.write_text("production
-")
+    mode.write_text("production\n")
     assert len(value(rpc("list_jobs", environment="development"))["items"]) == 1
     assert value(rpc("queue_control", **pause))["error"]["status"] == 403
     owner.session_id = "other"
