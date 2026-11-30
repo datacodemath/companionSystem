@@ -117,7 +117,7 @@ Volume=${DST_ROOT}/data:/app/data:rw
 Volume=${CFG_DIR}/identity.md:/app/identity.md:ro
 PublishPort=127.0.0.1:${backend_port}:8000
 Exec=/bin/sh -c 'python -m profile_os.bootstrap_bridge --data-dir /app/data --secret "\$PROFILE_OS_MCP_BACKEND_BEARER" --profiles "\$PROFILE_OS_MCP_BACKEND_PROFILES" && uvicorn profile_os.api:app --host 0.0.0.0 --port 8000'
-HealthCmd=["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).read()"]
+PodmanArgs=--health-cmd "[\"python\",\"-c\",\"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).read()\"]"
 HealthInterval=10s
 HealthTimeout=3s
 HealthRetries=6
@@ -157,7 +157,7 @@ Environment=MCP_CLOSEOUT_CODE_STATE_FILE=/app/oauth-state/closeout-codes.sqlite3
 Volume=${DST_ROOT}/oauth-state:/app/oauth-state:rw
 PublishPort=127.0.0.1:${mcp_port}:8080
 Exec=uvicorn profile_os.mcp_server:app --host 0.0.0.0 --port 8080
-HealthCmd=["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2).read()"]
+PodmanArgs=--health-cmd "[\"python\",\"-c\",\"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2).read()\"]"
 HealthInterval=10s
 HealthTimeout=3s
 HealthRetries=6
