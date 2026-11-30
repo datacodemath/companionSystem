@@ -27,7 +27,7 @@ Environment=MCP_CLOSEOUT_CODE_STATE_FILE=/app/oauth-state/closeout-codes.sqlite3
 Volume=/var/lib/platform/companions-canary/oauth-state:/app/oauth-state:rw
 PublishPort=127.0.0.1:18080:8080
 Exec=uvicorn profile_os.mcp_server:app --host 0.0.0.0 --port 8080
-HealthCmd=python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2).read()"
+HealthCmd=["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2).read()"]
 HealthInterval=10s
 HealthTimeout=3s
 HealthRetries=6
