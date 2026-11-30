@@ -36,3 +36,6 @@ HealthRetries=6
 Restart=on-failure
 RestartSec=3
 TimeoutStartSec=90
+
+[Install]
+WantedBy=default.target

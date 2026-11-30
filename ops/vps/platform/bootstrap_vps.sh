@@ -186,6 +186,9 @@ HealthRetries=6
 Restart=on-failure
 RestartSec=3
 TimeoutStartSec=90
+
+[Install]
+WantedBy=default.target
 EOF
 
 cat >"${QUADLET_DIR}/companions-canary-mcp.container" <<'EOF'
@@ -227,6 +230,9 @@ HealthRetries=6
 Restart=on-failure
 RestartSec=3
 TimeoutStartSec=90
+
+[Install]
+WantedBy=default.target
 EOF
 
 chown root:root "${QUADLET_DIR}"/*
