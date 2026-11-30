@@ -8,6 +8,8 @@ from typing import Any, Callable
 
 import httpx
 
+from .queue_controls import ROUTE_ACTIONS
+
 
 LOGGER = logging.getLogger(__name__)
 REQUEST_PREFIX = "development:"
@@ -73,11 +75,18 @@ class StagingQueue:
             if payload.get("id") != 1 or not isinstance(result, dict):
                 raise ValueError("Unexpected staging MCP response")
             if not result.get("isError"):
-                routing = result["structuredContent"]["routing"]
-                if (routing.get("environment"), routing.get("queue_route")) != (
-                    "development", "yoga-staging"
-                ):
-                    raise ValueError("Unexpected staging queue route")
+                value = result["structuredContent"]
+                if name == "queue_control":
+                    if value["queue_route"] != "yoga-staging":
+                        raise ValueError("Unexpected staging control route")
+                else:
+                    jobs = value["items"] if name == "list_jobs" else [value]
+                    for job in jobs:
+                        routing = job["routing"]
+                        if (routing.get("environment"), routing.get("queue_route")) != (
+                            "development", "yoga-staging"
+                        ):
+                            raise ValueError("Unexpected staging queue route")
         except (httpx.HTTPError, KeyError, TypeError, ValueError, AttributeError):
             LOGGER.warning("staging_queue tool=%s outcome=unavailable", name)
             return _error(rpc_id, 503, "Development queue unavailable. Retry with the same request_id.")
@@ -90,32 +99,50 @@ class StagingQueue:
         permitted = self.allows(caller)
         if method == "tools/list":
             result = production()
-            if permitted and self.enabled():
+            if permitted:
+                enabled = self.enabled()
                 tools = result.get("result", {}).get("tools", [])
                 for index, tool in enumerate(tools):
-                    if tool["name"] != "queue_task":
+                    if tool["name"] != "list_jobs" and (
+                        not enabled or tool["name"] not in {"queue_task", "queue_control"}
+                    ):
                         continue
                     schema = tool["inputSchema"]
-                    description = (
-                        "Select the isolated development queue. Use a stable request_id starting with "
-                        f"{REQUEST_PREFIX} (also works with cached tool schemas)."
-                    )
+                    description = "Select the isolated development queue."
+                    if tool["name"] in {"queue_task", "queue_control"}:
+                        description += f" Use a stable request_id starting with {REQUEST_PREFIX}"
+                    environment = schema["properties"].get("environment", {})
+                    choices = list(dict.fromkeys([*environment.get("enum", []), "development"]))
                     properties = {**schema["properties"], "environment": {
-                        "type": "string", "enum": ["development"], "description": description,
+                        "type": "string", "enum": choices, "description": description,
                     }}
                     tools[index] = {**tool, "inputSchema": {**schema, "properties": properties}}
-                    break
             return result
 
         params = message.get("params")
         if method != "tools/call" or not isinstance(params, dict):
             return production()
         name, arguments = params.get("name"), params.get("arguments")
-        if name not in ("queue_task", "get_task") or not isinstance(arguments, dict):
+        if name not in ("queue_task", "get_task", "list_jobs", "queue_control") or not isinstance(arguments, dict):
             return production()
         request_id = arguments.get("request_id")
         prefixed = isinstance(request_id, str) and request_id.startswith(REQUEST_PREFIX)
         rpc_id = message.get("id")
+        if name in {"list_jobs", "queue_control"}:
+            environment = arguments.get("environment")
+            if environment != "development" and not (name == "queue_control" and prefixed):
+                return production()
+            if not permitted or environment not in (None, "development"):
+                return _error(rpc_id, 403, "Development queue access is disabled for this caller.")
+            if name == "queue_control":
+                if not self.enabled():
+                    return _error(rpc_id, 403, "Development queue controls are disabled.")
+                if not prefixed:
+                    return _error(rpc_id, 400, f"Development control request_id must begin with {REQUEST_PREFIX}")
+                if arguments.get("action") in tuple(ROUTE_ACTIONS) and not caller.queue_operator:
+                    return _error(rpc_id, 403, "caller is not a queue route operator")
+            return self._forward(message, name, {**arguments, "environment": "development"})
+
         if name == "queue_task":
             environment = arguments.get("environment")
             if not prefixed and environment is None:

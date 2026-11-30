@@ -924,3 +924,84 @@ def test_jobqueue_relay_client_end_to_end_round_trip(tmp_path):
         with closing(sqlite3.connect(tmp_path / "queue-relay.sqlite3")) as relay_db:
             count = relay_db.execute("SELECT COUNT(*) FROM relay_requests").fetchone()[0]
             assert count == 1
+
+
+def test_control_authorization_idempotency_priority_and_withdrawal(tmp_path):
+    callers = [
+        QueueCallerBinding(CHAT1_TOKEN, "andres", "prod", routes=("prod", "dev")),
+        QueueCallerBinding(CHAT2_TOKEN, "andres", "prod"),
+        QueueCallerBinding(OTHER_OWNER_TOKEN, "other", "dev"),
+    ]
+    workers = [QueueWorkerBinding(WORKER_YOGA_TOKEN, "prod"), QueueWorkerBinding(WORKER_OTHER_TOKEN, "dev")]
+    settings = dict(queue_default_route="prod", queue_environment_routes={"production": "prod", "development": "dev"},
+                    queue_callers=callers, queue_workers=workers, queue_operator_owners=["andres"])
+
+    def call(http, name, arguments, token=CHAT1_TOKEN):
+        return _call_tool(http, token, name, arguments).json()["result"]["structuredContent"]
+
+    def worker(http, token, operation="control", expected=200, **fields):
+        response = http.post(f"/queue/worker/{operation}", headers=_headers(token),
+                             json={"version": 1, **fields})
+        assert response.status_code == expected, response.text
+        return response.json()
+
+    with _make_client(tmp_path, **settings) as http:
+        for name in ("first", "move", "withdraw", "skip"):
+            job = call(http, "queue_task", {"request_id": name, "task": name, "environment": "development"})
+            assert job["routing"]["queue_route"] == "dev"
+        first, move, withdraw, skip = [
+            call(http, "get_task", {"request_id": name})["job_id"]
+            for name in ("first", "move", "withdraw", "skip")
+        ]
+        call(http, "queue_task", {"request_id": "prod", "task": "production"})
+        args = {"request_id": "move-early", "action": "reorder", "job_id": move,
+                "priority": 50, "environment": "development"}
+        assert call(http, "queue_control", args, CHAT2_TOKEN)["error"]["status"] == 403
+        assert call(http, "queue_control", args, UNPRIVILEGED_MCP_TOKEN)["error"]["status"] == 403
+        other_args = {key: value for key, value in args.items() if key != "environment"}
+        assert call(http, "queue_control", other_args, OTHER_OWNER_TOKEN)["error"]["status"] == 404
+        assert call(http, "queue_control", {"request_id": "pause", "action": "pause"},
+                    OTHER_OWNER_TOKEN)["error"]["status"] == 403
+        assert call(http, "queue_control", args)["outcome"] == "reordered"
+        assert call(http, "queue_control", {**args, "priority": 90})["error"]["status"] == 409
+        for action, target, outcome in (("cancel", withdraw, "cancelled"), ("skip", skip, "skipped")):
+            control = {"request_id": action, "action": action, "job_id": target, "environment": "development"}
+            receipt = call(http, "queue_control", control)
+            assert receipt["outcome"] == outcome and receipt == call(http, "queue_control", control)
+            task = call(http, "get_task", {"job_id": target})
+            assert task["delivery_state"] == "withdrawn" and task["worker_job_id"] is None
+            assert task["snapshot"]["attempts"] == 0
+            assert task["receipt"]["error"]["code"] == f"queue_{outcome}"
+        assert call(http, "list_jobs", {"environment": "development"})["total"] == 4
+        assert call(http, "list_jobs", {}, CHAT2_TOKEN)["total"] == 1
+        assert call(http, "get_task", {"job_id": first}, CHAT2_TOKEN)["error"]["status"] == 404
+        claims = worker(http, WORKER_OTHER_TOKEN, "claim", limit=8)["claims"]
+        assert [(claim["request"]["task"], claim["request"]["priority"]) for claim in claims] == [
+            ("move", 50), ("first", 0),
+        ]
+        assert call(http, "queue_control", {**args, "action": "cancel", "request_id": "leased-cancel"}
+                    | {"priority": None})["error"]["status"] == 400
+        assert call(http, "queue_control", {"action": "cancel", "job_id": move,
+                    "request_id": "leased-cancel", "environment": "development"})["error"]["status"] == 409
+        worker(http, WORKER_OTHER_TOKEN, "ack", bridge_id=claims[0]["bridge_id"],
+               lease_id=claims[0]["lease_id"], job_id=11)
+        stop = {"request_id": "stop", "action": "stop", "job_id": move, "environment": "development"}
+        submitted = call(http, "queue_control", stop)
+        assert submitted["state"] == "pending"
+        assert worker(http, WORKER_YOGA_TOKEN)["control"] is None
+        worker(http, CHAT1_TOKEN, expected=403)
+        worker(http, WORKER_YOGA_TOKEN, expected=404, control_id=submitted["control_id"],
+               outcome="stop_requested")
+        control = worker(http, WORKER_OTHER_TOKEN)["control"]
+        assert control["control_id"] == submitted["control_id"]
+        assert control["bridge_id"] == claims[0]["bridge_id"]
+        assert worker(http, WORKER_OTHER_TOKEN)["control"] == control  # No ACK yet.
+
+    with _make_client(tmp_path, **settings) as restarted:
+        assert worker(restarted, WORKER_OTHER_TOKEN)["control"] == control
+        for _ in range(2):
+            worker(restarted, WORKER_OTHER_TOKEN, control_id=control["control_id"], outcome="stop_requested")
+        worker(restarted, WORKER_OTHER_TOKEN, expected=409,
+               control_id=control["control_id"], outcome="not_running")
+        assert call(restarted, "queue_control", stop)["outcome"] == "stop_requested"
+        assert worker(restarted, WORKER_OTHER_TOKEN)["control"] is None

@@ -252,6 +252,47 @@ and `search_context` may still include joined project data.
   `{"id": "...", "store": "products", "data": {...}, "created_at": ...}`
 - ★ `POST /profiles/{id}/domain/{store}` — body `{"data": {...non-empty...}}` → 201
 
+## Remote task queue controls
+
+Use the authenticated MCP tool `queue_control` with an `action` and a stable
+`request_id`. Omit `environment` for the caller's default route. Supply a
+public `job_id` for job actions and an integer `priority` for `reorder`.
+
+| Action | Effect |
+|---|---|
+| `pause` | Prevents new worker claims on the selected route. Already claimed jobs may finish. |
+| `resume` | Clears the route's pause. Previously persisted drain and kill-switch gates still apply. |
+| `stop` | Requests interruption of a running job. Read its final execution receipt through `get_task` to see the outcome. |
+| `cancel` | Withdraws a pending submission or ends a queued job with zero attempts and reason `queue_cancelled`. |
+| `skip` | Withdraws a pending submission or ends a queued job with zero attempts and reason `queue_skipped`. |
+| `reorder` | Changes a pending or queued job's priority within −100 through 100. Higher values precede lower values, with FIFO ties. |
+
+An example call is
+`queue_control(action="reorder", request_id="move-report-1", job_id="qjob_…", priority=25)`.
+Repeat the exact request to read its durable `pending`, `applied`, or
+`rejected` outcome. Reusing the request ID for a different action, job,
+priority, or route returns a conflict. For a delivered job, the worker
+validates eligibility at the time it applies the command. A job whose
+delivery is leased or uncertain requires reconciliation first. A job
+withdrawn before delivery has `delivery_state=withdrawn` and no worker ID.
+The existing v1 job snapshot uses outer state `failed` for interruptions.
+The receipt carries the specific interruption reason.
+
+Job actions require ownership and access to the selected route. `pause`
+and `resume` additionally require the authenticated owner to be in the
+comma-separated `MCP_QUEUE_OPERATOR_OWNERS` setting. An empty setting
+grants neither route-wide action. Worker credentials are only accepted at
+worker endpoints.
+
+The existing single-connection development gateway requires the opted-in
+OAuth client and development write mode. Use an explicit development
+environment and a `development:` request ID prefix for control calls.
+The gateway and the staging relay both check operator authority, using
+their respective authenticated owner identities. The opted-in caller can
+also read `list_jobs(environment="development")` while the gateway is in
+production mode. An unfiltered listing follows the caller's existing
+production connection and configured route permissions.
+
 ## Guarantees
 
 - All operations are profile-scoped; no cross-profile reads/writes exist.

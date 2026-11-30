@@ -703,7 +703,7 @@ INTEGER_OR_NULL: dict[str, Any] = {
 QUEUE_TASK_SNAPSHOT = {
     "type": "object",
     "properties": {
-        "id": {"type": "integer"},
+        "id": INTEGER_OR_NULL,
         "priority": {"type": "integer"},
         "state": {"type": "string"},
         "attempts": {"type": "integer"},
@@ -720,7 +720,7 @@ QUEUE_TASK_RECEIPT = {
         "request_id": {"type": "string"},
         "delivery_state": {
             "type": "string",
-            "enum": ["pending", "leased", "delivered", "delivery_uncertain"],
+            "enum": ["pending", "leased", "delivered", "delivery_uncertain", "withdrawn"],
         },
         "delivery_action": STRING_OR_NULL,
         "state": STRING_OR_NULL,
@@ -778,4 +778,20 @@ QUEUE_TASK_LIST = {
         "next_cursor": INTEGER_OR_NULL,
     },
     "required": ["items", "limit", "offset", "next_cursor"],
+}
+
+QUEUE_CONTROL_RECEIPT = {
+    "type": "object",
+    "properties": {
+        "control_id": {"type": "string"},
+        "request_id": {"type": "string"},
+        "action": {"type": "string"},
+        "queue_route": {"type": "string"},
+        "job_id": STRING_OR_NULL,
+        "priority": INTEGER_OR_NULL,
+        "outcome": STRING_OR_NULL,
+        "state": {"type": "string", "enum": ["pending", "applied", "rejected"]},
+    },
+    "required": ["control_id", "request_id", "action", "queue_route", "job_id",
+                 "priority", "outcome", "state"],
 }

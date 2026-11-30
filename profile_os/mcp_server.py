@@ -35,6 +35,7 @@ from pydantic import ValidationError
 from .invocation import InvocationOptions, input_properties
 from .bridge import ToolBridge, ToolBridgeError
 from .staging_queue import StagingQueue
+from .queue_controls import ACTIONS as QUEUE_CONTROL_ACTIONS
 from .queue_relay import (
     COMPANION_PATTERN as QUEUE_COMPANION_PATTERN,
     Conflict as QueueConflict,
@@ -69,6 +70,7 @@ from .tool_schemas import (
     MEMORY_KINDS,
     MESSAGE,
     PROFILE,
+    QUEUE_CONTROL_RECEIPT,
     QUEUE_TASK_RECEIPT,
     QUEUE_TASK_LIST,
     SHARED_DEFS,
@@ -164,7 +166,7 @@ def _split_csv(value: str | None) -> list[str]:
     return [item.strip() for item in value.split(",") if item.strip()]
 
 
-def _rate_limited(bucket: dict[str, list[float]], key: str,
+def _rate_limited(bucket: dict[Any, list[float]], key: Any,
                   limit: int = 5, window: float = 60) -> bool:
     """Fixed-window-ish in-memory limiter for public, TOTP-gated forms."""
     now = time.time()
@@ -541,6 +543,7 @@ MCP_OUTPUT_SCHEMAS = {
     "update_record": DYNAMIC_RECORD,
     "delete_record": DELETED_RECORD,
     "add_records": mcp_items(DYNAMIC_RECORD),
+    "queue_control": QUEUE_CONTROL_RECEIPT,
     "queue_task": QUEUE_TASK_RECEIPT,
     "get_task": QUEUE_TASK_RECEIPT,
     "list_jobs": QUEUE_TASK_LIST,
@@ -555,8 +558,8 @@ _READ_ONLY_TOOLS = {
     "get_task", "list_jobs",
 }
 _OPEN_WORLD_TOOLS = {"send_message"}
-_DESTRUCTIVE_TOOLS = {"forget", "delete_file", "delete_record"}
-_IDEMPOTENT_TOOLS = {"set_messages_read_status", "queue_task", "get_task"}
+_DESTRUCTIVE_TOOLS = {"queue_control", "forget", "delete_file", "delete_record"}
+_IDEMPOTENT_TOOLS = {"queue_control", "set_messages_read_status", "queue_task", "get_task"}
 TOOL_ANNOTATIONS = {
     name: {
         "readOnlyHint": name in _READ_ONLY_TOOLS,
@@ -1060,11 +1063,12 @@ QUEUE_MCP_TOOLS = [
         "List Queue Jobs",
         "List jobs owned by the authenticated caller. Results include IDs, state, timestamps, routing and receipts. Use a bounded limit and cursor for stable pagination; offset is also supported.",
         {
+            "environment": {"type": "string", "description": "Filter by an authorized environment."},
             "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20},
             "offset": {"type": "integer", "minimum": 0, "default": 0},
             "cursor": {"type": "integer", "minimum": 1, "description": "Continue before this internal sequence cursor returned by the previous page."},
             "state": {"type": "string", "enum": ["queued", "running", "manual", "manual_ready", "manual_started", "awaiting", "held", "done", "blocked", "failed"]},
-            "delivery_state": {"type": "string", "enum": ["pending", "leased", "delivered", "delivery_uncertain"]},
+            "delivery_state": {"type": "string", "enum": ["pending", "leased", "delivered", "delivery_uncertain", "withdrawn"]},
             "backend": {"type": "string", "enum": ["codex", "agy", "auto"]},
             "requester": {"type": "string", "maxLength": 64, "pattern": QUEUE_COMPANION_PATTERN.pattern},
             "executor": {"type": "string", "maxLength": 64, "pattern": QUEUE_COMPANION_PATTERN.pattern},
@@ -1072,6 +1076,23 @@ QUEUE_MCP_TOOLS = [
             "task_kind": {"type": "string", "enum": ["implementation", "review", "research", "maintenance", "general"]},
         },
         [],
+    ),
+    _tool(
+        "queue_control",
+        "Control Task Queue",
+        "Pause or resume the selected queue as a route operator. Stop an active job, cancel or "
+        "skip a pending or queued job, or reorder a pending or queued job by priority. Use its public job_id. "
+        "Repeat the same arguments and request_id to read the outcome. A stop_requested outcome "
+        "records intent. Read get_task for the job's final execution receipt.",
+        {
+            "action": {"type": "string", "enum": list(QUEUE_CONTROL_ACTIONS)},
+            "request_id": {"type": "string", "minLength": 1, "maxLength": 128},
+            "environment": {"type": "string", "description": "Authorized environment. Defaults to your configured route."},
+            "job_id": {"type": "string", "description": "Public qjob ID for job actions."},
+            "priority": {"type": "integer", "minimum": -100, "maximum": 100,
+                         "description": "Required for reorder. Higher values run first, then FIFO."},
+        },
+        ["action", "request_id"],
     ),
 ]
 
@@ -1089,17 +1110,16 @@ def _advertised_tools(
     tools = MCP_TOOLS + QUEUE_MCP_TOOLS if include_queue_tools else MCP_TOOLS
     if include_queue_tools and environment_choices is not None:
         tools = [dict(tool) for tool in tools]
-        queue_tool = next(tool for tool in tools if tool["name"] == "queue_task")
-        schema = dict(queue_tool["inputSchema"])
-        properties = dict(schema["properties"])
-        if environment_choices:
-            environment = dict(properties["environment"])
-            environment["enum"] = list(environment_choices)
-            properties["environment"] = environment
-        else:
-            properties.pop("environment", None)
-        schema["properties"] = properties
-        queue_tool["inputSchema"] = schema
+        for tool in tools:
+            if tool["name"] not in {"queue_task", "list_jobs", "queue_control"}:
+                continue
+            schema = dict(tool["inputSchema"])
+            properties = dict(schema["properties"])
+            if environment_choices:
+                properties["environment"] = {**properties["environment"], "enum": list(environment_choices)}
+            else:
+                properties.pop("environment", None)
+            tool["inputSchema"] = {**schema, "properties": properties}
     if os.environ.get("MCP_OMIT_OUTPUT_SCHEMAS", "1") == "0":
         return tools
     return [{k: v for k, v in tool.items() if k != "outputSchema"} for tool in tools]
@@ -1127,6 +1147,7 @@ class AuthenticatedCaller:
     auth_method: str
     session_id: str | None = None
     queue_authorized: bool = False
+    queue_operator: bool = False
     queue_route: str | None = None
     queue_routes: tuple[str, ...] = ()
 
@@ -1214,6 +1235,7 @@ class MCPSettings:
     queue_db_path: str | None = None
     queue_default_route: str | None = None
     queue_environment_routes: dict[str, str] = field(default_factory=dict)
+    queue_operator_owners: list[str] = field(default_factory=list)
     queue_oauth_owner: str | None = None
     queue_oauth_allowed_clients: list[str] = field(default_factory=list)
     queue_oauth_allowed_routes: list[str] = field(default_factory=list)
@@ -1276,6 +1298,7 @@ class MCPSettings:
             queue_db_path=os.environ.get("MCP_QUEUE_DB_PATH") or None,
             queue_default_route=queue_default_route,
             queue_environment_routes=environment_routes,
+            queue_operator_owners=_split_csv(os.environ.get("MCP_QUEUE_OPERATOR_OWNERS")),
             queue_oauth_owner=os.environ.get("MCP_QUEUE_OAUTH_OWNER") or None,
             queue_oauth_allowed_clients=_split_csv(
                 os.environ.get("MCP_QUEUE_OAUTH_ALLOWED_CLIENTS")
@@ -2113,7 +2136,7 @@ def _select_queue_route(
     if not caller.queue_authorized or not caller.queue_route:
         raise PermissionError("caller is not authorized for queue access")
     selected_route = caller.queue_route
-    if tool_name == "queue_task" and arguments.get("environment") is not None:
+    if tool_name in {"queue_task", "queue_control", "list_jobs"} and arguments.get("environment") is not None:
         environment = arguments.get("environment")
         if not isinstance(environment, str):
             raise PermissionError("invalid environment route")
@@ -2173,6 +2196,7 @@ def _authenticate_mcp_caller(
             auth_method="queue_caller_token",
             session_id=binding.label or f"caller:{idx}",
             queue_authorized=True,
+            queue_operator=binding.owner in settings.queue_operator_owners,
             queue_route=binding.route,
             queue_routes=binding.routes or (binding.route,),
         )
@@ -2188,6 +2212,7 @@ def _authenticate_mcp_caller(
             auth_method="connector_token",
             session_id=f"connector:{connector_idx}",
             queue_authorized=queue_ok,
+            queue_operator=queue_ok and settings.queue_connector_owner in settings.queue_operator_owners,
             queue_route=settings.queue_default_route if queue_ok else None,
             queue_routes=connector_routes,
         )
@@ -2212,6 +2237,7 @@ def _authenticate_mcp_caller(
             auth_method="oauth",
             session_id=client_id or None,
             queue_authorized=queue_ok,
+            queue_operator=queue_ok and settings.queue_oauth_owner in settings.queue_operator_owners,
             queue_route=settings.queue_default_route if queue_ok else None,
             queue_routes=oauth_routes,
         )
@@ -2400,11 +2426,18 @@ def _handle_rpc(
                         name, verified_caller.principal_id, verified_caller.session_id or "-",
                     )
                     return _rpc_result(request_id, _tool_error(str(exc), 403))
+                store_arguments = arguments
+                if name in {"list_jobs", "queue_control"}:
+                    store_arguments = {key: value for key, value in arguments.items() if key != "environment"}
+                list_routes = ((selected_route,) if arguments.get("environment") is not None
+                               else tuple(dict.fromkeys((selected_route, *verified_caller.queue_routes))))
                 value = queue_store.principal(
                     verified_caller.principal_id,
                     selected_route,
                     name,
-                    arguments,
+                    store_arguments,
+                    list_routes=list_routes,
+                    route_operator=verified_caller.queue_operator,
                 )
                 elapsed_ms = int((time.time() - started) * 1000)
                 if name == "list_jobs":
@@ -2413,6 +2446,10 @@ def _handle_rpc(
                         name, verified_caller.principal_id, verified_caller.session_id or "-",
                         len(value["items"]), value["offset"], elapsed_ms,
                     )
+                elif name == "queue_control":
+                    LOGGER.info("mcp_queue_control principal=%s route=%s control_id=%s action=%s state=%s",
+                                verified_caller.principal_id, selected_route, value["control_id"],
+                                value["action"], value["state"])
                 else:
                     LOGGER.info(
                         "mcp_queue_call name=%s principal=%s session=%s route=%s environment=%s job_id=%s request_id=%s delivery_state=%s state=%s outcome=ok elapsed_ms=%s",
@@ -2428,6 +2465,8 @@ def _handle_rpc(
                         elapsed_ms,
                     )
                 return _rpc_result(request_id, _tool_result(value))
+            except PermissionError as e:
+                return _rpc_result(request_id, _tool_error(str(e), 403))
             except QueueConflict as e:
                 elapsed_ms = int((time.time() - started) * 1000)
                 LOGGER.warning(
@@ -2529,7 +2568,7 @@ def create_mcp_app(
     _create_profile_hits: dict[str, list[float]] = {}
     _session_inspector_hits: dict[str, list[float]] = {}
     _oauth_register_hits: dict[str, list[float]] = {}
-    _worker_hits: dict[str, list[float]] = {}
+    _worker_hits: dict[tuple[str, str, bool], list[float]] = {}
 
     @app.middleware("http")
     async def _bounded_body(request: Request, call_next):
@@ -2978,7 +3017,8 @@ def create_mcp_app(
         queue_store_instance: QueueRelayStore | None = app.state.queue_store
         if queue_store_instance is None:
             return JSONResponse({"error": "queue_unavailable"}, status_code=503)
-        rate_key = f"{worker.route}:{worker.worker_id}"
+        # Delivery and snapshot traffic must leave capacity for an operator stop.
+        rate_key = (worker.route, worker.worker_id, operation == "control")
         if _rate_limited(
             _worker_hits,
             rate_key,
@@ -3088,6 +3128,10 @@ def create_mcp_app(
                 elapsed_ms,
             )
         return Response(content=encoded, status_code=200, media_type="application/json")
+
+    @app.post("/queue/worker/control")
+    async def queue_worker_control(request: Request):
+        return await _handle_worker_request(request, "control")
 
     @app.post("/queue/worker/claim")
     async def queue_worker_claim(request: Request):

@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import importlib.util
+import os
+import threading
+import time
 from pathlib import Path
 import sys
 import tempfile
@@ -18,7 +21,7 @@ from profile_os.mcp_server import (
 from test_mcp_server import FakeBridge, ORIGIN, PUBLIC_BASE, _rpc
 
 
-TASK_SYSTEM = Path("/home/agent/tasks")
+TASK_SYSTEM = Path(os.environ.get("R01_TASK_SYSTEM_ROOT", "/home/agent/tasks")).resolve()
 OWNER_TOKEN = "task-system-integration-owner"
 WORKER_TOKEN = "task-system-integration-worker"
 
@@ -27,7 +30,8 @@ def _load_task_system_relay():
     """Load task-system modules without leaving its local queue.py shadowing stdlib."""
     if not (TASK_SYSTEM / "relay_worker.py").is_file():
         pytest.skip("task-system checkout is unavailable")
-    sys.path.insert(0, str(TASK_SYSTEM))
+    vendor = TASK_SYSTEM / "vendor/task-system-executor"
+    sys.path[:0] = [str(TASK_SYSTEM), str(vendor)]
     try:
         for module_name in ("io_models", "task_executor"):
             if module_name not in sys.modules:
@@ -61,6 +65,7 @@ def _load_task_system_relay():
         return relay, task_queue
     finally:
         sys.path.remove(str(TASK_SYSTEM))
+        sys.path.remove(str(vendor))
 
 
 def test_task_system_relay_round_trip_against_companions_app(tmp_path):
@@ -145,3 +150,112 @@ def test_task_system_relay_round_trip_against_companions_app(tmp_path):
         assert receipt["state"] == "done"
         assert receipt["worker_job_id"] == relay_job_id
         assert receipt["receipt"]["summary"] == "Relay integration verified"
+
+def test_remote_controls_round_trip_against_candidate_worker(tmp_path, monkeypatch):
+    if not os.environ.get("R01_TASK_SYSTEM_ROOT"):
+        pytest.skip("Set R01_TASK_SYSTEM_ROOT to the review candidate")
+    relay_module, task_queue = _load_task_system_relay()
+    from executor_slice_01 import stop_control
+    from io_models import Evidence, TaskOutput, TaskStatus
+
+    settings = MCPSettings(
+        auth_required=True,
+        allowed_origins=[ORIGIN],
+        public_base_url=PUBLIC_BASE,
+        oauth_issuer=PUBLIC_BASE,
+        oauth_signing_key="r01-integration-signing-key",
+        queue_db_path=str(tmp_path / "relay.sqlite3"),
+        queue_default_route="yoga-primary",
+        queue_operator_owners=["andres"],
+        queue_callers=[QueueCallerBinding(OWNER_TOKEN, "andres", "yoga-primary")],
+        queue_workers=[QueueWorkerBinding(WORKER_TOKEN, "yoga-primary")],
+    )
+    db = tmp_path / "worker.sqlite3"
+    monkeypatch.setenv("TASK_AGENT_ARBITRATION_LOCK", str(tmp_path / "arbitration.lock"))
+    app = create_mcp_app(bridge=FakeBridge(), settings=settings)
+    with TestClient(app) as http:
+        def tool(name, **args):
+            response = http.post("/mcp", headers={"Authorization": f"Bearer {OWNER_TOKEN}", "Origin": ORIGIN},
+                                 json=_rpc("tools/call", {"name": name, "arguments": args}, 1))
+            result = response.json()["result"]
+            assert not result["isError"], result
+            return result["structuredContent"]
+
+        dropped = False
+
+        def asgi_transport(host, port, path, headers, body, timeout):
+            nonlocal dropped
+            assert (host, port) == ("companions.local", 443)
+            response = http.post(path, content=body, headers=headers)
+            assert response.status_code == 200, response.text
+            if path.endswith("/control") and b'"outcome":"paused"' in body and not dropped:
+                dropped = True
+                raise relay_module.RelayError("Synthetic lost acknowledgment response")
+            return response.content
+
+        client_args = ("https://companions.local", WORKER_TOKEN, db)
+        client_kwargs = {"repository": str(tmp_path), "transport": asgi_transport}
+        client = relay_module.RelayClient(*client_args, **client_kwargs)
+        pause = {"action": "pause", "request_id": "pause"}
+        assert tool("queue_control", **pause)["state"] == "pending"
+        with pytest.raises(relay_module.RelayError, match="lost acknowledgment"):
+            client.poll_control()
+        assert tool("queue_control", **pause)["outcome"] == "paused"
+
+        jobs = {name: tool("queue_task", request_id=name, task=name, companion="limo")["job_id"]
+                for name in ("first", "move", "cancel", "skip")}
+        assert client.poll_once()["delivered"] == 4
+        assert task_queue.work(db, executor=lambda *_: pytest.fail("paused work must not start")) == (0, 0)
+        operations = (
+            ({"action": "reorder", "request_id": "reorder", "job_id": jobs["move"], "priority": 50}, "reordered"),
+            ({"action": "cancel", "request_id": "cancel", "job_id": jobs["cancel"]}, "cancelled"),
+            ({"action": "skip", "request_id": "skip", "job_id": jobs["skip"]}, "skipped"),
+            ({"action": "resume", "request_id": "resume"}, "resumed"),
+        )
+        for operation, outcome in operations:
+            assert tool("queue_control", **operation)["state"] == "pending"
+            assert client.poll_control()
+            assert tool("queue_control", **operation)["outcome"] == outcome
+
+        order = []
+
+        def execute(task, companion, result_path):
+            order.append(task.objective)
+            if task.objective == "move":
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline:
+                    stop_control.check()
+                    time.sleep(0.02)
+                pytest.fail("Active job did not receive stop")
+            return TaskOutput(
+                task_id=task.task_id, status=TaskStatus.DONE,
+                summary="Executed after resume",
+                evidence=[Evidence(description="Queue integration", reference="fixture", verified=True)],
+            )
+
+        completion = []
+
+        def run():
+            completion.append(task_queue.work(db, executor=execute))
+
+        execution = threading.Thread(target=run)
+        execution.start()
+        stop = {"action": "stop", "request_id": "stop", "job_id": jobs["move"]}
+        with client.control_poller():
+            deadline = time.monotonic() + 5
+            while tool("get_task", job_id=jobs["move"])["state"] != "running":
+                assert time.monotonic() < deadline
+                time.sleep(0.05)
+            assert tool("queue_control", **stop)["state"] == "pending"
+            execution.join(timeout=6)
+        assert not execution.is_alive()
+        assert completion == [(2, 0)]
+        assert tool("queue_control", **stop)["outcome"] == "stop_requested"
+        assert client.poll_once()["rejected"] == 0
+        for name, code, attempts in (("move", "execution_stopped", 1),
+                                     ("cancel", "queue_cancelled", 0), ("skip", "queue_skipped", 0)):
+            receipt = tool("get_task", job_id=jobs[name])
+            assert receipt["snapshot"]["attempts"] == attempts
+            assert receipt["receipt"]["error"]["code"] == code
+        assert order == ["move", "first"]
+        assert tool("get_task", job_id=jobs["first"])["state"] == "done"

@@ -70,3 +70,50 @@ def test_staging_discovery_updates_one_tool_for_one_oauth_client(tmp_path):
     assert "environment" not in tool["inputSchema"]["properties"]
     owner.auth_method = "connector_token"
     assert bridge.dispatch(message, owner, production) == production()
+
+
+def test_development_control_and_listing_pass_existing_oauth_gate(tmp_path, monkeypatch):
+    mode = tmp_path / "mode"
+    mode.write_text("development\n")
+    bridge = StagingQueue("/test/mcp.sock", "test-only", "registered", "andres", mode)
+    owner = SimpleNamespace(queue_authorized=True, auth_method="oauth", queue_operator=False,
+                            session_id="registered", principal_id="andres")
+    calls = []
+
+    def transport(request):
+        params = json.loads(request.content)["params"]
+        calls.append(params)
+        if params["name"] == "queue_control":
+            result = {"queue_route": "yoga-staging", "state": "pending"}
+        else:
+            result = {"items": [{"routing": {"environment": "development", "queue_route": "yoga-staging"}}]}
+        return httpx.Response(200, json={"id": 1, "result": {"structuredContent": result}})
+
+    monkeypatch.setattr("profile_os.staging_queue.httpx.HTTPTransport",
+                        lambda **_: httpx.MockTransport(transport))
+
+    def rpc(name, **arguments):
+        message = {"id": 2, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
+        return bridge.dispatch(message, owner, lambda: {"production": True})
+
+    def value(response):
+        return response["result"]["structuredContent"]
+
+    pause = {"action": "pause", "request_id": "development:pause"}
+    assert value(rpc("queue_control", **pause))["error"]["status"] == 403
+    assert not calls
+    owner.queue_operator = True
+    assert value(rpc("queue_control", **pause))["queue_route"] == "yoga-staging"
+    assert calls[-1]["arguments"]["environment"] == "development"
+    assert value(rpc("queue_control", action="pause", request_id="plain",
+                     environment="development"))["error"]["status"] == 400
+    assert len(value(rpc("list_jobs", environment="development"))["items"]) == 1
+    assert rpc("list_jobs") == {"production": True}
+    mode.write_text("production
+")
+    assert len(value(rpc("list_jobs", environment="development"))["items"]) == 1
+    assert value(rpc("queue_control", **pause))["error"]["status"] == 403
+    owner.session_id = "other"
+    assert value(rpc("list_jobs", environment="development"))["error"]["status"] == 403
+    assert value(rpc("queue_control", **pause))["error"]["status"] == 403
+    assert len(calls) == 3

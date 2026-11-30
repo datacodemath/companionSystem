@@ -13,6 +13,8 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 from uuid import uuid4
 
+from . import queue_controls
+
 MAX_BODY = 1024 * 1024
 MAX_BATCH = 8
 MAX_LIST_LIMIT = 50
@@ -55,6 +57,7 @@ TRANSITIONS = {
 }
 WORKER_FIELDS = {
     "claim": {"limit"},
+    "control": set(),
     "ack": {"bridge_id", "lease_id", "job_id"},
     "status": {"bridge_id", "job_id", "snapshot"},
     "heartbeat": {"worker_state"},
@@ -62,6 +65,7 @@ WORKER_FIELDS = {
     "reconcile": {"bridge_id", "resolution"},
 }
 WORKER_OPTIONAL_FIELDS = {
+    "control": {"control_id", "outcome"},
     "heartbeat": {"queued_local", "running_local"},
     "reconcile": {"job_id"},
 }
@@ -269,6 +273,7 @@ class QueueRelayStore:
             init_db.execute("PRAGMA busy_timeout=5000")
             init_db.execute("PRAGMA journal_mode=WAL")
         with self._transaction() as db:
+            queue_controls.initialize(db)
             db.execute(
                 """
                 CREATE TABLE IF NOT EXISTS relay_requests (
@@ -296,6 +301,8 @@ class QueueRelayStore:
                 )
                 """
             )
+            if "admission_priority" not in {row["name"] for row in db.execute("PRAGMA table_info(relay_requests)")}:
+                db.execute("ALTER TABLE relay_requests ADD COLUMN admission_priority INTEGER")
             db.execute(
                 """
                 CREATE TABLE IF NOT EXISTS relay_active_snapshots (
@@ -452,12 +459,18 @@ class QueueRelayStore:
         route: str,
         operation: str,
         arguments: dict[str, Any],
+        *,
+        list_routes: tuple[str, ...] | None = None,
+        route_operator: bool = False,
     ) -> dict[str, Any]:
         """Dispatch an owner MCP queue tool using verified caller identity and route."""
         _string(owner)
         _string(route)
         if not isinstance(arguments, dict):
             raise ValueError("Invalid owner arguments")
+
+        if operation == "queue_control":
+            return self._control(owner, route, arguments, route_operator)
 
         if operation == "queue_task":
             request_id = _string(arguments.get("request_id"))
@@ -522,6 +535,9 @@ class QueueRelayStore:
                 raise ValueError("cursor cannot be combined with a nonzero offset")
             filters: list[str] = []
             values: list[Any] = [owner]
+            if list_routes is not None:
+                filters.append("route IN (" + ", ".join("?" for _ in list_routes) + ")")
+                values.extend(list_routes)
             for key, column in (("requester", "requester"), ("executor", "executor"), ("companion", "companion")):
                 value = arguments.get(key)
                 if value is not None:
@@ -542,7 +558,7 @@ class QueueRelayStore:
                 values.append(backend)
             delivery_state = arguments.get("delivery_state")
             if delivery_state is not None:
-                if delivery_state not in ("pending", "leased", "delivered", "delivery_uncertain"):
+                if delivery_state not in ("pending", "leased", "delivered", "delivery_uncertain", "withdrawn"):
                     raise ValueError("Invalid delivery_state")
                 filters.append("delivery = ?")
                 values.append(delivery_state)
@@ -614,14 +630,18 @@ class QueueRelayStore:
                         (owner, request_id),
                     ).fetchone()
                 else:
+                    scope = ""
+                    if list_routes is not None:
+                        scope = " AND route IN (" + ", ".join("?" for _ in list_routes) + ")"
                     matches = db.execute(
-                        "SELECT * FROM relay_requests WHERE owner = ? AND worker_job_id = ? ORDER BY seq DESC LIMIT 2",
-                        (owner, worker_job_id),
+                        "SELECT * FROM relay_requests WHERE owner = ? AND worker_job_id = ?"
+                        + scope + " ORDER BY seq DESC LIMIT 2",
+                        (owner, worker_job_id, *(list_routes or ())),
                     ).fetchall()
                     if len(matches) > 1:
                         raise ValueError("Local worker job ID is ambiguous; use job_id")
                     row = matches[0] if matches else None
-                if row is None:
+                if row is None or (list_routes is not None and row["route"] not in list_routes):
                     raise LookupError("Task was not found")
                 return self._receipt(
                     row,
@@ -631,6 +651,94 @@ class QueueRelayStore:
                 )
 
         raise ValueError("Invalid owner operation")
+
+    def _control(self, owner, route, arguments, route_operator):
+        action = arguments.get("action")
+        if action not in queue_controls.ACTIONS:
+            raise ValueError("Invalid control action")
+        request_id = _string(arguments.get("request_id"))
+        if not request_id.strip():
+            raise ValueError("request_id must not be blank")
+        allowed = {"action", "request_id"}
+        job_id = priority = None
+        if action in queue_controls.ROUTE_ACTIONS:
+            if not route_operator:
+                raise PermissionError("caller is not a queue route operator")
+        else:
+            allowed.add("job_id")
+            job_id = _string(arguments.get("job_id"))
+        if action == "reorder":
+            allowed.add("priority")
+            priority = arguments.get("priority")
+            if type(priority) is not int or not -100 <= priority <= 100:
+                raise ValueError("priority must be an integer from -100 through 100")
+        if arguments.keys() != allowed:
+            raise ValueError("Unexpected or missing queue control argument")
+        with self._transaction() as db:
+            lookup = "SELECT * FROM relay_controls WHERE owner=? AND request_id=?"
+            prior = db.execute(lookup, (owner, request_id)).fetchone()
+            if prior is not None:
+                if (prior["route"], prior["action"], prior["job_id"], prior["priority"]) != (
+                    route, action, job_id, priority
+                ):
+                    raise Conflict("Control request ID already belongs to a different operation")
+                return queue_controls.receipt(prior)
+
+            bridge_id = outcome = None
+            if job_id is not None:
+                target = db.execute(
+                    "SELECT * FROM relay_requests WHERE owner=? AND route=? AND job_id=?",
+                    (owner, route, job_id),
+                ).fetchone()
+                if target is None:
+                    raise LookupError("Task was not found on the selected route")
+                if target["terminal"]:
+                    raise Conflict("Task is already terminal")
+                if target["delivery"] == "pending" and action in {"cancel", "skip"}:
+                    outcome = queue_controls.withdraw(db, target, action, self.clock())
+                elif target["delivery"] == "pending" and action == "reorder":
+                    db.execute("UPDATE relay_requests SET admission_priority=? WHERE seq=?", (priority, target["seq"]))
+                    outcome = "reordered"
+                elif target["delivery"] != "delivered":
+                    raise Conflict("Control requires a confirmed worker binding; retry after delivery reconciliation")
+                else:
+                    bridge_id = target["bridge_id"]
+            db.execute("""
+                INSERT INTO relay_controls (control_id, owner, request_id, route, action,
+                                            job_id, bridge_id, priority, outcome)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (uuid4().hex, owner, request_id, route, action, job_id, bridge_id, priority, outcome))
+            return queue_controls.receipt(db.execute(lookup, (owner, request_id)).fetchone())
+
+    def _worker_control(self, db, route, payload):
+        if len(payload) != 1:
+            control_id = _string(payload.get("control_id"))
+            outcome = _string(payload.get("outcome"))
+            row = db.execute(
+                "SELECT * FROM relay_controls WHERE route=? AND control_id=?", (route, control_id)
+            ).fetchone()
+            if row is None:
+                raise LookupError("Control was not found")
+            if outcome not in queue_controls.OUTCOMES[row["action"]]:
+                raise ValueError("Invalid outcome for control action")
+            if row["outcome"] is not None:
+                if row["outcome"] != outcome:
+                    raise Conflict("Control outcome already recorded")
+                return {"version": 1, "ok": True}
+            previous = db.execute(
+                "SELECT 1 FROM relay_controls WHERE route=? AND seq<? AND outcome IS NULL LIMIT 1",
+                (route, row["seq"]),
+            ).fetchone()
+            if previous is not None:
+                raise Conflict("Earlier control must be acknowledged first")
+            db.execute("UPDATE relay_controls SET outcome=? WHERE seq=?", (outcome, row["seq"]))
+            return {"version": 1, "ok": True}
+
+        row = db.execute("""
+            SELECT control_id, action, bridge_id, priority
+            FROM relay_controls WHERE route=? AND outcome IS NULL ORDER BY seq LIMIT 1
+        """, (route,)).fetchone()
+        return {"version": 1, "control": dict(row) if row is not None else None}
 
     def worker(
         self,
@@ -660,6 +768,8 @@ class QueueRelayStore:
         _json(payload)
         with self._transaction() as db:
             now = self.clock()
+            if operation == "control":
+                return self._worker_control(db, route, payload)
             if operation == "claim":
                 return self._claim(db, route, payload["limit"], now)
             if operation == "uncertain":
@@ -879,6 +989,13 @@ class QueueRelayStore:
         )
         return {"version": 1, "ok": True, "observed_at": now}
 
+    @staticmethod
+    def _claim_payload(row: sqlite3.Row) -> dict[str, Any]:
+        request = json.loads(row["payload"])
+        if row["admission_priority"] is not None:
+            request["priority"] = row["admission_priority"]
+        return request
+
     def _claim(self, db: sqlite3.Connection, route: str, limit: Any, now: float) -> dict[str, Any]:
         if type(limit) is not int or not 1 <= limit <= MAX_BATCH:
             raise ValueError("Invalid claim limit")
@@ -892,8 +1009,10 @@ class QueueRelayStore:
         claims = []
         for row in db.execute(
             """
-            SELECT seq, bridge_id, payload FROM relay_requests
-            WHERE route = ? AND delivery = 'pending' ORDER BY seq LIMIT ?
+            SELECT seq, bridge_id, payload, admission_priority FROM relay_requests
+            WHERE route = ? AND delivery = 'pending'
+            ORDER BY COALESCE(admission_priority, json_extract(payload, '$.priority'), 0) DESC, seq
+            LIMIT ?
             """,
             (route, limit),
         ).fetchall():
@@ -911,7 +1030,7 @@ class QueueRelayStore:
                     "bridge_id": row["bridge_id"],
                     "lease_id": lease_id,
                     "deadline": deadline,
-                    "request": json.loads(row["payload"]),
+                    "request": self._claim_payload(row),
                     "route": route,
                 }
             )
@@ -1010,7 +1129,7 @@ class QueueRelayStore:
         )
         rows = db.execute(
             """
-            SELECT bridge_id, lease_id, deadline, payload FROM relay_requests
+            SELECT bridge_id, lease_id, deadline, payload, admission_priority FROM relay_requests
             WHERE route = ? AND delivery = 'delivery_uncertain'
             ORDER BY seq LIMIT ?
             """,
@@ -1023,7 +1142,7 @@ class QueueRelayStore:
                     "bridge_id": row["bridge_id"],
                     "lease_id": row["lease_id"],
                     "deadline": row["deadline"],
-                    "request": json.loads(row["payload"]),
+                    "request": self._claim_payload(row),
                 }
                 for row in rows
             ],
@@ -1086,6 +1205,12 @@ class QueueRelayStore:
         snapshot = json.loads(row["snapshot"])
         state = snapshot.get("state") if isinstance(snapshot, dict) else None
         if state not in TERMINAL:
+            return []
+        result = snapshot["result"]
+        error = result.get("error") if isinstance(result, dict) else None
+        if snapshot["attempts"] == 0 and isinstance(error, dict) and error.get("code") in (
+            "queue_cancelled", "queue_skipped"
+        ):
             return []
         payload = json.loads(row["payload"]) if row["payload"] else {}
         return build_task_participation_memories(row, payload, snapshot)
