@@ -85,10 +85,10 @@ many profiles — grants are many-to-many.
 |---|---|---|
 | `resolve_companion(query)` | `GET /profiles/resolve` | authenticated; visible profiles only |
 | `boot(profile_id)` | `POST /profiles/{id}/boot` | `boot` |
-| `remember(profile_id, kind, content, tags=[])` | `POST /profiles/{id}/memories` | `remember` |
+| `remember(profile_id, kind, content, tags=[], category="conversational")` | `POST /profiles/{id}/memories` | `remember` |
 | `search_context(profile_id, query, limit=20)` | `GET /profiles/{id}/context/search` | `search`, `records:read` |
 | `get_closeout(profile_id, closeout_id)` | `GET /profiles/{id}/closeouts/{closeout_id}` | `records:read` |
-| `closeout(profile_id, notes, new_state)` | `POST /profiles/{id}/closeout` | `closeout` (MCP uses a prepare-code-confirm flow; the HTTP route is unchanged) |
+| `closeout(profile_id, facts="", texture="", exchange="", notes="", category="conversational", technical=None)` | `POST /profiles/{id}/closeout` | `closeout` (MCP uses a prepare-code-confirm flow) |
 | `propose_store(profile_id, name, purpose, schema)` | `POST /profiles/{id}/stores` | `stores:propose` |
 | `list_stores(profile_id)` | `GET /profiles/{id}/stores` | `records:read` |
 | `get_store(profile_id, name)` | `GET /profiles/{id}/stores/{name}` | `records:read` |
@@ -162,3 +162,18 @@ never printed; backend 401/403 abort with a clear message.
 - Synchronous `httpx.Client`; fine for a single-assistant bridge.
 - No streaming, no pagination beyond the backend's `limit` params.
 - No secret rotation helper — revoke and re-issue via `AccessControl`.
+
+
+C-01 keeps legacy calls working with the conversational default. MCP technical
+closeout is two-phase: `closeout(profile_id=..., category="technical")`, then
+`closeout(code=..., technical={...}, notes=...)`. The signed one-time code binds
+profile **and category**; callers cannot switch either at completion. Existing
+v1 codes without a category remain conversational. Expiration, replay rejection
+and retry after failed persistence retain their existing behavior. There is no
+server-global current mode; callers explicitly select the write category.
+
+The [technical contract and hydration matrix](API.md#continuity-categories-c-01)
+define the required fields. Search and exact lookup remain cross-category under
+the same grants. Refresh connector metadata after a separately authorized
+rollout to discover `category` and `technical`; no rollout is implied by these
+source changes.

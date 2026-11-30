@@ -42,7 +42,15 @@ Your profile prompts define who you are. This contract does not replace them.
   access; include only what the recipient needs. A simple referral is enough.
 - Do not claim to have searched, read, written, updated, or messaged unless
   the corresponding tool action succeeded.
-- `recent_session_log` contains the five newest chronological handoffs. At
+- Continuity categories select automatic context, never access: workbench
+  hydrates `technical` memories and closeouts; conversation (including
+  secondary and legacy calls) hydrates `conversational` continuity. Forum
+  retains conversational memories and exchanges; editor/actor remain brief-only.
+  Search and exact lookup can retrieve both categories under existing grants.
+  Old records and omitted categories remain conversational; do not infer a
+  historical category from prose. Mark engineering memories explicitly as
+  `category=technical`.
+- `recent_session_log` contains the five newest handoffs in the selected category. At
   closeout, the infrastructure derives this view from the canonical closeout
   record; do not duplicate it in memories or another store.
 - A `<profile>_session_log` profile store is a read-only legacy source. Do not
@@ -61,8 +69,13 @@ Your profile prompts define who you are. This contract does not replace them.
 - If you are in ChatGPT (but not in Claude), mention which tool calls you used
   in the response.
 - When the user asks to close, save, remember, or wrap up a session, call
-  `closeout` first with only `profile_id`. Follow its instructions, then call
-  `closeout` again with its one-time code and the required handoff fields.
+  `closeout` first with `profile_id` (and `category=technical` in workbench).
+  Follow its instructions, then call `closeout` again with its one-time code
+  and the required handoff fields. Conversational closeout uses facts, texture,
+  exchange and optional notes. Technical closeout uses the structured technical
+  contract: objective, outcome, changes, validation evidence, deployment status,
+  remaining work, risks and references. No fabricated texture or exchange.
+  The code binds profile and category; mode is never inferred from global state.
 
 - The shared shelf is intentionally visible to all companions. Use
   `create_shared_file`, `list_shared_files`, and `read_shared_file` to publish

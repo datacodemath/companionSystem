@@ -196,6 +196,13 @@ class Store:
         self._local = threading.local()
         self.db.executescript(SCHEMA)
         self._migrate_prompt_sections()
+        with self.db:
+            for table in ("memory_events", "closeouts"):
+                existing = {r["name"] for r in self.db.execute(f"PRAGMA table_info({table})")}
+                if "category" not in existing:
+                    self.db.execute(f"ALTER TABLE {table} ADD COLUMN category TEXT NOT NULL DEFAULT 'conversational'")
+                if table == "closeouts" and "technical" not in existing:
+                    self.db.execute("ALTER TABLE closeouts ADD COLUMN technical TEXT NOT NULL DEFAULT '{}'")
         columns = {row["name"] for row in self.db.execute("PRAGMA table_info(closeouts)")}
         profile_columns = {row["name"] for row in self.db.execute("PRAGMA table_info(profiles)")}
         with self.db:
@@ -553,7 +560,7 @@ class Store:
         self._require_profile(profile_id)
         rows = self.db.execute(
             "SELECT texture, exchange FROM closeouts WHERE profile_id=? "
-            "AND texture <> '' AND exchange <> '' "
+            "AND category='conversational' AND texture <> '' AND exchange <> '' "
             "ORDER BY created_at DESC LIMIT ?", (profile_id, limit)
         ).fetchall()
         return [
@@ -570,7 +577,7 @@ class Store:
 
     # -- core operations -----------------------------------------------------
 
-    def boot(self, profile_id: str, recent_events: int | None = None) -> dict:
+    def boot(self, profile_id: str, recent_events: int | None = None, category: str = "conversational") -> dict:
         """Everything needed to start a session for this profile.
 
         The number of recent memories honors the profile's
@@ -590,9 +597,16 @@ class Store:
         state_row = self.db.execute(
             "SELECT state, updated_at FROM compact_state WHERE profile_id=?", (profile_id,)
         ).fetchone()
+        if category not in {"conversational", "technical"}:
+            raise MalformedRecord("invalid continuity category")
+        if category == "technical":
+            state_row = self.db.execute(
+                "SELECT new_state AS state, created_at AS updated_at FROM closeouts "
+                "WHERE profile_id=? AND category='technical' ORDER BY created_at DESC, id DESC LIMIT 1",
+                (profile_id,)).fetchone()
         events = self.db.execute(
-            "SELECT * FROM memory_events WHERE profile_id=? ORDER BY created_at DESC LIMIT ?",
-            (profile_id, recent_events),
+            "SELECT * FROM memory_events WHERE profile_id=? AND category=? ORDER BY created_at DESC LIMIT ?",
+            (profile_id, category, recent_events),
         ).fetchall()
         return {
             # ``description`` is legacy registry metadata superseded by the
@@ -626,13 +640,16 @@ class Store:
         tags = event.get("tags", [])
         if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
             raise MalformedMemoryEvent("tags must be a list of strings")
+        category = event.get("category", "conversational")
+        if category not in {"conversational", "technical"}:
+            raise MalformedMemoryEvent("invalid continuity category")
         eid = str(uuid.uuid4())
         now = time.time()
         with self.db:
             self.db.execute(
-                "INSERT INTO memory_events (id, profile_id, kind, content, tags, created_at)"
-                " VALUES (?,?,?,?,?,?)",
-                (eid, profile_id, kind, content, json.dumps(tags), now),
+                "INSERT INTO memory_events (id, profile_id, kind, content, tags, created_at, category)"
+                " VALUES (?,?,?,?,?,?,?)",
+                (eid, profile_id, kind, content, json.dumps(tags), now, category),
             )
         return self._event_dict(self.db.execute(
             "SELECT * FROM memory_events WHERE id=?", (eid,)).fetchone())
@@ -713,7 +730,7 @@ class Store:
         return row
 
     def update_memory(self, profile_id: str, event_id: str, kind: str | None = None,
-                      content: str | None = None, tags: list[str] | None = None) -> dict:
+                      content: str | None = None, tags: list[str] | None = None, category: str | None = None) -> dict:
         """Self-service edit: a companion may revise its own memory events.
         Not a backend/admin action — same trust level as remember()."""
         self._require_profile(profile_id)
@@ -726,6 +743,11 @@ class Store:
                                  or not all(isinstance(t, str) for t in tags)):
             raise MalformedMemoryEvent("tags must be a list of strings")
         sets, params = [], []
+        if category is not None:
+            if category not in {"conversational", "technical"}:
+                raise MalformedMemoryEvent("invalid continuity category")
+            sets.append("category=?")
+            params.append(category)
         if kind is not None:
             sets.append("kind=?")
             params.append(kind)
@@ -1041,7 +1063,7 @@ class Store:
         literal = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         like = f"%{literal}%"
         rows = self.db.execute(
-            "SELECT id, profile_id, facts, texture, exchange, notes, new_state, created_at "
+            "SELECT id, profile_id, facts, texture, exchange, notes, new_state, created_at, category, technical "
             "FROM closeouts WHERE profile_id=? AND ("
             "facts LIKE ? ESCAPE '\\' COLLATE NOCASE OR "
             "texture LIKE ? ESCAPE '\\' COLLATE NOCASE OR "
@@ -1051,7 +1073,7 @@ class Store:
             "ORDER BY created_at DESC, id DESC LIMIT ?",
             (profile_id, like, like, like, like, like, limit),
         ).fetchall()
-        return [dict(row) for row in rows]
+        return [self._closeout_dict(row) for row in rows]
 
     def get_closeout(self, profile_id: str, closeout_id: str) -> dict | None:
         """Read one canonical closeout by exact ID within its owning profile."""
@@ -1059,37 +1081,63 @@ class Store:
         if not isinstance(closeout_id, str) or not closeout_id:
             raise MalformedRecord("closeout_id must be a non-empty string")
         row = self.db.execute(
-            "SELECT id, profile_id, notes, facts, texture, exchange, new_state, created_at "
+            "SELECT id, profile_id, notes, facts, texture, exchange, new_state, created_at, category, technical "
             "FROM closeouts WHERE profile_id=? AND id=?",
             (profile_id, closeout_id),
         ).fetchone()
-        return dict(row) if row is not None else None
+        return self._closeout_dict(row) if row is not None else None
 
-    def closeout(self, profile_id: str, facts: str, texture: str, exchange: str,
-                 notes: str = "") -> dict:
-        """End a session; this one record drives every continuity projection."""
+    @staticmethod
+    def _closeout_dict(row):
+        result = dict(row)
+        result["technical"] = json.loads(result["technical"])
+        return result
+
+    def closeout(self, profile_id: str, facts: str = "", texture: str = "", exchange: str = "",
+                 notes: str = "", category: str = "conversational", technical: dict | None = None) -> dict:
+        """One canonical record, with independent category continuity projections."""
+        from .continuity import TechnicalCloseout
+        from pydantic import ValidationError
         self._require_profile(profile_id)
-        fields = {"facts": facts, "texture": texture, "exchange": exchange}
-        limits = {"facts": 1200, "texture": 700, "exchange": 800, "notes": 700}
-        for name, value in {**fields, "notes": notes}.items():
-            if not isinstance(value, str) or (name != "notes" and not value.strip()):
-                raise MalformedRecord(f"closeout requires non-empty {name}")
-            if len(value) > limits[name]:
-                raise MalformedRecord(f"closeout {name} exceeds {limits[name]} characters")
-        new_state = "\n\n".join(
-            [f"## Facts\n{facts.strip()}", f"## Texture\n{texture.strip()}",
-             f"## Meaningful exchange\n{exchange.strip()}"] +
-            ([f"## Notes\n{notes.strip()}"] if notes.strip() else []))
+        if category not in {"conversational", "technical"}:
+            raise MalformedRecord("invalid continuity category")
+        if category == "technical":
+            if facts or texture or exchange:
+                raise MalformedRecord("technical closeout uses technical, not facts/texture/exchange")
+            try:
+                technical = TechnicalCloseout.model_validate(technical).model_dump()
+            except ValidationError as exc:
+                raise MalformedRecord(str(exc)) from exc
+            new_state = "\n\n".join(f"## {key.replace('_', ' ').title()}\n{value.strip()}" for key,value in technical.items())
+            if len(new_state) > 8192:
+                raise MalformedRecord("technical handoff exceeds 8192 characters")
+            facts = new_state
+        else:
+            if technical is not None:
+                raise MalformedRecord("conversational closeout does not accept technical")
+            fields = {"facts": facts, "texture": texture, "exchange": exchange}
+            limits = {"facts": 1200, "texture": 700, "exchange": 800}
+            for name, value in fields.items():
+                if not isinstance(value, str) or not value.strip():
+                    raise MalformedRecord(f"closeout requires non-empty {name}")
+                if len(value) > limits[name]:
+                    raise MalformedRecord(f"closeout {name} exceeds {limits[name]} characters")
+            new_state = "\n\n".join([f"## Facts\n{facts.strip()}", f"## Texture\n{texture.strip()}",
+                                      f"## Meaningful exchange\n{exchange.strip()}"] +
+                                     ([f"## Notes\n{notes.strip()}"] if notes.strip() else []))
+        if not isinstance(notes, str) or len(notes) > 700:
+            raise MalformedRecord("closeout notes exceeds 700 characters")
         cid = str(uuid.uuid4())
         now = time.time()
         with self.db:
             self._migrate_legacy_session_log(profile_id)
             self.db.execute(
-                "INSERT INTO closeouts (id, profile_id, notes, facts, texture, exchange, new_state, created_at)"
-                " VALUES (?,?,?,?,?,?,?,?)", (cid, profile_id, notes, facts, texture, exchange, new_state, now))
-            self.db.execute(
-                "UPDATE compact_state SET state=?, updated_at=? WHERE profile_id=?",
-                (new_state, now, profile_id))
+                "INSERT INTO closeouts (id, profile_id, notes, facts, texture, exchange, new_state, created_at, category, technical)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?)", (cid, profile_id, notes, facts, texture, exchange, new_state, now, category, json.dumps(technical or {})))
+            if category == "conversational":
+                self.db.execute(
+                    "UPDATE compact_state SET state=?, updated_at=? WHERE profile_id=?",
+                    (new_state, now, profile_id))
         # The DB transaction above is the sole definition of "closeout
         # happened". The jsonl file is an advisory mirror for inspection only,
         # so nothing on this append path may propagate: doing so would 500 a
@@ -1100,7 +1148,7 @@ class Store:
         # whatever the cause (a serialization raise no less than a disk error).
         try:
             line = json.dumps({"id": cid, "facts": facts, "texture": texture,
-                               "exchange": exchange, "notes": notes, "new_state": new_state, "at": now})
+                               "exchange": exchange, "notes": notes, "new_state": new_state, "at": now, "category": category, "technical": technical or {}})
             with open(self.profiles_dir / profile_id / "closeouts.jsonl", "a") as f:
                 f.write(line + "\n")
         except Exception:
@@ -1108,7 +1156,7 @@ class Store:
                 "closeout jsonl mirror write failed for profile %s (closeout id %s), "
                 "DB is source of truth", profile_id, cid, exc_info=True)
         return {"id": cid, "profile_id": profile_id, "facts": facts, "texture": texture,
-                "exchange": exchange, "notes": notes, "new_state": new_state, "created_at": now}
+                "exchange": exchange, "notes": notes, "new_state": new_state, "created_at": now, "category": category, "technical": technical or {}}
 
     def _migrate_legacy_session_log(self, profile_id: str) -> None:
         """Absorb valid legacy rows inside the next ordinary closeout transaction."""
@@ -1150,7 +1198,7 @@ class Store:
             )
             self.db.execute("DELETE FROM dynamic_records WHERE id=?", (row["id"],))
 
-    def recent_session_log(self, profile_id: str, limit: int = 5) -> list[dict]:
+    def recent_session_log(self, profile_id: str, limit: int = 5, category: str = "conversational") -> list[dict]:
         """Return bounded chronological continuity, newest first and ID-free.
 
         Legacy ``<profile>_session_log`` dynamic-store rows are included so
@@ -1161,8 +1209,8 @@ class Store:
             raise MalformedRecord("session log limit must be between 1 and 20")
         rows = self.db.execute(
             "SELECT facts, texture, exchange, notes, created_at FROM closeouts "
-            "WHERE profile_id=? ORDER BY created_at DESC LIMIT ?",
-            (profile_id, limit),
+            "WHERE profile_id=? AND category=? ORDER BY created_at DESC LIMIT ?",
+            (profile_id, category, limit),
         ).fetchall()
         entries = [{
             "date": datetime.fromtimestamp(
@@ -1181,7 +1229,7 @@ class Store:
         tables = self.db.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='dynamic_records'"
         ).fetchone()
-        if tables is not None:
+        if tables is not None and category == "conversational":
             legacy = self.db.execute(
                 "SELECT data, created_at FROM dynamic_records "
                 "WHERE profile_id=? AND store_name=? ORDER BY created_at DESC LIMIT ?",
@@ -1240,5 +1288,5 @@ class Store:
     @staticmethod
     def _event_dict(row: sqlite3.Row) -> dict:
         return {"id": row["id"], "profile_id": row["profile_id"], "kind": row["kind"],
-                "content": row["content"], "tags": json.loads(row["tags"]),
+                "content": row["content"], "tags": json.loads(row["tags"]), "category": row["category"],
                 "created_at": row["created_at"]}

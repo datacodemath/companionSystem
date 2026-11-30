@@ -484,7 +484,7 @@ def test_initialize_and_list_tools(tmp_path, monkeypatch):
     assert discover["annotations"]["readOnlyHint"] is True
     closeout = next(tool for tool in tools if tool["name"] == "closeout")
     assert set(closeout["inputSchema"]["properties"]) == {
-        "profile_id", "code", "facts", "texture", "exchange", "notes",
+        "profile_id", "code", "facts", "texture", "exchange", "notes", "category", "technical",
     }
     assert closeout["inputSchema"]["required"] == []
     assert closeout["inputSchema"]["properties"]["notes"]["maxLength"] == 700
@@ -716,7 +716,7 @@ def test_mcp_tool_flow_and_logging(tmp_path, caplog):
     prepared = _call_tool(client, "closeout", {
         "profile_id": "tara",
     }).json()["result"]["structuredContent"]
-    assert set(prepared) == {"phase", "profile_id", "code", "expires_at", "instructions"}
+    assert set(prepared) == {"phase", "profile_id", "code", "expires_at", "instructions", "category"}
     assert prepared["phase"] == "prepared"
     assert prepared["profile_id"] == "tara"
 

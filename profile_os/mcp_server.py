@@ -32,6 +32,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from starlette.concurrency import run_in_threadpool
 
 from pydantic import ValidationError
+from .continuity import CATEGORY_SCHEMA, TECHNICAL_SCHEMA
 from .invocation import InvocationOptions, input_properties
 from .bridge import ToolBridge, ToolBridgeError
 from .staging_queue import StagingQueue
@@ -625,6 +626,7 @@ MCP_TOOLS = [
         "Append a durable memory event for a profile.",
         {
             "profile_id": _PROFILE_ID,
+            "category": CATEGORY_SCHEMA,
             "kind": {
                 "type": "string",
                 "enum": _MEMORY_KINDS,
@@ -673,10 +675,11 @@ MCP_TOOLS = [
     _tool(
         "update_memory",
         "Update Memory",
-        "Revise one of your own memory events (kind/content/tags). Self-service —"
+        "Revise one of your own memory events (kind/content/tags/category). Self-service —"
         " no approval needed, same trust level as remembering one.",
         {
             "profile_id": _PROFILE_ID,
+            "category": CATEGORY_SCHEMA,
             "event_id": {"type": "string"},
             "kind": {"type": "string", "enum": _MEMORY_KINDS},
             "content": {"type": "string"},
@@ -807,11 +810,13 @@ MCP_TOOLS = [
     _tool(
         "closeout",
         "Close Out",
-        "Call with only profile_id to prepare a closeout and receive a one-time code. "
-        "Then call again with code, facts, texture, exchange, and optional notes to persist it. "
-        "The code is profile-bound, expires in 30 minutes, and is single-use.",
+        "Call with profile_id and optional category (conversational by default, technical for workbench) to prepare a closeout and receive a one-time code. "
+        "Then call with code and facts/texture/exchange, or code and technical for the technical contract; notes are optional. "
+        "The code binds profile and category, expires in 30 minutes, and is single-use.",
         {
             "profile_id": _PROFILE_ID,
+            "category": CATEGORY_SCHEMA,
+            "technical": TECHNICAL_SCHEMA,
             "code": {"type": "string", "minLength": 1},
             "facts": {"type": "string", "maxLength": 1200},
             "texture": {"type": "string", "maxLength": 700,
@@ -1517,14 +1522,18 @@ class MCPToolRunner:
         self._closeout_signing_key = closeout_signing_key.encode("utf-8")
         self._closeout_code_state = closeout_code_state
 
-    def _prepare_closeout(self, profile_id: str) -> dict[str, Any]:
-        prepared = self.bridge.prepare_closeout(profile_id)
+    def _prepare_closeout(self, profile_id: str, category: str = "conversational") -> dict[str, Any]:
+        if category not in {"conversational", "technical"}:
+            raise ToolBridgeError(400, "invalid continuity category")
+        prepared = (self.bridge.prepare_closeout(profile_id, category=category)
+                    if category == "technical" else self.bridge.prepare_closeout(profile_id))
         expires_at = int(time.time()) + 30 * 60
         payload = {
             "v": 1,
             "p": profile_id,
             "exp": expires_at,
             "n": secrets.token_urlsafe(18),
+            "category": category,
         }
         encoded = _b64url(json.dumps(
             payload, sort_keys=True, separators=(",", ":"),
@@ -1535,12 +1544,13 @@ class MCPToolRunner:
         return {
             "phase": "prepared",
             "profile_id": profile_id,
+            "category": category,
             "code": f"poscloseout.v1.{encoded}.{signature}",
             "expires_at": expires_at,
             "instructions": prepared["instructions"],
         }
 
-    def _decode_closeout_code(self, code: Any) -> tuple[str, int, str]:
+    def _decode_closeout_code(self, code: Any) -> tuple[str, int, str, str]:
         if not isinstance(code, str):
             raise ToolBridgeError(400, "closeout code must be a string")
         parts = code.split(".")
@@ -1564,20 +1574,26 @@ class MCPToolRunner:
             raise ToolBridgeError(400, "invalid closeout code")
         if expires_at <= int(time.time()):
             raise ToolBridgeError(400, "closeout code has expired; prepare again")
-        return profile_id, expires_at, hashlib.sha256(code.encode("utf-8")).hexdigest()
+        category = payload.get("category", "conversational")
+        if category not in {"conversational", "technical"}:
+            raise ToolBridgeError(400, "invalid closeout category")
+        return profile_id, expires_at, hashlib.sha256(code.encode("utf-8")).hexdigest(), category
 
     def _complete_closeout(self, arguments: dict[str, Any]) -> dict[str, Any]:
-        profile_id, expires_at, digest = self._decode_closeout_code(arguments["code"])
+        profile_id, expires_at, digest, category = self._decode_closeout_code(arguments["code"])
+        required = {"technical"} if category == "technical" else {"facts", "texture", "exchange"}
+        if not required <= set(arguments) or set(arguments) - ({"code", "notes"} | required):
+            raise ToolBridgeError(400, "closeout fields must match the category bound to its code")
         if not self._closeout_code_state.acquire(digest, expires_at):
             raise ToolBridgeError(409, "closeout code has already been used or is in progress")
         try:
-            closeout = self.bridge.closeout(
-                profile_id,
-                arguments["facts"],
-                arguments["texture"],
-                arguments["exchange"],
-                arguments.get("notes", ""),
-            )
+            if category == "technical":
+                closeout = self.bridge.closeout(profile_id, category=category,
+                    technical=arguments["technical"], notes=arguments.get("notes", ""))
+            else:
+                closeout = self.bridge.closeout(
+                    profile_id, arguments["facts"], arguments["texture"],
+                    arguments["exchange"], arguments.get("notes", ""))
         except Exception:
             self._closeout_code_state.release(digest)
             raise
@@ -1738,6 +1754,7 @@ class MCPToolRunner:
                 arguments["kind"],
                 arguments["content"],
                 tags=arguments.get("tags") or [],
+                **({"category": arguments["category"]} if "category" in arguments else {}),
             )
         if name == "search_memories":
             return self.bridge.search_memories(
@@ -1761,6 +1778,7 @@ class MCPToolRunner:
                 kind=arguments.get("kind"),
                 content=arguments.get("content"),
                 tags=arguments.get("tags"),
+                **({"category": arguments["category"]} if "category" in arguments else {}),
             )
         if name == "forget":
             return self.bridge.forget(arguments["profile_id"], arguments["event_id"])
@@ -1814,16 +1832,14 @@ class MCPToolRunner:
             return self.bridge.delete_file(arguments["profile_id"], arguments["filename"])
         if name == "closeout":
             keys = set(arguments)
-            if keys == {"profile_id"}:
-                return self._prepare_closeout(arguments["profile_id"])
-            completion_required = {"code", "facts", "texture", "exchange"}
-            completion_allowed = completion_required | {"notes"}
-            if completion_required <= keys and keys <= completion_allowed:
+            if "profile_id" in keys and keys <= {"profile_id", "category"}:
+                return self._prepare_closeout(arguments["profile_id"], arguments.get("category", "conversational"))
+            if "code" in keys:
                 return self._complete_closeout(arguments)
             raise ToolBridgeError(
                 400,
-                "closeout accepts exactly {profile_id} to prepare, or "
-                "{code, facts, texture, exchange, notes?} to persist",
+                "closeout accepts {profile_id, category?} to prepare, or "
+                "{code, facts, texture, exchange, notes?} / {code, technical, notes?} to persist",
             )
         if name == "list_stores":
             return self.bridge.list_stores(arguments["profile_id"])
