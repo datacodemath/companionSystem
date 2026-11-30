@@ -152,6 +152,7 @@ def test_no_tool_bypasses_api_authorization(tmp_path):
         "delete_file": {"profile_id": "tara", "filename": "f.txt"},
         "search_memories": {"profile_id": "tara", "query": "x"},
         "search_context": {"profile_id": "tara", "query": "x"},
+        "get_closeout": {"profile_id": "tara", "closeout_id": "938cb5a9-0515-4b28-a896-32c5640eaa10"},
         "prepare_closeout": {"profile_id": "tara"},
         "closeout": {"profile_id": "tara", "facts": "s", "texture": "t", "exchange": "User: s."},
         "propose_store": {"profile_id": "tara", "name": "n1", "purpose": "p",

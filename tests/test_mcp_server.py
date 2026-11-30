@@ -456,8 +456,8 @@ def test_initialize_and_list_tools(tmp_path, monkeypatch):
     assert r.status_code == 200
     tools = r.json()["result"]["tools"]
     names = {tool["name"] for tool in tools}
-    assert len(names) == 30
-    assert {"closeout", "search_memories",
+    assert len(names) == 31
+    assert {"closeout", "get_closeout", "search_memories",
             "set_messages_read_status"} <= names
     assert not names & {"whoami", "resolve_companion", "list_profiles",
                         "boot_profile", "start_session", "start_session_forum",
@@ -512,7 +512,7 @@ def test_list_tools_can_omit_output_schemas(tmp_path, monkeypatch):
     r = client.post("/mcp", json=_rpc("tools/list"), headers=_bearer())
     assert r.status_code == 200
     tools = r.json()["result"]["tools"]
-    assert len(tools) == 30
+    assert len(tools) == 31
     for tool in tools:
         assert set(tool) == {"name", "title", "description", "inputSchema", "annotations"}
 
