@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import threading
 import time
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 
@@ -21,25 +23,27 @@ from profile_os.mcp_server import (
 from test_mcp_server import FakeBridge, ORIGIN, PUBLIC_BASE, _rpc
 
 
-TASK_SYSTEM = Path(os.environ.get("R01_TASK_SYSTEM_ROOT", "/home/agent/tasks")).resolve()
+TASK_SYSTEM = Path(os.environ.get("TASK_SYSTEM_CHECKOUT", os.environ.get(
+    "R01_TASK_SYSTEM_ROOT", "/home/agent/tasks",
+))).resolve()
 OWNER_TOKEN = "task-system-integration-owner"
 WORKER_TOKEN = "task-system-integration-worker"
 
 
-def _load_task_system_relay():
+def _load_task_system_relay(module_name="relay_worker"):
     """Load task-system modules without leaving its local queue.py shadowing stdlib."""
     if not (TASK_SYSTEM / "relay_worker.py").is_file():
         pytest.skip("task-system checkout is unavailable")
     vendor = TASK_SYSTEM / "vendor/task-system-executor"
     sys.path[:0] = [str(TASK_SYSTEM), str(vendor)]
     try:
-        for module_name in ("io_models", "task_executor"):
-            if module_name not in sys.modules:
+        for dependency in ("io_models", "task_executor"):
+            if dependency not in sys.modules:
                 spec = importlib.util.spec_from_file_location(
-                    module_name, TASK_SYSTEM / f"{module_name}.py"
+                    dependency, TASK_SYSTEM / f"{dependency}.py"
                 )
                 module = importlib.util.module_from_spec(spec)
-                sys.modules[module_name] = module
+                sys.modules[dependency] = module
                 assert spec.loader is not None
                 spec.loader.exec_module(module)
 
@@ -51,7 +55,7 @@ def _load_task_system_relay():
         queue_spec.loader.exec_module(task_queue)
         try:
             relay_spec = importlib.util.spec_from_file_location(
-                "task_system_relay_worker", TASK_SYSTEM / "relay_worker.py"
+                f"task_system_{module_name}", TASK_SYSTEM / f"{module_name}.py"
             )
             relay = importlib.util.module_from_spec(relay_spec)
             sys.modules[relay_spec.name] = relay
@@ -259,3 +263,68 @@ def test_remote_controls_round_trip_against_candidate_worker(tmp_path, monkeypat
             assert receipt["receipt"]["error"]["code"] == code
         assert order == ["move", "first"]
         assert tool("get_task", job_id=jobs["first"])["state"] == "done"
+
+
+
+def test_development_partial_snapshot_round_trip_against_companions_app(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(TASK_SYSTEM / "vendor/task-system-executor"))
+    development, task_queue = _load_task_system_relay("development_worker")
+    from executor_slice_01.contracts import ExecutionOutput
+    from test_queue_relay import _call_tool, _make_client, CHAT1_TOKEN, WORKER_YOGA_TOKEN
+
+    checkout = tmp_path / "workspace"
+    checkout.mkdir()
+    git = ["git", "-C", str(checkout)]
+    for args in (
+        ["init", "-b", "staging"],
+        ["remote", "add", "origin", "https://github.com/datacodemath/task-system.git"],
+        ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+         "commit", "--allow-empty", "-m", "fixture"],
+    ):
+        subprocess.run(git + args, check=True, capture_output=True)
+    mapping = json.dumps({"datacodemath/task-system": {"staging": str(checkout)}})
+    monkeypatch.setenv("TASK_REPOSITORY_WORKTREES", mapping)
+
+    with _make_client(
+        tmp_path, queue_default_route="yoga-staging",
+        queue_environment_routes={"development": "yoga-staging"},
+        queue_callers=[QueueCallerBinding(token=CHAT1_TOKEN, owner="andres", route="yoga-staging")],
+        queue_workers=[QueueWorkerBinding(token=WORKER_YOGA_TOKEN, route="yoga-staging", worker_id="staging")],
+    ) as http:
+        request = {"request_id": "development:a04-integration", "task": "Review fixture",
+                   "environment": "development", "companion": "limo"}
+        submitted = _call_tool(http, CHAT1_TOKEN, "queue_task", request).json()["result"]
+        assert not submitted["isError"]
+        job_id = submitted["structuredContent"]["job_id"]
+
+        def transport(host, port, path, headers, body, timeout):
+            response = http.post(path.removeprefix(development.DevelopmentRelay.endpoint_prefix),
+                                 content=body, headers=headers)
+            assert response.status_code == 200, response.text
+            return response.content
+
+        database = tmp_path / "worker.sqlite3"
+        relay = development.DevelopmentRelay(
+            "https://companions.local" + development.DevelopmentRelay.endpoint_prefix, WORKER_YOGA_TOKEN, database,
+            resolver=development.WorktreeResolver(tmp_path, mapping),
+            repository="datacodemath/task-system", branch="staging", companion_id="limo",
+            transport=transport,
+        )
+        relay.initialize()
+        assert relay.poll_once() == {"delivered": 1, "published": 0, "rejected": 0}
+
+        def execute(payload, **_):
+            assert payload["development_target"]["repository"] == "datacodemath/task-system"
+            return ExecutionOutput(
+                status="completed", session_id=None,
+                result=json.dumps({"task_outcome": "partial", "remaining_work": "Finish the review"}),
+                error=None, execution_metadata={"domain_state": "partial", "result_partial": True},
+            )
+
+        task_queue.work(database, execution_executor=execute, require_acknowledgment=True)
+        relay.flush_completed()
+        fetched = _call_tool(http, CHAT1_TOKEN, "get_task", {"job_id": job_id}).json()["result"]
+        receipt = fetched["structuredContent"]["receipt"]
+        assert fetched["structuredContent"]["state"] == "partial"
+        assert receipt["status"] == "completed" and receipt["task_outcome"] == "partial"
+        assert receipt["result_is_partial"] is True
