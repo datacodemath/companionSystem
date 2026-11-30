@@ -37,6 +37,7 @@ import urllib.parse
 import httpx
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from .continuity import CATEGORY_SCHEMA, TECHNICAL_SCHEMA
 from .sign import sign_request
 from .invocation import input_properties
 from .tool_schemas import (
@@ -185,7 +186,7 @@ TOOLS = [
     # update_own_description intentionally not exposed. The legacy method and
     # backend route remain available to administrative clients.
     _tool("remember", "Append a memory event to a profile.",
-          {"profile_id": _PID,
+          {"category": CATEGORY_SCHEMA, "profile_id": _PID,
            "kind": {"type": "string", "enum": MEMORY_KINDS,
                     "description": "memory kind; use 'note' when unsure"},
            "content": {"type": "string"},
@@ -207,9 +208,9 @@ TOOLS = [
                           " the requested profile. IDs are not searched in closeout text.",
           {"profile_id": _PID, "closeout_id": {"type": "string"}},
           ["profile_id", "closeout_id"]),
-    _tool("update_memory", "Revise one of your own memory events (kind/content/tags)."
+    _tool("update_memory", "Revise one of your own memory events (kind/content/tags/category)."
                           " Self-service — no approval needed, same as remembering one.",
-          {"profile_id": _PID,
+          {"category": CATEGORY_SCHEMA, "profile_id": _PID,
            "event_id": {"type": "string"},
            "kind": {"type": "string", "enum": MEMORY_KINDS},
            "content": {"type": "string"},
@@ -287,16 +288,16 @@ TOOLS = [
           {"profile_id": _PID, "filename": {"type": "string"}},
           ["profile_id", "filename"]),
     _tool("prepare_closeout", "Use this when the user says they are done with the session. This gives instructions on how to update stores and use closeout when done.",
-          {"profile_id": _PID}, ["profile_id"]),
-    _tool("closeout", "Close a session with facts, concrete continuity texture (rapport, tone, pacing, or an unresolved concern), and a short verbatim meaningful exchange; notes are optional.",
-          {"profile_id": _PID,
-           "facts": {"type": "string", "maxLength": 1200},
+          {"category": CATEGORY_SCHEMA, "profile_id": _PID}, ["profile_id"]),
+    _tool("closeout", "Close a conversational session with facts, texture and exchange, or category=technical with the structured technical contract; notes are optional.",
+          {"category": CATEGORY_SCHEMA, "profile_id": _PID,
+           "technical": TECHNICAL_SCHEMA, "facts": {"type": "string", "maxLength": 1200},
            "texture": {"type": "string", "maxLength": 700,
                        "description": "Concrete cues that help the next session retain rapport and tone; not a generic adjective. Preserve only what remains relevant."},
            "exchange": {"type": "string", "maxLength": 800},
            "notes": {"type": "string"},
           },
-          ["profile_id", "facts", "texture", "exchange"]),
+          ["profile_id"]),
     _tool("propose_store", "Propose a dynamic store (needs admin approval before writes).",
           {"profile_id": _PID,
            "name": {"type": "string"},
@@ -500,10 +501,10 @@ class ToolBridge:
         })
 
     def remember(self, profile_id: str, kind: str, content: str,
-                 tags: list[str] | None = None):
+                 tags: list[str] | None = None, category: str = "conversational"):
         return self._request("POST", f"/profiles/{profile_id}/memories",
                              json={"kind": kind, "content": content,
-                                   "tags": tags or []})
+                                   "tags": tags or [], "category": category})
 
     def upsert_task_participation_memory(
         self,
@@ -559,8 +560,8 @@ class ToolBridge:
             "GET", f"/profiles/{profile_id}/closeouts/{closeout_path_id}")
 
     def update_memory(self, profile_id: str, event_id: str, kind: str | None = None,
-                      content: str | None = None, tags: list[str] | None = None):
-        body = {"kind": kind, "content": content, "tags": tags}
+                      content: str | None = None, tags: list[str] | None = None, category: str | None = None):
+        body = {"kind": kind, "content": content, "tags": tags, "category": category}
         return self._request("PATCH", f"/profiles/{profile_id}/memories/{event_id}",
                              json=body)
 
@@ -630,14 +631,16 @@ class ToolBridge:
         self._request("DELETE", f"/profiles/{profile_id}/files/{filename}")
         return {"deleted": True, "filename": filename}
 
-    def closeout(self, profile_id: str, facts: str, texture: str, exchange: str,
-                 notes: str = ""):
+    def closeout(self, profile_id: str, facts: str = "", texture: str = "", exchange: str = "",
+                 notes: str = "", category: str = "conversational", technical: dict | None = None):
         return self._request("POST", f"/profiles/{profile_id}/closeout",
                              json={"facts": facts, "texture": texture,
-                                   "exchange": exchange, "notes": notes})
+                                   "exchange": exchange, "notes": notes,
+                                   "category": category, "technical": technical})
 
-    def prepare_closeout(self, profile_id: str):
-        return self._request("POST", f"/profiles/{profile_id}/closeout/prepare")
+    def prepare_closeout(self, profile_id: str, category: str = "conversational"):
+        return self._request("POST", f"/profiles/{profile_id}/closeout/prepare",
+                             params={"category": category})
 
     def create_project(self, profile_id: str, name: str, purpose: str, schema: dict):
         return self._request("POST", f"/profiles/{profile_id}/projects",

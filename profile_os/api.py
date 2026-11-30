@@ -27,6 +27,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 from pydantic import BaseModel, Field, field_validator
 from typing import Any
 
+from .continuity import Category, TechnicalCloseout, technical_contract
 from .shared_files import SharedFiles, SharedFileExists
 from .invocation import InvocationOptions, build_invocation
 from . import seed
@@ -96,12 +97,14 @@ def _request_is_read_only(method: str, path: str) -> bool:
 
 
 class MemoryEventIn(BaseModel):
+    category: Category = "conversational"
     kind: str
     content: str
     tags: list[str] = Field(default_factory=list)
 
 
 class MemoryEventUpdateIn(BaseModel):
+    category: Category | None = None
     kind: str | None = None
     content: str | None = None
     tags: list[str] | None = None
@@ -165,9 +168,11 @@ class IronswornSheetUpdateIn(BaseModel):
 
 
 class CloseoutIn(BaseModel):
-    facts: str
-    texture: str
-    exchange: str
+    category: Category = "conversational"
+    technical: TechnicalCloseout | None = None
+    facts: str = ""
+    texture: str = ""
+    exchange: str = ""
     notes: str = ""
 
 
@@ -1090,7 +1095,7 @@ def create_app(data_dir: str = DATA_DIR, do_seed: bool = True,
         return closeout
 
     @app.post("/profiles/{profile_id}/closeout/prepare")
-    def prepare_closeout(profile_id: str, request: Request):
+    def prepare_closeout(profile_id: str, request: Request, category: Category = "conversational"):
         """Return the provider-neutral persistence review for session closeout."""
         _require("closeout", profile_id, request)
         _require("records:read", profile_id, request)
@@ -1105,10 +1110,14 @@ def create_app(data_dir: str = DATA_DIR, do_seed: bool = True,
             "After doing the thing, use `closeout` to finish the session.",
             "Let the companion close in its own voice.",
         ]
+        if category == "technical":
+            instructions = instructions[:2] + technical_contract() + [
+                "Do not write a separate session-log record; chronology is derived from closeout."]
         if closeout_rules:
-            instructions.insert(3, closeout_rules)
+            instructions.insert(2 if category == "technical" else 3, closeout_rules)
         return {
             "profile_id": profile_id,
+            "category": category,
             "instructions": instructions,
         }
 
@@ -1177,10 +1186,10 @@ def create_app(data_dir: str = DATA_DIR, do_seed: bool = True,
         """Self-service: a companion may revise its own memory events. Same
         grant as writing one (remember) — not a backend/admin action."""
         _require("remember", profile_id, request)
-        if body.kind is None and body.content is None and body.tags is None:
-            raise HTTPException(422, "at least one of kind/content/tags is required")
+        if body.kind is None and body.content is None and body.tags is None and body.category is None:
+            raise HTTPException(422, "at least one of kind/content/tags/category is required")
         return _wrap(store.update_memory, profile_id, event_id,
-                    body.kind, body.content, body.tags)
+                    body.kind, body.content, body.tags, body.category)
 
     @app.delete("/profiles/{profile_id}/memories/{event_id}", status_code=204)
     def delete_memory(profile_id: str, event_id: str, request: Request):
@@ -1360,7 +1369,8 @@ def create_app(data_dir: str = DATA_DIR, do_seed: bool = True,
     def closeout(profile_id: str, body: CloseoutIn, request: Request):
         _require("closeout", profile_id, request)
         return _wrap(store.closeout, profile_id, body.facts, body.texture,
-                     body.exchange, body.notes)
+                     body.exchange, body.notes, body.category,
+                     body.technical.model_dump() if body.technical is not None else None)
 
     # -- shared projects ------------------------------------------------------
 

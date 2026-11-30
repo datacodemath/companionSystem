@@ -105,7 +105,7 @@ subset of these operations over `POST /mcp` and `GET /mcp`; see
   (`id`, `profile_id`, `kind`, `content`, `tags`, `created_at`).
 - ★ `GET /profiles/{id}/memories/search?q=<text>&limit=20` — case-insensitive
   substring match over content and tags, newest first.
-- `PATCH /profiles/{id}/memories/{event_id}` `{kind?, content?, tags?}` →
+- `PATCH /profiles/{id}/memories/{event_id}` `{kind?, content?, tags?, category?}` →
   200, the updated event. Self-service — same `remember` grant, no admin
   approval — a companion may revise its own memory. At least one field
   required; 404 if the event doesn't exist under that profile; 422 for an
@@ -152,7 +152,9 @@ belong as a structured dynamic-store record.
 - ★ `POST /profiles/{id}/closeout` — end session. Body:
   `{"facts": "durable session facts", "texture": "concrete rapport/tone cues",
   "exchange": "short verbatim meaningful excerpt", "notes": "optional audit note"}` → 201.
-  Replaces compact state and appends to `closeouts.jsonl`.
+  Defaults to `category="conversational"`, replaces conversational compact
+  state and appends to the advisory `closeouts.jsonl` mirror. The database is
+  canonical; technical closeouts leave conversational compact state unchanged.
   **Compaction boundary:** the backend does not summarize. The *caller*
   (the assistant/model running the session) produces the compact state from
   those fields; the backend only validates and stores it verbatim. `texture`
@@ -302,3 +304,61 @@ production connection and configured route permissions.
   profiles and operations — not one key per profile. When enabled,
   `GET /profiles` is filtered to profiles the principal holds any grant on.
   See ACCESS_CONTROL.md.
+
+## Continuity categories (C-01)
+
+Memory creation accepts `category: "conversational" | "technical"`; memory
+updates may explicitly change it without replacing the ID. Omitted categories
+retain legacy conversational behavior. Startup migration adds columns with that
+default; it never classifies historical prose or rewrites old JSONL lines.
+Historical records, legacy session-log absorption, exact reads and searches
+remain available. Category does not grant, restrict, or replace any permission.
+
+| Automatic hydration | Selected continuity |
+| --- | --- |
+| Legacy session/boot, conversation, secondary | Conversational memories, state, logs and exchanges |
+| Workbench (full or delta) | Technical memories, latest technical state and five newest technical handoffs |
+| Forum | Conversational memories, state and exchanges; existing forum continuity |
+| Editor / actor | Brief only; no automatic episodic continuity |
+
+Limits apply after category selection. Workbench never borrows conversational
+state or rapport examples when no technical history exists. Conversational
+`recent_work` remains a separate explicit reflection feature. Search tools and
+exact closeout reads retrieve both categories under existing grants, independent
+of the active mode. Mode is not persisted as mutable global profile state.
+
+### Technical closeout contract
+
+`POST /profiles/{id}/closeout/prepare?category=technical` returns the technical
+review instructions. `POST /profiles/{id}/closeout` accepts:
+
+```json
+{
+  "category": "technical",
+  "technical": {
+    "objective": "C-01: scope automatic continuity",
+    "outcome": "completed",
+    "changes": "Describe the delivered change and affected artifacts.",
+    "validation": "Cite actual checks, results, evidence and unrun checks.",
+    "deployment_status": "Not deployed; no live acceptance performed.",
+    "remaining_work": "Review and separately authorized deployment.",
+    "risks": "State limitations and rollback/recovery details, or None.",
+    "references": "Repository, branch/commit, paths, roadmap IDs and receipts."
+  },
+  "notes": "Optional audit note"
+}
+```
+
+All eight technical fields are required; `outcome` is `completed`, `partial`, or
+`blocked`. Other fields contain nonblank strings of at most 1200 characters.
+The rendered technical handoff is bounded to 8192 characters. Explicitly record
+absence as `None`; do not manufacture rapport or a verbatim exchange. Technical
+payloads reject unknown fields. `facts`/`texture`/`exchange` must be empty or
+omitted for technical closeouts; conversational closeouts reject `technical`.
+Notes remain optional and bounded to 700 characters. The backend validates and
+stores caller-authored evidence; it does not independently certify the claims.
+
+Technical data is retained as a structured object, with a rendered copy in
+`facts`/`new_state` for existing readers and text search. No historical text is
+rewritten. Conversational writes preserve the latest technical state and vice
+versa. There is one canonical history, with category-filtered projections.

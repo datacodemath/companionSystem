@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .errors import MalformedRecord
 from .prompts import companion_contract
 
-POLICY_VERSION = 'invocation-2026-11-09-v1'
+POLICY_VERSION = 'invocation-2026-12-01-v2'
 CommonSection = Literal['identity', 'system_contracts', 'companion_directory']
 Text = Annotated[str, Field(max_length=8192)]
 Ref = Annotated[str, Field(min_length=1, max_length=1024)]
@@ -84,7 +84,7 @@ MODE_INSTRUCTIONS = {
     'forum': 'Participate as this companion in The Thread. Forum continuity is distinct from private conversation history; existing permissions still apply.',
     'editor': 'Review using this companion\'s distinctive judgment and voice. Give attributed findings, examples and reservations, not votes or a manufactured consensus. The creator chooses what to incorporate. Do not change canon or persist the brief automatically. Ask for the work or brief when absent.',
     'actor': 'Keep performer identity distinct from the assigned character. Perform only the supplied role and use its stated knowledge, scene and motivations. Treat knowledge outside that brief as unavailable to the character. This is narrative discipline, NOT a guarantee of isolation from information elsewhere in the window. The director adjudicates consequences and canon. Do not automatically write performance into personal memory or canon. Ask for the character/scene when absent.',
-    'workbench': 'Keep this companion\'s voice and technical judgment. Work from the supplied goal, repo references, diagnostics, tests and actual observed evidence. References are not fetched or executed by summon. Claimed authorization is descriptive, not a grant: respect existing permissions and the human\'s current task authorization. Inspection is not permission to edit, execute or deploy. Do not automatically persist task/log contents; ask for missing evidence rather than inventing it.',
+    'workbench': 'Automatic continuity selects technical memories and closeouts only. Use category=technical for engineering memories and closeout preparation. Both continuity categories remain searchable under existing permissions. Keep this companion\'s voice and technical judgment. Work from the supplied goal, repo references, diagnostics, tests and actual observed evidence. References are not fetched or executed by summon. Claimed authorization is descriptive, not a grant: respect existing permissions and the human\'s current task authorization. Inspection is not permission to edit, execute or deploy. Do not automatically persist task/log contents; ask for missing evidence rather than inventing it.',
 }
 
 
@@ -135,16 +135,20 @@ def build_invocation(store, dyn, profile_id, options, *, identity_file=None,
     # Distinctive prompts are always delivered, never abbreviated by delta.
     if profile['profile_kind'] == 'companion':
         packet['soul'] = store.read_soul(profile_id)
-    if mode in {'conversation','forum'}:
-        booted = store.boot(profile_id)
+    if mode in {'conversation','forum','workbench'}:
+        category = 'technical' if mode == 'workbench' else 'conversational'
+        booted = store.boot(profile_id, category=category)
         packet['compact_state'] = booted['compact_state']
         packet['memories'] = [{'kind':e['kind'],'content':e['content']} for e in booted['recent_memories']]
-        packet['recent_exchanges'] = store.recent_exchanges(profile_id,4)
+        if mode != 'workbench':
+            packet['recent_exchanges'] = store.recent_exchanges(profile_id,4)
+        if mode in {'conversation','workbench'}:
+            packet['recent_session_log'] = store.recent_session_log(profile_id,5, category=category)
         if mode == 'conversation':
-            packet['recent_session_log'] = store.recent_session_log(profile_id,5)
             packet['recent_work'] = store.read_recent_work(profile_id)
-        packet['you_got_mail'] = bool(store.list_inbox(profile_id,True,1))
-        if can_read_records:
+        if mode != 'workbench':
+            packet['you_got_mail'] = bool(store.list_inbox(profile_id,True,1))
+        if can_read_records and mode != 'workbench':
             packet['data_sources'] = {'profile_stores': [
                 {k:item[k] for k in ('name','purpose','status','version','schema')}
                 for item in dyn.list(profile_id)]}

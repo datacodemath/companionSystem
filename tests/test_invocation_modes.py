@@ -40,7 +40,7 @@ def test_legacy_packets_unchanged(env):
     assert 'thread_continuity' in forum
 
 
-@pytest.mark.parametrize('mode',['editor','actor','workbench'])
+@pytest.mark.parametrize('mode',['editor','actor'])
 def test_modes_keep_voice_avoid_private_autobiography_and_no_side_effects(env,mode,monkeypatch):
     app,c,b,r=env
     # Focused invocations must not even load private episodic context.

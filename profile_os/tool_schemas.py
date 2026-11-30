@@ -110,9 +110,12 @@ PROFILE_RESOLUTION = {
     ],
 }
 
+from .continuity import CATEGORY_SCHEMA, TECHNICAL_SCHEMA
+
 MEMORY_EVENT = {
     "type": "object",
     "properties": {
+        "category": CATEGORY_SCHEMA,
         "id": {"type": "string"},
         "profile_id": {"type": "string"},
         "kind": {"type": "string", "enum": MEMORY_KINDS},
@@ -192,6 +195,8 @@ HYDRATION_MEMORY = {
 CLOSEOUT = {
     "type": "object",
     "properties": {
+        "technical": {"type": "object"},
+        "category": CATEGORY_SCHEMA,
         "id": {"type": "string"},
         "profile_id": {"type": "string"},
         "notes": {"type": "string"},
@@ -369,6 +374,7 @@ CONTEXT_RESULT = {
 PREPARE_CLOSEOUT = {
     "type": "object",
     "properties": {
+        "category": CATEGORY_SCHEMA,
         "profile_id": {"type": "string"},
         "instructions": array_of({"type": "string"}),
     },
@@ -383,6 +389,7 @@ PREPARE_CLOSEOUT = {
 MCP_CLOSEOUT = {
     "type": "object",
     "properties": {
+        "category": CATEGORY_SCHEMA,
         "phase": {"type": "string", "enum": ["prepared", "closed"]},
         "profile_id": {"type": "string"},
         "code": {"type": "string"},

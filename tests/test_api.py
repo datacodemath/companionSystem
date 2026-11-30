@@ -453,7 +453,7 @@ def test_context_search_and_prepare_closeout_omit_redundant_sources(client):
     prepared = client.post("/profiles/tara/closeout/prepare")
     assert prepared.status_code == 200
     body = prepared.json()
-    assert set(body) == {"profile_id", "instructions"}
+    assert set(body) == {"profile_id", "category", "instructions"}
     assert body["profile_id"] == "tara"
     assert "data_sources" not in body
     assert body["instructions"] == [

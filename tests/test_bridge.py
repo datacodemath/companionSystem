@@ -35,7 +35,7 @@ def _exercise_all_tools(bridge, profile="tara"):
     assert any(item["source_type"] == "memory"
                for item in bridge.search_context(profile, "bridged"))
     prepared = bridge.prepare_closeout(profile)
-    assert set(prepared) == {"profile_id", "instructions"}
+    assert set(prepared) == {"profile_id", "category", "instructions"}
     assert prepared["profile_id"] == profile
     Draft202012Validator(next(tool for tool in TOOLS if tool["name"] == "prepare_closeout")["outputSchema"]).validate(prepared)
     bridge.closeout(profile, "State after bridge demo.", "Routine bridge test.", "User: done.", "notes")

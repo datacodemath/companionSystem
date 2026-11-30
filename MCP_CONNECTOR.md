@@ -234,3 +234,11 @@ References:
 - MCP Streamable HTTP transport: https://modelcontextprotocol.io/specification/2025-06-18/basic/transports
 - MCP authorization: https://modelcontextprotocol.io/specification/2025-06-18/basic/authorization
 - Anthropic MCP connector docs: https://docs.anthropic.com/en/docs/agents-and-tools/mcp-connector
+
+
+C-01 adds explicit `category` to `remember`, `update_memory`, and closeout
+preparation. Workbench automatically hydrates only technical continuity;
+conversation selects conversational continuity. Both remain searchable with
+existing permissions. See [the contract](API.md#continuity-categories-c-01) and
+[the two-phase call shape](TOOL_BRIDGE.md). A connector metadata refresh is
+needed after deployment; existing calls keep the conversational default.
