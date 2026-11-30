@@ -159,6 +159,13 @@ belong as a structured dynamic-store record.
   should preserve concrete, still-relevant relationship cues rather than a
   generic mood label. `notes` is an audit trail, never an input to state.
 
+- `GET /profiles/{id}/context/search?q=...` searches historical closeouts by
+  a case-insensitive literal substring in `facts`, `texture`, `exchange`,
+  `notes`, or `new_state`; `%`, `_`, and `\\` are treated literally. Closeout
+  IDs are not searched. Use `GET /profiles/{id}/closeouts/{closeout_id}` for
+  an exact ID read; it returns 404 when the ID is absent from that profile and
+  requires the profile-scoped `records:read` grant.
+
 - `POST /profiles/{id}/session` includes `recent_exchanges`: up to four
   chronological `{texture, exchange}` anchors from recent closeouts. This is
   a bounded few-shot continuity aid, not a closeout-history export.

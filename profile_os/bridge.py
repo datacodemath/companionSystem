@@ -32,6 +32,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import urllib.parse
 
 import httpx
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -110,6 +111,7 @@ BRIDGE_OUTPUT_SCHEMAS = {
     "remember": MEMORY_EVENT,
     "search_memories": array_of(MEMORY_EVENT),
     "search_context": array_of(CONTEXT_RESULT),
+    "get_closeout": CLOSEOUT,
     "update_memory": MEMORY_EVENT,
     "forget": DELETED_MEMORY,
     "send_message": MESSAGE,
@@ -195,10 +197,16 @@ TOOLS = [
            "limit": {"type": "integer", "default": 20}},
           ["profile_id", "query"]),
     _tool("search_context", "Search memories, historical closeouts, profile stores, and joined shared"
-                            " projects in one call. Results identify their source.",
+                            " projects in one call. Results identify their source. Closeout matching"
+                            " is a case-insensitive literal substring over text fields; closeout IDs"
+                            " are excluded. Use get_closeout for an exact ID.",
           {"profile_id": _PID, "query": {"type": "string"},
            "limit": {"type": "integer", "default": 20}},
           ["profile_id", "query"]),
+    _tool("get_closeout", "Read one historical closeout by exact ID. Requires records:read for"
+                          " the requested profile. IDs are not searched in closeout text.",
+          {"profile_id": _PID, "closeout_id": {"type": "string"}},
+          ["profile_id", "closeout_id"]),
     _tool("update_memory", "Revise one of your own memory events (kind/content/tags)."
                           " Self-service — no approval needed, same as remembering one.",
           {"profile_id": _PID,
@@ -544,6 +552,11 @@ class ToolBridge:
     def search_context(self, profile_id: str, query: str, limit: int = 20):
         return self._request("GET", f"/profiles/{profile_id}/context/search",
                              params={"q": query, "limit": limit})
+
+    def get_closeout(self, profile_id: str, closeout_id: str):
+        closeout_path_id = urllib.parse.quote(closeout_id, safe="")
+        return self._request(
+            "GET", f"/profiles/{profile_id}/closeouts/{closeout_path_id}")
 
     def update_memory(self, profile_id: str, event_id: str, kind: str | None = None,
                       content: str | None = None, tags: list[str] | None = None):

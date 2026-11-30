@@ -245,6 +245,18 @@ class FakeBridge:
         return [{"source_type": "memory", "source_name": "memories", "item": item}
                 for item in self.search_memories(profile_id, query, limit)]
 
+    def get_closeout(self, profile_id, closeout_id):
+        return {
+            "id": closeout_id,
+            "profile_id": profile_id,
+            "notes": "",
+            "facts": "test facts",
+            "texture": "test texture",
+            "exchange": "User: done",
+            "new_state": "test facts",
+            "created_at": 1,
+        }
+
     def prepare_closeout(self, profile_id):
         return {
             "profile_id": profile_id,
@@ -864,6 +876,10 @@ def test_successful_structured_content_matches_declared_output_schema():
     call_and_validate("remember", {"profile_id": "tara", "kind": "note", "content": "x"})
     call_and_validate("search_memories", {"profile_id": "tara", "query": "x"})
     call_and_validate("search_context", {"profile_id": "tara", "query": "x"})
+    closeout = call_and_validate("get_closeout", {
+        "profile_id": "tara", "closeout_id": "938cb5a9-0515-4b28-a896-32c5640eaa10",
+    })
+    assert closeout["id"] == "938cb5a9-0515-4b28-a896-32c5640eaa10"
     move = call_and_validate("get_ironsworn_resource", {
         "profile_id": "tara", "resource": "move", "name": "Face Danger",
     })

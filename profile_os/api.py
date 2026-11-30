@@ -1032,7 +1032,7 @@ def create_app(data_dir: str = DATA_DIR, do_seed: bool = True,
 
     @app.get("/profiles/{profile_id}/context/search")
     def search_context(profile_id: str, q: str, request: Request, limit: int = 20):
-        """Search all durable sources the companion can legitimately read."""
+        """Search durable text by substring; closeout IDs are not searched."""
         _require("search", profile_id, request)
         _require("records:read", profile_id, request)
         if not q.strip():
@@ -1079,6 +1079,15 @@ def create_app(data_dir: str = DATA_DIR, do_seed: bool = True,
 
         results.sort(key=timestamp, reverse=True)
         return results[:limit]
+
+    @app.get("/profiles/{profile_id}/closeouts/{closeout_id}")
+    def get_closeout(profile_id: str, closeout_id: str, request: Request):
+        """Read one closeout by exact ID, authorized for this profile only."""
+        _require("records:read", profile_id, request)
+        closeout = _wrap(store.get_closeout, profile_id, closeout_id)
+        if closeout is None:
+            raise HTTPException(404, "closeout not found")
+        return closeout
 
     @app.post("/profiles/{profile_id}/closeout/prepare")
     def prepare_closeout(profile_id: str, request: Request):

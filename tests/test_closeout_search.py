@@ -8,7 +8,7 @@ from jsonschema import Draft202012Validator
 from profile_os.api import create_app
 from profile_os.bridge import ToolBridge
 from profile_os.mcp_server import MCPToolRunner, CloseoutCodeState
-from profile_os.tool_schemas import CONTEXT_RESULT
+from profile_os.tool_schemas import CLOSEOUT, CONTEXT_RESULT
 
 
 @pytest.fixture
@@ -63,6 +63,67 @@ def test_all_sources_sort_limit_literal_search_and_no_other_profiles(env):
     archive(store, "literal", facts=r"100%_safe\path")
     assert [r["id"] for r in store.search_closeouts("tara", "%_safe\\")] == ["literal"]
     assert store.search_closeouts("tara", "' OR 1=1 --") == []
+
+
+def test_exact_closeout_lookup_reads_existing_uuid_even_when_text_omits_it(env):
+    store, client, path = env
+    closeout_id = "938cb5a9-0515-4b28-a896-32c5640eaa10"
+    archive(store, closeout_id, facts="staging acceptance passed",
+            texture="short, evidence-led handoff", exchange="User: done")
+
+    # search_context remains a text search: a record's ID does not make it a hit.
+    search = client.get("/profiles/tara/context/search", params={"q": closeout_id})
+    assert search.status_code == 200 and search.json() == []
+
+    response = client.get(f"/profiles/tara/closeouts/{closeout_id}")
+    assert response.status_code == 200, response.text
+    assert response.json()["id"] == closeout_id
+    assert response.json()["facts"] == "staging acceptance passed"
+    assert closeout_id not in " ".join(response.json()[k] for k in
+                                       ("facts", "texture", "exchange", "notes", "new_state"))
+
+    runner = MCPToolRunner(
+        ToolBridge(client=client), closeout_signing_key="test",
+        closeout_code_state=CloseoutCodeState(str(path / "codes.db")))
+    result = runner.call("get_closeout", {
+        "profile_id": "tara", "closeout_id": closeout_id,
+    })
+    Draft202012Validator(CLOSEOUT).validate(result)
+    assert result["id"] == closeout_id
+
+
+def test_exact_closeout_lookup_returns_not_found_for_unknown_or_other_profile(env):
+    store, client, _ = env
+    other_profile_id = "e4120000-0000-4000-8000-000000000001"
+    archive(store, other_profile_id, profile="sidra", facts="private closeout")
+    missing = "e4120000-0000-4000-8000-000000000002"
+    assert client.get(f"/profiles/tara/closeouts/{missing}").status_code == 404
+    # An ID owned by a different profile is indistinguishable from an absent ID.
+    assert client.get(f"/profiles/tara/closeouts/{other_profile_id}").status_code == 404
+
+
+def test_exact_closeout_lookup_requires_profile_scoped_records_read(tmp_path):
+    app = create_app(data_dir=str(tmp_path / "data"), auth_enabled=True)
+    store = app.state.store
+    closeout_id = "e4120000-0000-4000-8000-000000000003"
+    archive(store, closeout_id, facts="owner-only archive")
+    access = app.state.access
+    principal = access.create_principal("app", "profile-scoped reader")
+    access.create_credential(principal["id"], "test", "read-only-secret")
+    headers = {"Authorization": "Bearer read-only-secret"}
+    with TestClient(app) as client:
+        assert client.get(
+            f"/profiles/tara/closeouts/{closeout_id}", headers=headers).status_code == 403
+        access.grant(principal["id"], "records:read", profile_id="tara")
+        assert client.get(
+            f"/profiles/tara/closeouts/{closeout_id}", headers=headers).status_code == 200
+        # Exact record reads need records:read, not the separate search grant.
+        assert client.get(
+            "/profiles/tara/context/search", params={"q": "owner-only"},
+            headers=headers).status_code == 403
+        # A grant for Tara cannot be used to address Sidra's records.
+        assert client.get(
+            f"/profiles/sidra/closeouts/{closeout_id}", headers=headers).status_code == 403
 
 
 def test_unmigrated_and_migrated_legacy_history_without_writes(env):

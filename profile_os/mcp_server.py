@@ -49,6 +49,7 @@ from .request_limits import (
 )
 from .tool_schemas import (
     APPROVAL,
+    CLOSEOUT,
     MCP_CLOSEOUT,
     CONTEXT_RESULT,
     DELETED_FILE,
@@ -515,6 +516,7 @@ MCP_OUTPUT_SCHEMAS = {
     "remember": MEMORY_EVENT,
     "search_memories": mcp_items(MEMORY_EVENT),
     "search_context": mcp_items(CONTEXT_RESULT),
+    "get_closeout": CLOSEOUT,
     "update_memory": MEMORY_EVENT,
     "forget": DELETED_MEMORY,
     "send_message": MESSAGE,
@@ -547,6 +549,7 @@ MCP_OUTPUT_SCHEMAS = {
 
 _READ_ONLY_TOOLS = {
     "resolve_companion", "discover_companions", "summon_companion", "search_memories", "search_context",
+    "get_closeout",
     "read_inbox", "list_files", "read_file", "get_ironsworn_resource",
     "list_stores", "query_records", "get_record", "list_shared_files", "read_shared_file",
     "get_task", "list_jobs",
@@ -651,13 +654,21 @@ MCP_TOOLS = [
         "search_context",
         "Search Durable Context",
         "Search memories, historical closeouts, profile stores, and joined shared projects together."
-        " Every result is labeled with its source.",
+        " Every result is labeled with its source. Closeout matching is a case-insensitive literal"
+        " substring over text fields, excluding record IDs; use get_closeout for an exact ID.",
         {
             "profile_id": _PROFILE_ID,
             "query": {"type": "string"},
             "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
         },
         ["profile_id", "query"],
+    ),
+    _tool(
+        "get_closeout",
+        "Get Closeout by Exact ID",
+        "Read one historical closeout by exact ID. Requires records:read for the requested profile.",
+        {"profile_id": _PROFILE_ID, "closeout_id": {"type": "string"}},
+        ["profile_id", "closeout_id"],
     ),
     _tool(
         "update_memory",
@@ -1740,6 +1751,9 @@ class MCPToolRunner:
                 arguments["query"],
                 limit=int(arguments.get("limit", 20)),
             )
+        if name == "get_closeout":
+            return self.bridge.get_closeout(
+                arguments["profile_id"], arguments["closeout_id"])
         if name == "update_memory":
             return self.bridge.update_memory(
                 arguments["profile_id"],

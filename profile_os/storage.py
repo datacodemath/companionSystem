@@ -1030,6 +1030,8 @@ class Store:
         Old rows may only have new_state/notes; migrated legacy session rows
         live in this same table. The advisory JSONL mirror is not another
         source of truth and must not create duplicate or resurrected records.
+        Search is a case-insensitive literal substring over closeout text fields;
+        record IDs are deliberately not part of this query.
         """
         self._require_profile(profile_id)
         if not isinstance(query, str) or not query.strip():
@@ -1050,6 +1052,18 @@ class Store:
             (profile_id, like, like, like, like, like, limit),
         ).fetchall()
         return [dict(row) for row in rows]
+
+    def get_closeout(self, profile_id: str, closeout_id: str) -> dict | None:
+        """Read one canonical closeout by exact ID within its owning profile."""
+        self._require_profile(profile_id)
+        if not isinstance(closeout_id, str) or not closeout_id:
+            raise MalformedRecord("closeout_id must be a non-empty string")
+        row = self.db.execute(
+            "SELECT id, profile_id, notes, facts, texture, exchange, new_state, created_at "
+            "FROM closeouts WHERE profile_id=? AND id=?",
+            (profile_id, closeout_id),
+        ).fetchone()
+        return dict(row) if row is not None else None
 
     def closeout(self, profile_id: str, facts: str, texture: str, exchange: str,
                  notes: str = "") -> dict:

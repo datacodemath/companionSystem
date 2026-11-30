@@ -87,6 +87,7 @@ many profiles — grants are many-to-many.
 | `boot(profile_id)` | `POST /profiles/{id}/boot` | `boot` |
 | `remember(profile_id, kind, content, tags=[])` | `POST /profiles/{id}/memories` | `remember` |
 | `search_context(profile_id, query, limit=20)` | `GET /profiles/{id}/context/search` | `search`, `records:read` |
+| `get_closeout(profile_id, closeout_id)` | `GET /profiles/{id}/closeouts/{closeout_id}` | `records:read` |
 | `closeout(profile_id, notes, new_state)` | `POST /profiles/{id}/closeout` | `closeout` (MCP uses a prepare-code-confirm flow; the HTTP route is unchanged) |
 | `propose_store(profile_id, name, purpose, schema)` | `POST /profiles/{id}/stores` | `stores:propose` |
 | `list_stores(profile_id)` | `GET /profiles/{id}/stores` | `records:read` |
@@ -94,6 +95,10 @@ many profiles — grants are many-to-many.
 | `add_records(profile_id, store_name, records)` | `POST …/stores/{name}/records/bulk` | `records:write` |
 | `query_records(profile_id, store_name, contains?, where?, fields?, order_by?, descending?, limit?)` | `GET/POST …/stores/{name}/records` | `records:read` |
 | `audit(profile_id, store_name=None, limit=100)` | `GET …/audit` | `audit:read` |
+
+`search_context` matches closeouts by a case-insensitive literal substring in
+their text fields (`facts`, `texture`, `exchange`, `notes`, `new_state`). It
+does not search closeout IDs; use `get_closeout` for an exact ID read.
 
 **Not exposed:** `approve`/`reject`/`archive` store lifecycle. These are
 admin/user decisions requiring `stores:approve`; a bridge credential is
