@@ -268,7 +268,8 @@ def test_owner_scoped_job_browse_filters_pagination_and_numeric_correlation(tmp_
         assert denied["isError"] is True and denied["structuredContent"]["error"]["status"] == 403
 
 
-def test_round_trip_dedup_cross_chat_receipt_and_attribution(tmp_path):
+@pytest.mark.parametrize("terminal_state", ["done", "partial", "blocked", "failed"])
+def test_round_trip_dedup_cross_chat_receipt_and_attribution(tmp_path, terminal_state):
     now = [1_000.0]
     with _make_client(tmp_path, clock=lambda: now[0]) as client:
         # 1. Companion in Chat 1 submits a task with companion attribution labels.
@@ -404,9 +405,13 @@ def test_round_trip_dedup_cross_chat_receipt_and_attribution(tmp_path):
         assert stale_read["stale"] is True
 
         now[0] = 1_160.0
+        terminal_receipt = {
+            "status": "completed", "task_outcome": terminal_state,
+            "execution_metadata": {"domain_state": terminal_state},
+        }
         done_snap = {
-            "id": 42, "priority": 5, "state": "done", "attempts": 1,
-            "result": {"receipt": "DONE Queue API round-trip"},
+            "id": 42, "priority": 5, "state": terminal_state, "attempts": 1,
+            "result": terminal_receipt,
             "finished": now[0],
         }
         assert client.post(
@@ -434,9 +439,12 @@ def test_round_trip_dedup_cross_chat_receipt_and_attribution(tmp_path):
         assert by_job_id == by_req_id
         assert by_job_id["job_id"] == job_id
         assert by_job_id["delivery_state"] == "delivered"
-        assert by_job_id["state"] == "done"
+        assert by_job_id["state"] == terminal_state
         assert by_job_id["worker_job_id"] == 42
-        assert by_job_id["receipt"] == {"receipt": "DONE Queue API round-trip"}
+        assert by_job_id["receipt"] == terminal_receipt
+        listed = _call_tool(client, CHAT2_TOKEN, "list_jobs", {"state": terminal_state}).json()["result"]
+        assert listed["structuredContent"]["items"][0]["job_id"] == job_id
+        assert listed["structuredContent"]["items"][0]["receipt"] == terminal_receipt
         assert by_job_id["snapshot"] == done_snap
         assert by_job_id["stale"] is False
         assert by_job_id["companion"] == "limo"

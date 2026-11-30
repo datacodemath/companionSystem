@@ -39,6 +39,7 @@ from .queue_relay import (
     COMPANION_PATTERN as QUEUE_COMPANION_PATTERN,
     Conflict as QueueConflict,
     MAX_BODY as QUEUE_MAX_BODY,
+    TERMINAL as QUEUE_TERMINAL_STATES,
     QueueRelayStore,
 )
 from .request_limits import (
@@ -1063,7 +1064,7 @@ QUEUE_MCP_TOOLS = [
             "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20},
             "offset": {"type": "integer", "minimum": 0, "default": 0},
             "cursor": {"type": "integer", "minimum": 1, "description": "Continue before this internal sequence cursor returned by the previous page."},
-            "state": {"type": "string", "enum": ["queued", "running", "manual", "manual_ready", "manual_started", "awaiting", "held", "done", "blocked", "failed"]},
+            "state": {"type": "string", "enum": ["queued", "running", "manual", "manual_ready", "manual_started", "awaiting", "held", *sorted(QUEUE_TERMINAL_STATES)]},
             "delivery_state": {"type": "string", "enum": ["pending", "leased", "delivered", "delivery_uncertain"]},
             "backend": {"type": "string", "enum": ["codex", "agy", "auto"]},
             "requester": {"type": "string", "maxLength": 64, "pattern": QUEUE_COMPANION_PATTERN.pattern},
@@ -3036,7 +3037,7 @@ def create_mcp_app(
 
         if operation == "status" and isinstance(payload.get("snapshot"), dict):
             snap_state = payload["snapshot"].get("state")
-            if snap_state in {"done", "blocked", "failed"}:
+            if snap_state in QUEUE_TERMINAL_STATES:
                 try:
                     await run_in_threadpool(
                         lambda: _sync_relay_task_memories(

@@ -42,7 +42,7 @@ _CREDENTIAL_RE = re.compile(
     r"(?:sk|pk|rk)-[A-Za-z0-9_-]{10,}|AIza[A-Za-z0-9_-]{12,})",
     re.IGNORECASE,
 )
-TERMINAL = {"done", "blocked", "failed"}
+TERMINAL = {"done", "partial", "blocked", "failed"}
 WORKER_STATES = {"running", "idle", "stopped", "unknown"}
 TRANSITIONS = {
     "queued": {"queued", "running", "held", "manual_started", "awaiting", *TERMINAL},
