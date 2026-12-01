@@ -1241,6 +1241,9 @@ class MCPSettings:
     queue_db_path: str | None = None
     queue_default_route: str | None = None
     queue_environment_routes: dict[str, str] = field(default_factory=dict)
+    # Routes whose receiving workers have acknowledged queue-control support.
+    # Empty by default so a new MCP release cannot send controls to old workers.
+    queue_control_routes: list[str] = field(default_factory=list)
     queue_operator_owners: list[str] = field(default_factory=list)
     queue_oauth_owner: str | None = None
     queue_oauth_allowed_clients: list[str] = field(default_factory=list)
@@ -1304,6 +1307,7 @@ class MCPSettings:
             queue_db_path=os.environ.get("MCP_QUEUE_DB_PATH") or None,
             queue_default_route=queue_default_route,
             queue_environment_routes=environment_routes,
+            queue_control_routes=_split_csv(os.environ.get("MCP_QUEUE_CONTROL_ROUTES")),
             queue_operator_owners=_split_csv(os.environ.get("MCP_QUEUE_OPERATOR_OWNERS")),
             queue_oauth_owner=os.environ.get("MCP_QUEUE_OAUTH_OWNER") or None,
             queue_oauth_allowed_clients=_split_csv(
@@ -2455,6 +2459,7 @@ def _handle_rpc(
                     store_arguments,
                     list_routes=list_routes,
                     route_operator=verified_caller.queue_operator,
+                    route_controls_enabled=selected_route in settings.queue_control_routes,
                 )
                 elapsed_ms = int((time.time() - started) * 1000)
                 if name == "list_jobs":

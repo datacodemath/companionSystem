@@ -286,6 +286,18 @@ comma-separated `MCP_QUEUE_OPERATOR_OWNERS` setting. An empty setting
 grants neither route-wide action. Worker credentials are only accepted at
 worker endpoints.
 
+New queue-control delivery is separately disabled by default on every route.
+Set `MCP_QUEUE_CONTROL_ROUTES` to the comma-separated route names whose workers
+have been upgraded and acknowledged for control polling (for example,
+`yoga-primary,yoga-staging`). The MCP server rejects new `queue_control`
+requests before persistence for routes outside that list; an existing control
+request ID can still be replayed to read its durable receipt. This activation
+setting does not replace `MCP_QUEUE_OPERATOR_OWNERS`: enabling a route permits
+owned job actions there, while `pause` and `resume` still require an operator.
+Queue submission and read tools keep their existing route policy. The staging
+gateway applies the same route allowlist before forwarding controls, and keeps
+read-only job listings and task receipts available when controls are disabled.
+
 The existing single-connection development gateway requires the opted-in
 OAuth client and development write mode. Use an explicit development
 environment and a `development:` request ID prefix for control calls.

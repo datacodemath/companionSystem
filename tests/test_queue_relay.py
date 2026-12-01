@@ -68,6 +68,8 @@ def _make_settings(tmp_path: Path, **overrides) -> MCPSettings:
         closeout_code_state_file=str(tmp_path / "closeout.sqlite3"),
         queue_db_path=str(tmp_path / "queue-relay.sqlite3"),
         queue_default_route="yoga-primary",
+        # Unit tests explicitly opt routes into control-capable behavior.
+        queue_control_routes=["yoga-primary", "other-route"],
         queue_callers=[
             QueueCallerBinding(
                 token=CHAT1_TOKEN,
@@ -563,8 +565,10 @@ def test_overlapping_worker_and_owner_credentials_rejected_at_startup(tmp_path):
 
 
 def test_settings_from_env_parses_queue_configuration(tmp_path, monkeypatch):
+    assert MCPSettings().queue_control_routes == []
     monkeypatch.setenv("MCP_QUEUE_DB_PATH", str(tmp_path / "env-relay.sqlite3"))
     monkeypatch.setenv("MCP_QUEUE_DEFAULT_ROUTE", "yoga-env")
+    monkeypatch.setenv("MCP_QUEUE_CONTROL_ROUTES", "yoga-env,yoga-staging")
     monkeypatch.setenv("MCP_QUEUE_OAUTH_OWNER", "andres")
     monkeypatch.setenv("MCP_QUEUE_OAUTH_ALLOWED_CLIENTS", "c1,c2")
     monkeypatch.setenv("MCP_QUEUE_WORKER_TOKEN", "env-worker-secret")
@@ -576,6 +580,7 @@ def test_settings_from_env_parses_queue_configuration(tmp_path, monkeypatch):
     settings = MCPSettings.from_env()
     assert settings.queue_db_path == str(tmp_path / "env-relay.sqlite3")
     assert settings.queue_default_route == "yoga-env"
+    assert settings.queue_control_routes == ["yoga-env", "yoga-staging"]
     assert settings.queue_oauth_owner == "andres"
     assert settings.queue_oauth_allowed_clients == ["c1", "c2"]
     assert len(settings.queue_callers) == 1
@@ -942,6 +947,7 @@ def test_control_authorization_idempotency_priority_and_withdrawal(tmp_path):
     ]
     workers = [QueueWorkerBinding(WORKER_YOGA_TOKEN, "prod"), QueueWorkerBinding(WORKER_OTHER_TOKEN, "dev")]
     settings = dict(queue_default_route="prod", queue_environment_routes={"production": "prod", "development": "dev"},
+                    queue_control_routes=["prod", "dev"],
                     queue_callers=callers, queue_workers=workers, queue_operator_owners=["andres"])
 
     def call(http, name, arguments, token=CHAT1_TOKEN):
@@ -1013,3 +1019,74 @@ def test_control_authorization_idempotency_priority_and_withdrawal(tmp_path):
                control_id=control["control_id"], outcome="not_running")
         assert call(restarted, "queue_control", stop)["outcome"] == "stop_requested"
         assert worker(restarted, WORKER_OTHER_TOKEN)["control"] is None
+
+
+def test_control_routes_default_disabled_for_primary_and_development(tmp_path):
+    settings = {
+        "queue_default_route": "yoga-primary",
+        "queue_environment_routes": {"production": "yoga-primary", "development": "yoga-development"},
+        "queue_callers": [QueueCallerBinding(
+            CHAT1_TOKEN, "andres", "yoga-primary", routes=("yoga-primary", "yoga-development"),
+        )],
+        "queue_workers": [
+            QueueWorkerBinding(WORKER_YOGA_TOKEN, "yoga-primary"),
+            QueueWorkerBinding(WORKER_OTHER_TOKEN, "yoga-development"),
+        ],
+        "queue_operator_owners": ["andres"],
+        "queue_control_routes": [],
+    }
+    with _make_client(tmp_path, **settings) as http:
+        primary = _call_tool(http, CHAT1_TOKEN, "queue_task", {
+            "request_id": "primary-still-accepts", "task": "Existing intake remains enabled",
+        }).json()["result"]["structuredContent"]
+        development = _call_tool(http, CHAT1_TOKEN, "queue_task", {
+            "request_id": "development-still-accepts", "task": "Existing staging intake remains enabled",
+            "environment": "development",
+        }).json()["result"]["structuredContent"]
+        assert primary["routing"]["queue_route"] == "yoga-primary"
+        assert development["routing"]["queue_route"] == "yoga-development"
+        names = {tool["name"] for tool in _call_mcp(http, CHAT1_TOKEN, "tools/list").json()["result"]["tools"]}
+        assert {"queue_task", "get_task", "list_jobs", "queue_control"} <= names
+
+        primary_control = _call_tool(http, CHAT1_TOKEN, "queue_control", {
+            "action": "cancel", "request_id": "disabled-primary-cancel", "job_id": primary["job_id"],
+        }).json()["result"]["structuredContent"]
+        development_control = _call_tool(http, CHAT1_TOKEN, "queue_control", {
+            "action": "cancel", "request_id": "disabled-development-cancel", "job_id": development["job_id"],
+            "environment": "development",
+        }).json()["result"]["structuredContent"]
+        assert primary_control["error"]["status"] == 403
+        assert development_control["error"]["status"] == 403
+        assert "disabled" in primary_control["error"]["message"]
+        assert "disabled" in development_control["error"]["message"]
+
+        assert _call_tool(http, CHAT1_TOKEN, "get_task", {"job_id": primary["job_id"]}).json()[
+            "result"]["structuredContent"]["delivery_state"] == "pending"
+        assert _call_tool(http, CHAT1_TOKEN, "list_jobs", {"environment": "development"}).json()[
+            "result"]["structuredContent"]["total"] == 1
+        with closing(sqlite3.connect(http.app.state.queue_store.path)) as db:
+            assert db.execute("SELECT COUNT(*) FROM relay_controls").fetchone()[0] == 0
+
+
+def test_disabled_control_route_allows_existing_receipt_replay_only(tmp_path):
+    with _make_client(tmp_path, queue_control_routes=["yoga-primary"],
+                      queue_operator_owners=["andres"]) as http:
+        accepted = _call_tool(http, CHAT1_TOKEN, "queue_control", {
+            "action": "pause", "request_id": "accepted-before-disable",
+        }).json()["result"]["structuredContent"]
+        assert accepted["state"] == "pending"
+        http.app.state.settings.queue_control_routes = []
+
+        replay = _call_tool(http, CHAT1_TOKEN, "queue_control", {
+            "action": "pause", "request_id": "accepted-before-disable",
+        }).json()["result"]["structuredContent"]
+        denied = _call_tool(http, CHAT1_TOKEN, "queue_control", {
+            "action": "resume", "request_id": "new-while-disabled",
+        }).json()["result"]["structuredContent"]
+        assert replay == accepted
+        assert denied["error"]["status"] == 403
+        http.app.state.settings.queue_operator_owners = []
+        revoked_replay = _call_tool(http, CHAT1_TOKEN, "queue_control", {
+            "action": "pause", "request_id": "accepted-before-disable",
+        }).json()["result"]["structuredContent"]
+        assert revoked_replay["error"]["status"] == 403

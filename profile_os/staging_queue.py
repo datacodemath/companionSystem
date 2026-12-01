@@ -34,6 +34,7 @@ class StagingQueue:
     oauth_client: str
     owner: str
     mode_path: Path
+    queue_control_routes: tuple[str, ...] = ()
 
     @classmethod
     def from_env(cls) -> "StagingQueue | None":
@@ -45,6 +46,8 @@ class StagingQueue:
             os.environ["MCP_STAGING_QUEUE_OAUTH_CLIENT"],
             os.environ["MCP_STAGING_QUEUE_OAUTH_OWNER"],
             Path(os.environ["MCP_STAGING_QUEUE_MODE_FILE"]),
+            tuple(part.strip() for part in os.environ.get("MCP_QUEUE_CONTROL_ROUTES", "").split(",")
+                  if part.strip()),
         )
 
     def allows(self, caller: Any) -> bool:
@@ -107,6 +110,19 @@ class StagingQueue:
                         not enabled or tool["name"] not in {"queue_task", "queue_control"}
                     ):
                         continue
+                    if (tool["name"] == "queue_control"
+                            and "yoga-staging" not in self.queue_control_routes):
+                        schema = tool["inputSchema"]
+                        properties = dict(schema["properties"])
+                        environment = properties.get("environment")
+                        if isinstance(environment, dict) and isinstance(environment.get("enum"), list):
+                            remaining = [value for value in environment["enum"] if value != "development"]
+                            if remaining:
+                                properties["environment"] = {**environment, "enum": remaining}
+                            else:
+                                properties.pop("environment", None)
+                            tools[index] = {**tool, "inputSchema": {**schema, "properties": properties}}
+                        continue
                     schema = tool["inputSchema"]
                     description = "Select the isolated development queue."
                     if tool["name"] in {"queue_task", "queue_control"}:
@@ -135,6 +151,8 @@ class StagingQueue:
             if not permitted or environment not in (None, "development"):
                 return _error(rpc_id, 403, "Development queue access is disabled for this caller.")
             if name == "queue_control":
+                if "yoga-staging" not in self.queue_control_routes:
+                    return _error(rpc_id, 403, "Development queue controls are disabled for this route.")
                 if not self.enabled():
                     return _error(rpc_id, 403, "Development queue controls are disabled.")
                 if not prefixed:

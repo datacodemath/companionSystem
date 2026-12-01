@@ -8,7 +8,8 @@ from profile_os.staging_queue import StagingQueue
 
 def test_staging_gate_preserves_legacy_routing_and_receipts(tmp_path, monkeypatch):
     mode = tmp_path / "mode"
-    bridge = StagingQueue("/test/mcp.sock", "test-only", "registered", "andres", mode)
+    bridge = StagingQueue("/test/mcp.sock", "test-only", "registered", "andres", mode,
+                          queue_control_routes=("yoga-staging",))
     owner = SimpleNamespace(queue_authorized=True, auth_method="oauth",
                             session_id="registered", principal_id="andres")
     other = SimpleNamespace(queue_authorized=True, auth_method="oauth",
@@ -75,7 +76,8 @@ def test_staging_discovery_updates_one_tool_for_one_oauth_client(tmp_path):
 def test_development_control_and_listing_pass_existing_oauth_gate(tmp_path, monkeypatch):
     mode = tmp_path / "mode"
     mode.write_text("development\n")
-    bridge = StagingQueue("/test/mcp.sock", "test-only", "registered", "andres", mode)
+    bridge = StagingQueue("/test/mcp.sock", "test-only", "registered", "andres", mode,
+                          queue_control_routes=("yoga-staging",))
     owner = SimpleNamespace(queue_authorized=True, auth_method="oauth", queue_operator=False,
                             session_id="registered", principal_id="andres")
     calls = []
@@ -116,3 +118,52 @@ def test_development_control_and_listing_pass_existing_oauth_gate(tmp_path, monk
     assert value(rpc("list_jobs", environment="development"))["error"]["status"] == 403
     assert value(rpc("queue_control", **pause))["error"]["status"] == 403
     assert len(calls) == 3
+
+
+def test_disabled_staging_controls_do_not_fall_through_but_reads_remain(tmp_path, monkeypatch):
+    mode = tmp_path / "mode"
+    mode.write_text("development\n")
+    bridge = StagingQueue("/test/mcp.sock", "test-only", "registered", "andres", mode)
+    owner = SimpleNamespace(queue_authorized=True, auth_method="oauth", queue_operator=True,
+                            session_id="registered", principal_id="andres")
+    discovery = {"result": {"tools": [
+        {"name": "queue_task", "inputSchema": {"properties": {}}},
+        {"name": "queue_control", "inputSchema": {"properties": {
+            "environment": {"type": "string", "enum": ["production", "development"]},
+        }}},
+        {"name": "list_jobs", "inputSchema": {"properties": {}}},
+    ]}}
+    tools = bridge.dispatch(
+        {"id": 2, "method": "tools/list"}, owner, lambda: discovery,
+    )["result"]["tools"]
+    assert [tool["name"] for tool in tools] == ["queue_task", "queue_control", "list_jobs"]
+    assert tools[1]["inputSchema"]["properties"]["environment"]["enum"] == ["production"]
+    calls = []
+
+    def transport(request):
+        params = json.loads(request.content)["params"]
+        calls.append(params)
+        name = params["name"]
+        if name == "queue_control":
+            value = {"queue_route": "yoga-staging", "state": "pending"}
+        elif name == "list_jobs":
+            value = {"items": [{"routing": {"environment": "development", "queue_route": "yoga-staging"}}]}
+        else:
+            value = {"routing": {"environment": "development", "queue_route": "yoga-staging"}}
+        return httpx.Response(200, json={"id": 1, "result": {"structuredContent": value}})
+
+    monkeypatch.setattr("profile_os.staging_queue.httpx.HTTPTransport",
+                        lambda **_: httpx.MockTransport(transport))
+
+    def rpc(name, **arguments):
+        message = {"id": 3, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
+        return bridge.dispatch(message, owner, lambda: {"production": True})
+
+    denied = rpc("queue_control", action="cancel", request_id="development:cancel", job_id="job-1")
+    assert denied["result"]["structuredContent"]["error"]["status"] == 403
+    assert calls == []
+    listed = rpc("list_jobs", environment="development")
+    assert listed["result"]["structuredContent"]["items"]
+    receipt = rpc("get_task", request_id="development:accepted-job")
+    assert receipt["result"]["structuredContent"]["routing"]["queue_route"] == "yoga-staging"
+    assert [call["name"] for call in calls] == ["list_jobs", "get_task"]

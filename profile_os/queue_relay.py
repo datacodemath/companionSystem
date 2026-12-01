@@ -462,6 +462,7 @@ class QueueRelayStore:
         *,
         list_routes: tuple[str, ...] | None = None,
         route_operator: bool = False,
+        route_controls_enabled: bool = False,
     ) -> dict[str, Any]:
         """Dispatch an owner MCP queue tool using verified caller identity and route."""
         _string(owner)
@@ -470,7 +471,7 @@ class QueueRelayStore:
             raise ValueError("Invalid owner arguments")
 
         if operation == "queue_control":
-            return self._control(owner, route, arguments, route_operator)
+            return self._control(owner, route, arguments, route_operator, route_controls_enabled)
 
         if operation == "queue_task":
             request_id = _string(arguments.get("request_id"))
@@ -652,7 +653,7 @@ class QueueRelayStore:
 
         raise ValueError("Invalid owner operation")
 
-    def _control(self, owner, route, arguments, route_operator):
+    def _control(self, owner, route, arguments, route_operator, route_controls_enabled):
         action = arguments.get("action")
         if action not in queue_controls.ACTIONS:
             raise ValueError("Invalid control action")
@@ -683,6 +684,9 @@ class QueueRelayStore:
                 ):
                     raise Conflict("Control request ID already belongs to a different operation")
                 return queue_controls.receipt(prior)
+
+            if not route_controls_enabled:
+                raise PermissionError("queue controls are disabled for the selected route")
 
             bridge_id = outcome = None
             if job_id is not None:
