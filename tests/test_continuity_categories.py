@@ -187,3 +187,24 @@ def test_category_filter_precedes_limits_and_old_codes_still_work(env):
     signature = base64.urlsafe_b64encode(hmac.new(b"test",encoded.encode(),hashlib.sha256).digest()).decode().rstrip("=")
     result = r.call("closeout",dict(code=f"{prefix}.{version}.{encoded}.{signature}",facts="old client",texture="texture",exchange="User: bye"))
     assert result["closeout"]["category"] == "conversational"
+
+
+@pytest.mark.parametrize("notes", [None, 42, ["invalid"], "x" * 701])
+@pytest.mark.parametrize("category", ["conversational", "technical"])
+def test_invalid_notes_leave_history_and_state_unchanged(env, notes, category):
+    from profile_os.errors import MalformedRecord
+    s,c,b,r = env
+    b.closeout("tara", "previous fact", "previous texture", "User: previous exchange")
+    technical_close(r)
+    before_state = s.boot("tara")["compact_state"]
+    before_technical = s.boot("tara", category="technical")["compact_state"]
+    before_rows = s.db.execute("SELECT COUNT(*) FROM closeouts").fetchone()[0]
+    before_mirror = (s.profiles_dir / "tara" / "closeouts.jsonl").read_bytes()
+    payload = {"technical": TECHNICAL} if category == "technical" else {
+        "facts": "new fact", "texture": "new texture", "exchange": "User: new exchange"}
+    with pytest.raises(MalformedRecord):
+        s.closeout("tara", category=category, notes=notes, **payload)
+    assert s.boot("tara")["compact_state"] == before_state
+    assert s.boot("tara", category="technical")["compact_state"] == before_technical
+    assert s.db.execute("SELECT COUNT(*) FROM closeouts").fetchone()[0] == before_rows
+    assert (s.profiles_dir / "tara" / "closeouts.jsonl").read_bytes() == before_mirror

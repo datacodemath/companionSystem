@@ -1099,6 +1099,8 @@ class Store:
         from .continuity import TechnicalCloseout
         from pydantic import ValidationError
         self._require_profile(profile_id)
+        if not isinstance(notes, str) or len(notes) > 700:
+            raise MalformedRecord("closeout notes exceeds 700 characters")
         if category not in {"conversational", "technical"}:
             raise MalformedRecord("invalid continuity category")
         if category == "technical":
@@ -1125,8 +1127,6 @@ class Store:
             new_state = "\n\n".join([f"## Facts\n{facts.strip()}", f"## Texture\n{texture.strip()}",
                                       f"## Meaningful exchange\n{exchange.strip()}"] +
                                      ([f"## Notes\n{notes.strip()}"] if notes.strip() else []))
-        if not isinstance(notes, str) or len(notes) > 700:
-            raise MalformedRecord("closeout notes exceeds 700 characters")
         cid = str(uuid.uuid4())
         now = time.time()
         with self.db:
