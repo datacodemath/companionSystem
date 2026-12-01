@@ -19,6 +19,7 @@ MAX_BODY = 1024 * 1024
 MAX_BATCH = 8
 MAX_LIST_LIMIT = 50
 MAX_MEMORY_CHARS = 240
+MAX_SAFE_JSON_INTEGER = (1 << 53) - 1
 COMPANION_PATTERN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9 _-]{0,62}[A-Za-z0-9_-])?$")
 _PR_REF_RE = re.compile(
     r"(?:\bpr\s*:\s*[A-Za-z0-9._/-]+#\d+|"
@@ -393,7 +394,11 @@ class QueueRelayStore:
         routing["queue_route"] = row["route"]
         if payload.get("environment") is not None:
             routing["environment"] = payload["environment"]
+        worker_job_id = row["worker_job_id"]
+        exact_worker_id = ({"worker_job_id_exact": str(worker_job_id)}
+                           if worker_job_id is not None and worker_job_id > MAX_SAFE_JSON_INTEGER else {})
         return {
+            **exact_worker_id,
             "job_id": row["job_id"],
             "request_id": row["request_id"],
             "delivery_state": delivery,
@@ -603,6 +608,10 @@ class QueueRelayStore:
             job_id = arguments.get("job_id")
             request_id = arguments.get("request_id")
             worker_job_id = arguments.get("worker_job_id")
+            if isinstance(worker_job_id, str):
+                if not re.fullmatch(r"[1-9][0-9]{0,18}", worker_job_id):
+                    raise ValueError("Invalid local worker job ID")
+                worker_job_id = int(worker_job_id)
             if worker_job_id is not None and (job_id is not None or request_id is not None):
                 raise ValueError("worker_job_id cannot be combined with job_id or request_id")
             if job_id is None and request_id is None and worker_job_id is None:

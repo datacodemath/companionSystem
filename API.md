@@ -374,3 +374,11 @@ Technical data is retained as a structured object, with a rendered copy in
 `facts`/`new_state` for existing readers and text search. No historical text is
 rewritten. Conversational writes preserve the latest technical state and vice
 versa. There is one canonical history, with category-filtered projections.
+
+### Exact queue worker IDs
+
+Use the public string `job_id` for connector and cross-environment correlation.
+`get_task` and `list_jobs` also return `worker_job_id_exact` as a decimal string
+when the local worker ID exceeds JavaScript's safe integer range. Pass that
+string as `worker_job_id` for owner-scoped lookup. The existing integer field
+remains available to clients that preserve 64-bit JSON numbers.

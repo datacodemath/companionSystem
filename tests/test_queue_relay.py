@@ -191,6 +191,29 @@ def test_tool_discovery_and_output_schemas(tmp_path, monkeypatch):
         Draft202012Validator(schema_by_name["get_task"]).validate(fetched["structuredContent"])
 
 
+def test_worker_job_id_exact_survives_javascript_rounding(tmp_path):
+    with _make_client(tmp_path) as client:
+        store = client.app.state.queue_store
+        identifiers = [(1 << 62) + 20, (1 << 62) + 83]
+        assert float(identifiers[0]) == float(identifiers[1])
+        for worker_id in identifiers:
+            _call_tool(client, CHAT1_TOKEN, "queue_task", {
+                "request_id": str(worker_id), "task": "Autonomy readback fixture",
+            })
+            claim, = store.worker("yoga-primary", "claim", {"version": 1, "limit": 1})["claims"]
+            store.worker("yoga-primary", "ack", {
+                "version": 1, "bridge_id": claim["bridge_id"],
+                "lease_id": claim["lease_id"], "job_id": worker_id,
+            })
+        page = _call_tool(client, CHAT2_TOKEN, "list_jobs", {}).json()["result"]["structuredContent"]
+        assert {item["worker_job_id_exact"] for item in page["items"]} == set(map(str, identifiers))
+        for item in page["items"]:
+            detail = _call_tool(client, CHAT2_TOKEN, "get_task", {
+                "worker_job_id": item["worker_job_id_exact"],
+            }).json()["result"]["structuredContent"]
+            assert detail["job_id"] == item["job_id"]
+
+
 def test_owner_scoped_job_browse_filters_pagination_and_numeric_correlation(tmp_path, monkeypatch):
     monkeypatch.setenv("MCP_OMIT_OUTPUT_SCHEMAS", "0")
     with _make_client(tmp_path) as client:

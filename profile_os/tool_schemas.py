@@ -732,6 +732,7 @@ QUEUE_TASK_RECEIPT = {
         "delivery_action": STRING_OR_NULL,
         "state": STRING_OR_NULL,
         "worker_job_id": INTEGER_OR_NULL,
+        "worker_job_id_exact": {"type": "string", "pattern": "^[1-9][0-9]{0,18}$"},
         "companion": STRING_OR_NULL,
         "requester": STRING_OR_NULL,
         "executor": STRING_OR_NULL,

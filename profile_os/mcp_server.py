@@ -1057,9 +1057,11 @@ QUEUE_MCP_TOOLS = [
                 "description": "Caller-supplied request ID used with queue_task.",
             },
             "worker_job_id": {
-                "type": "integer",
-                "minimum": 1,
-                "description": "Numeric local Yoga worker ID from list_jobs; owner-scoped correlation to its qjob record.",
+                "anyOf": [
+                    {"type": "integer", "minimum": 1},
+                    {"type": "string", "pattern": "^[1-9][0-9]{0,18}$"},
+                ],
+                "description": "Local Yoga worker ID from list_jobs. For large IDs pass worker_job_id_exact as a string.",
             },
         },
         [],
