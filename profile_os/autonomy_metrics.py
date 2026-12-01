@@ -1,0 +1,90 @@
+"""Receipt-bound usage aggregation. Never infer usage from account snapshots.
+
+Callers must scope records before calling aggregate_usage. Invocation IDs are
+immutable: a conflicting replay is rejected rather than silently counted.
+"""
+from __future__ import annotations
+
+from decimal import Decimal, InvalidOperation
+from typing import Any, Iterable
+
+DIMENSIONS = ("task_id", "project_id", "model", "provider")
+REASONS = frozenset({"provider_omitted", "shared_window", "reset_crossed",
+                     "not_billable", "price_unknown", "not_started",
+                     "incomplete", "not_applicable"})
+
+
+def validate_measure(m: dict, integer: bool = False) -> Decimal | int | None:
+    if m.get("unavailable") is True:
+        if m.get("value") is not None or m.get("reason") not in REASONS:
+            raise ValueError("invalid unavailable measure")
+        return None
+    if m.get("unavailable") is not False or not m.get("source"):
+        raise ValueError("measure needs availability and source")
+    value = m.get("value")
+    if integer:
+        if type(value) is not int or value < 0:
+            raise ValueError("token measure must be a nonnegative integer")
+        return value
+    if not isinstance(value, str):
+        raise ValueError("decimal measure must use a string")
+    try:
+        parsed = Decimal(value)
+    except InvalidOperation as error:
+        raise ValueError("invalid decimal") from error
+    if not parsed.is_finite() or parsed < 0:
+        raise ValueError("invalid decimal range")
+    return parsed
+
+
+def _summary(measures: list[dict], integer: bool = False) -> dict:
+    values = [validate_measure(m, integer) for m in measures]
+    present = [v for v in values if v is not None]
+    subtotal = sum(present, 0 if integer else Decimal(0))
+    complete = len(present) == len(values)
+    render = (lambda v: v) if integer else (lambda v: format(v, "f"))
+    return {"observed_subtotal": render(subtotal), "available_count": len(present),
+            "unavailable_count": len(values) - len(present), "complete": complete,
+            "total": render(subtotal) if complete else None}
+
+
+def aggregate_usage(rows: Iterable[dict[str, Any]], group_by: list[str]) -> list[dict]:
+    """Aggregate already-authorized immutable invocation rows, preserving unknowns."""
+    if len(set(group_by)) != len(group_by) or any(d not in DIMENSIONS for d in group_by):
+        raise ValueError("invalid grouping dimensions")
+    unique: dict[str, dict] = {}
+    for row in rows:
+        identifier = row.get("invocation_id")
+        if not isinstance(identifier, str) or not identifier:
+            raise ValueError("missing invocation identity")
+        if identifier in unique and unique[identifier] != row:
+            raise ValueError("conflicting invocation replay")
+        unique[identifier] = row
+    buckets: dict[tuple, list[dict]] = {}
+    for row in unique.values():
+        for dim in DIMENSIONS:
+            if not isinstance(row.get(dim), str) or not row[dim]:
+                raise ValueError("missing invocation dimension")
+        buckets.setdefault(tuple(row[d] for d in group_by), []).append(row)
+    result = []
+    for key, calls in sorted(buckets.items()):
+        metrics = {m: _summary([r[m] for r in calls], integer=m != "cost_usd")
+                   for m in ("tokens_in", "tokens_out", "cost_usd")}
+        quota: dict[tuple, list[dict]] = {}
+        for row in calls:
+            if not row.get("quota"):
+                raise ValueError("quota availability must be explicit")
+            for q in row["quota"]:
+                measure = q["consumed"]
+                validate_measure(measure)
+                if not measure["unavailable"] and (not q.get("quota_bucket") or not q.get("unit")):
+                    raise ValueError("observed quota requires bucket and unit")
+                # Unknown attribution never merges into an observed bucket.
+                qkey = (q.get("quota_bucket"), q.get("unit"), q.get("window_start"),
+                        q.get("window_end"), measure.get("reason") if measure["unavailable"] else None)
+                quota.setdefault(qkey, []).append(measure)
+        metrics["quota"] = [dict(zip(("quota_bucket", "unit", "window_start", "window_end", "reason"), k),
+                                 **_summary(v)) for k, v in quota.items()]
+        metrics["invocations"] = len(calls)
+        result.append({"key": dict(zip(group_by, key)), "metrics": metrics})
+    return result
