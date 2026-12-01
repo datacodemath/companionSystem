@@ -33,7 +33,8 @@ def valid_task(parent_id=None):
 def test_exposes_all_mandatory_strict_tools():
     names={tool["name"] for tool in AUTONOMY_TOOLS}
     assert names==AUTONOMY_TOOL_NAMES
-    assert names=={"submit_task","spawn_subtask","get_run_status","list_runs","get_result","schedule_task","get_metrics"}
+    assert {"submit_task","spawn_subtask","get_run_status","list_runs","get_result","schedule_task","get_metrics"} <= names
+    assert {"cancel_run","disable_schedule","get_project","checkpoint_project"} <= names
     assert all(tool["inputSchema"]["additionalProperties"] is False for tool in AUTONOMY_TOOLS)
 
 

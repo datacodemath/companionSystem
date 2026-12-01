@@ -90,6 +90,18 @@ AUTONOMY_TOOLS = [
     _tool("get_metrics", {"project_id": ID, "run_id": ID, "task_id": ID, "model": ID,
                           "provider": ID, "group_by": {"type": "array", "items": {"enum": ["task_id", "project_id", "model", "provider"]}, "uniqueItems": True}},
           ["project_id"], "Read project-scoped execution and provider metrics."),
+    _tool("cancel_run", {"run_id": ID, "request_key": KEY}, ["run_id", "request_key"],
+          "Request cancellation of a run subtree and report cleanup once confirmed."),
+    _tool("disable_schedule", {"schedule_id": ID, "request_key": KEY}, ["schedule_id", "request_key"],
+          "Disable a native schedule and prevent future admissions."),
+    _tool("get_project", {"project_id": ID, "version": {"type": "integer", "minimum": 1}},
+          ["project_id"], "Read an authorized project checkpoint version."),
+    _tool("checkpoint_project", {"project_id": ID, "expected_version": {"type": "integer", "minimum": 1},
+                                 "checkpoint": {"type": "object"}, "open_questions": {"type": "array", "items": {"type": "string"}},
+                                 "next_action": {"type": "string"}, "state": {"enum": ["active", "complete", "blocked"]},
+                                 "artifact_refs": {"type": "array", "items": ID}, "request_key": KEY},
+          ["project_id", "expected_version", "checkpoint", "open_questions", "next_action", "state", "artifact_refs", "request_key"],
+          "Compare-and-swap a versioned project checkpoint."),
 ]
 AUTONOMY_TOOL_NAMES = frozenset(t["name"] for t in AUTONOMY_TOOLS)
 _VALIDATORS = {t["name"]: Draft202012Validator(t["inputSchema"]) for t in AUTONOMY_TOOLS}
@@ -120,6 +132,10 @@ class AutonomyService(Protocol):
     def schedule_task(self, principal_id: str, project_id: str, persona: str,
                       task: TaskInput, when: dict, request_key: str) -> dict: ...
     def get_metrics(self, principal_id: str, **filters: Any) -> dict: ...
+    def cancel_run(self, principal_id: str, run_id: str, request_key: str) -> dict: ...
+    def disable_schedule(self, principal_id: str, schedule_id: str, request_key: str) -> dict: ...
+    def get_project(self, principal_id: str, project_id: str, version: int | None = None) -> dict: ...
+    def checkpoint_project(self, principal_id: str, **arguments: Any) -> dict: ...
 
 
 @dataclass
@@ -183,5 +199,15 @@ class AutonomyMCPGateway:
             return self.service.list_runs(principal_id, **args)
         if name == "get_result":
             return self.service.get_result(principal_id, args["run_id"], args.get("digest"))
+        if name == "cancel_run":
+            return self.service.cancel_run(principal_id,args["run_id"],args["request_key"])
+        if name == "disable_schedule":
+            return self.service.disable_schedule(principal_id,args["schedule_id"],args["request_key"])
+        if name == "get_project":
+            self.service.authorize(principal_id,args["project_id"],"read")
+            return self.service.get_project(principal_id,args["project_id"],args.get("version"))
+        if name == "checkpoint_project":
+            self.service.authorize(principal_id,args["project_id"],"checkpoint")
+            return self.service.checkpoint_project(principal_id,**args)
         self.service.authorize(principal_id, args["project_id"], "metrics")
         return self.service.get_metrics(principal_id, **args)
