@@ -5,7 +5,7 @@ immutable: a conflicting replay is rejected rather than silently counted.
 """
 from __future__ import annotations
 
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext
 from typing import Any, Iterable
 
 DIMENSIONS = ("task_id", "project_id", "model", "provider")
@@ -40,7 +40,16 @@ def validate_measure(m: dict, integer: bool = False) -> Decimal | int | None:
 def _summary(measures: list[dict], integer: bool = False) -> dict:
     values = [validate_measure(m, integer) for m in measures]
     present = [v for v in values if v is not None]
-    subtotal = sum(present, 0 if integer else Decimal(0))
+    if integer:
+        subtotal = sum(present, 0)
+    else:
+        # Decimal's ambient precision must not silently round receipt totals.
+        decimals = [v.as_tuple() for v in present]
+        min_exp = min((v.exponent for v in decimals), default=0)
+        max_end = max((len(v.digits) + v.exponent for v in decimals), default=1)
+        with localcontext() as ctx:
+            ctx.prec = max(28, max_end - min_exp + len(str(len(present))) + 1)
+            subtotal = sum(present, Decimal(0))
     complete = len(present) == len(values)
     render = (lambda v: v) if integer else (lambda v: format(v, "f"))
     return {"observed_subtotal": render(subtotal), "available_count": len(present),
