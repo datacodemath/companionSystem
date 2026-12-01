@@ -22,6 +22,8 @@ pydantic-core==2.50.5
 pydantic==2.14.4
 pygments==2.21.0
 pyotp==2.12.1
+psycopg==3.3.9
+psycopg-binary==3.3.9
 pytest==9.2.0
 python-multipart==0.0.34
 referencing==0.37.0

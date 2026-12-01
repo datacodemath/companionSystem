@@ -79,6 +79,7 @@ from .tool_schemas import (
     START_SESSION,
     mcp_items,
 )
+from .autonomy_mcp import AUTONOMY_TOOLS, AUTONOMY_TOOL_NAMES, AutonomyMCPGateway, GatewayError
 
 AdminVerifyFn = Callable[[str, str], Awaitable[bool]]
 
@@ -1109,13 +1110,15 @@ QUEUE_MCP_TOOL_NAMES = {tool["name"] for tool in QUEUE_MCP_TOOLS}
 
 def _advertised_tools(
     *, include_queue_tools: bool = False,
+    include_autonomy_tools: bool = False,
     environment_choices: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     # ChatGPT's connector setup rejects the full tool list when it cannot
     # validate an output schema.  Keep discovery reliably available by
     # default; operators with a host that supports output schemas can opt in
     # with MCP_OMIT_OUTPUT_SCHEMAS=0.
-    tools = MCP_TOOLS + QUEUE_MCP_TOOLS if include_queue_tools else MCP_TOOLS
+    tools = MCP_TOOLS + (QUEUE_MCP_TOOLS if include_queue_tools else [])
+    tools += AUTONOMY_TOOLS if include_autonomy_tools else []
     if include_queue_tools and environment_choices is not None:
         tools = [dict(tool) for tool in tools]
         for tool in tools:
@@ -2409,6 +2412,7 @@ def _handle_rpc(
             request_id,
             {"tools": _advertised_tools(
                 include_queue_tools=include_queue,
+                include_autonomy_tools=app.state.autonomy_gateway is not None,
                 environment_choices=allowed_environment_choices,
             )},
         )
@@ -2418,10 +2422,31 @@ def _handle_rpc(
             return _rpc_error(request_id, -32602, "tools/call params must be an object")
         name = params.get("name")
         arguments = params.get("arguments") or {}
-        if name not in MCP_TOOL_NAMES and name not in QUEUE_MCP_TOOL_NAMES:
+        if (name not in MCP_TOOL_NAMES and name not in QUEUE_MCP_TOOL_NAMES
+                and not (app.state.autonomy_gateway and name in AUTONOMY_TOOL_NAMES)):
             return _rpc_error(request_id, -32602, f"unknown tool {name!r}")
         if not isinstance(arguments, dict):
             return _rpc_error(request_id, -32602, "tool arguments must be an object")
+
+        if name in AUTONOMY_TOOL_NAMES:
+            gateway: AutonomyMCPGateway | None = app.state.autonomy_gateway
+            if gateway is None:
+                return _rpc_error(request_id, -32602, f"unknown tool {name!r}")
+            try:
+                return _rpc_result(request_id, _tool_result(
+                    gateway.call(verified_caller.principal_id, name, arguments)))
+            except GatewayError as exc:
+                return _rpc_result(request_id, {
+                    "content": [{"type": "text", "text": exc.detail}],
+                    "isError": True,
+                    "structuredContent": {"error": {"code": exc.code, "detail": exc.detail}},
+                })
+            except (KeyError, TypeError, ValueError) as exc:
+                return _rpc_result(request_id, {
+                    "content": [{"type": "text", "text": str(exc)}],
+                    "isError": True,
+                    "structuredContent": {"error": {"code": "invalid_input", "detail": str(exc)}},
+                })
 
         if name in QUEUE_MCP_TOOL_NAMES:
             started = time.time()
@@ -2559,11 +2584,13 @@ def create_mcp_app(
     admin_verify: AdminVerifyFn | None = None,
     queue_store: QueueRelayStore | None = None,
     queue_clock: Callable[[], float] | None = None,
+    autonomy_gateway: AutonomyMCPGateway | None = None,
 ) -> FastAPI:
     settings = settings or MCPSettings.from_env()
     _validate_queue_credentials(settings)
     app = FastAPI(title="Profile OS Remote MCP", version=SERVER_VERSION)
     app.state.settings = settings
+    app.state.autonomy_gateway = autonomy_gateway
     app.state.staging_queue = StagingQueue.from_env()
     app.state.oauth = oauth_state or OAuthState(
         state_file=os.environ.get("MCP_OAUTH_STATE_FILE"))
