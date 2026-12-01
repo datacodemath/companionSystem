@@ -172,6 +172,7 @@ def test_remote_controls_round_trip_against_candidate_worker(tmp_path, monkeypat
         oauth_signing_key="r01-integration-signing-key",
         queue_db_path=str(tmp_path / "relay.sqlite3"),
         queue_default_route="yoga-primary",
+        queue_control_routes=["yoga-primary"],
         queue_operator_owners=["andres"],
         queue_callers=[QueueCallerBinding(OWNER_TOKEN, "andres", "yoga-primary")],
         queue_workers=[QueueWorkerBinding(WORKER_TOKEN, "yoga-primary")],
