@@ -685,7 +685,8 @@ class PostgresAutonomyService:
             raise GatewayError("forbidden","task scope did not match coordinator input")
         refs=[]; hydrated=[]; total_artifact_bytes=0
         for item in value.result_refs:
-            producer=str(item.run_id); digest=item.digest
+            producer=str(item.get("run_id") if isinstance(item,dict) else item.run_id)
+            digest=item.get("digest") if isinstance(item,dict) else item.digest
             if not re.fullmatch(r"[0-9a-f]{64}",digest or ""):
                 raise GatewayError("invalid_input","result reference digest must be SHA-256")
             with self.connect() as conn:

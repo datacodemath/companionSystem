@@ -165,6 +165,43 @@ def test_broker_result_read_requires_exact_reference_digest_for_this_turn(servic
             broker_run_id=run["run_id"],broker_turn_id=3,capability_id="a"*64)
 
 
+def test_load_turn_context_resolves_exact_child_receipt_and_artifact_refs(service):
+    from types import SimpleNamespace
+    from profile_os.autonomy_store import canonical_hash
+    svc,connect,_=service
+    svc.canonical_task_model=CanonicalTaskInput
+    root=admit(svc)
+    child_task=CanonicalTaskInput.model_validate(task("child",root["task_id"])).model_dump(mode="json")
+    child_run=str(uuid.uuid4())
+    artifact=b"Only this explicitly joined child artifact is visible."
+    artifact_digest=hashlib.sha256(artifact).hexdigest()
+    output=_MODULE.TaskOutput(task_id="child",status=_MODULE.TaskStatus.DONE,summary="child result",
+        evidence=[{"description":"scene","reference":artifact_digest,"verified":True}]).model_dump(mode="json")
+    receipt_digest="b"*64
+    with connect() as conn:
+        conn.execute("insert into autonomy_tasks(task_id,project_id,parent_task_id,persona,canonical_input,canonical_input_hash) values('child','garden',%s,'trace',%s,%s)",
+            (root["task_id"],json.dumps(child_task),canonical_hash(child_task)))
+        conn.execute("insert into autonomy_runs(run_id,task_id,project_id,root_run_id,parent_run_id,project_version_read,state,origin) values(%s,'child','garden',%s,%s,1,'running','agent_spawn')",
+            (child_run,root["run_id"],root["run_id"]))
+        conn.execute("insert into autonomy_turn_children(parent_run_id,turn,child_run_id,intent_id,task_id) values(%s,0,%s,%s,'child')",
+            (root["run_id"],child_run,child_run))
+    svc.commit_result(child_run,output,{"fixture":"receipt"},[{"body":artifact,"digest":artifact_digest}])
+    with connect() as conn:
+        conn.execute("insert into autonomy_turns(run_id,turn,task_output,receipt_ref,output_hash,children) values(%s,0,%s,%s,%s,'[]')",
+            (child_run,json.dumps(output),receipt_digest,canonical_hash(output)))
+    turn=SimpleNamespace(project_id="garden",task_id=root["task_id"],run_id=root["run_id"],
+        root_run_id=root["run_id"],depth=0,turn=1,
+        result_refs=[{"run_id":child_run,"digest":receipt_digest}])
+    hydrated,_profile=svc.load_turn_task(turn)
+    joined=json.loads(next(item.split("\n",1)[1] for item in hydrated.context if item.startswith("Trusted autonomy continuity:")))
+    assert joined["joined_results"][0]["run_id"]==child_run
+    assert joined["joined_results"][0]["artifacts"][0]["digest"]==artifact_digest
+    assert joined["joined_results"][0]["artifacts"][0]["content"]==artifact.decode()
+    with connect() as conn:
+        refs=conn.execute("select digest from autonomy_turn_result_refs where run_id=%s and turn=1 order by digest",(root["run_id"],)).fetchall()
+    assert {row["digest"] for row in refs}=={receipt_digest,artifact_digest}
+
+
 def test_native_schedule_occurrence_admits_one_stable_root(service):
     svc,connect,_=service
     svc.canonical_task_model=CanonicalTaskInput
