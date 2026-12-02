@@ -188,7 +188,10 @@ def _insert_source_path() -> Path:
         raise RuntimeError("the pinned task executor source is incomplete")
     for path in (root, root / "vendor/task-system-executor"):
         if str(path) not in sys.path:
-            sys.path.insert(0, str(path))
+            # Keep the executor source behind stdlib and installed packages.
+            # Its repository has a top-level `queue.py`; putting it first
+            # would shadow Python's standard-library queue module.
+            sys.path.append(str(path))
     return root
 
 

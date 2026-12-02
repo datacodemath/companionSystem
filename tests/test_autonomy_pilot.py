@@ -1,13 +1,24 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
+import sys
+import sysconfig
 
-from profile_os.autonomy_pilot import bootstrap_canonical_project
+from profile_os.autonomy_pilot import _insert_source_path, bootstrap_canonical_project
 from profile_os.projects import Projects
 from profile_os.storage import Store
 
 
 CATALOG=Path(__file__).resolve().parents[1]/"ops/autonomy-pilot/companions-public-catalog-20261202.json"
+TASK_SYSTEM=Path(os.environ.get("AUTONOMY_EXECUTOR_SOURCE","/home/agent/work/task-system-autonomy-executor")).resolve()
+
+
+def test_executor_import_path_cannot_shadow_standard_library_queue(monkeypatch):
+    monkeypatch.setenv("AUTONOMY_EXECUTOR_SOURCE",str(TASK_SYSTEM))
+    root=_insert_source_path()
+    assert str(root) in sys.path
+    assert sys.path.index(sysconfig.get_paths()["stdlib"]) < sys.path.index(str(root))
 
 
 def test_canonical_isolated_project_uses_public_identity_only_and_exact_approved_membership(tmp_path):
