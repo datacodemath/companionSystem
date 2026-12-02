@@ -4,7 +4,7 @@ This package prepares the private gateway for loopback HTTPS `127.0.0.1:30889`. 
 
 ## Release inputs
 
-Build a versioned release directory from the private platform repository at the reviewed gateway commit. Include `profile_os/`, this directory, the pinned Task System source checkout selected by the release record, and its `vendor/task-system-executor/` tree. Configure `AUTONOMY_EXECUTOR_SOURCE` to the Task System root. Record both repository full SHAs and the `requirements.lock` digest in the release manifest. Install into a dedicated Python 3.12 virtual environment from this exact lock, then run `pip check` and the repository's focused PostgreSQL, MCP, and Hatchet contract tests.
+Build a versioned release directory from the private platform repository at the reviewed gateway commit. Include `profile_os/`, this directory, the pinned Task System source checkout selected by the release record, and its `vendor/task-system-executor/` tree. Configure `AUTONOMY_EXECUTOR_SOURCE` to the Task System root. Record both repository full SHAs and the `requirements.lock` digest in the release manifest. Install into a dedicated Python 3.14 virtual environment from this exact lock, then run `pip check` and the repository's focused PostgreSQL, MCP, and Hatchet contract tests.
 
 The gateway API uses Hatchet HTTPS at `https://127.0.0.1:28889`; Hatchet gRPC uses TLS at `127.0.0.1:27077`. The Yoga metadata closeout route is HTTPS at `127.0.0.1:30990`. These endpoints are reachable through dedicated private tunnels. Gateway TLS leaf files, private CA roots, database role credentials, Hatchet credentials, operator tokens, and the closeout token are mounted/provisioned separately; none belongs in this repository. Do not mount a CA private key or provider account home.
 
