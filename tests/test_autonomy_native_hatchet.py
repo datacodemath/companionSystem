@@ -6,7 +6,8 @@ import pytest
 from pydantic import BaseModel
 
 from profile_os.autonomy_mcp import GatewayError
-from profile_os.autonomy_native_hatchet import PinnedHatchetAdapter
+from profile_os.autonomy_native_hatchet import (PinnedHatchetAdapter, ScheduleEntryInput,
+    inspect_schedule_fire)
 
 
 class Envelope(BaseModel):
@@ -74,3 +75,29 @@ def test_cancel_ack_cannot_assert_descendant_cleanup():
     result = api.cancel_subtree(run_id=str(uuid4()), native_run_id="native-root", idempotency_key="c")
     assert result == {"applied": True, "cleanup_proven": False}
     assert calls == [("cancel", "native-root")]
+
+
+def test_schedule_entry_uses_only_exact_native_fire_record():
+    schedule=str(uuid4()); native_run="native-scheduled-run"
+    additional={"autonomy_schedule_id":schedule,"autonomy_command_id":"create-command"}
+    fired_at="2030-01-02T03:04:05Z"
+    run=SimpleNamespace(metadata=SimpleNamespace(id=native_run),
+        input={"schedule_id":schedule},additional_metadata=additional,
+        triggered_by=SimpleNamespace(parent_workflow_run_id=None,cron_parent_id="native-cron",event_id=None))
+    class Runs:
+        def __init__(self):self.requested=[]
+        def get(self,run_id):
+            self.requested.append(run_id)
+            return SimpleNamespace(run=run)
+    runs=Runs()
+    context=SimpleNamespace(workflow_run_id=native_run,
+        trigger_data={"scheduled_at":fired_at},additional_metadata=additional)
+    occurrence=inspect_schedule_fire(ScheduleEntryInput(schedule_id=schedule),context,runs)
+    assert occurrence.isoformat()=="2030-01-02T03:04:05+00:00"
+    assert runs.requested==[native_run]
+    with pytest.raises(GatewayError,match="timestamp is unavailable"):
+        inspect_schedule_fire(ScheduleEntryInput(schedule_id=schedule),
+            SimpleNamespace(**{**vars(context),"trigger_data":{}}),runs)
+    with pytest.raises(GatewayError,match="fire history"):
+        inspect_schedule_fire(ScheduleEntryInput(schedule_id=schedule),
+            SimpleNamespace(**{**vars(context),"workflow_run_id":"different-run"}),runs)

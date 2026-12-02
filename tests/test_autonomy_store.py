@@ -15,9 +15,11 @@ from datetime import datetime, timezone
 import psycopg
 from psycopg.rows import dict_row
 import pytest
+from fastapi.testclient import TestClient
 
-from profile_os.autonomy_mcp import GatewayError
-from profile_os.autonomy_store import PostgresAutonomyService
+from profile_os.autonomy_mcp import GatewayError, build_turn_broker_gateway
+from profile_os.autonomy_store import (AUTONOMY_REQUIRED_GUIDES, PostgresAutonomyService,
+    _validate_stage_detail)
 
 _MODEL_PATH=os.environ.get("AUTONOMY_TASK_MODELS", "/home/agent/work/task-system-autonomy-executor/io_models.py")
 _SPEC=importlib.util.spec_from_file_location("autonomy_canonical_io_models",_MODEL_PATH)
@@ -88,6 +90,144 @@ def add_usage_evidence(call,session_id="session",index=0):
     return {**call,"evidence":evidence,"evidence_hash":hashlib.sha256(body).hexdigest()}
 
 
+def test_stage_evidence_requires_trusted_role_and_exact_stage_fields():
+    base={"observed_profile":"trace","profile_mode":"conversation","hydration_mode":"conversation"}
+    digest="a"*64
+    detail={"guides":AUTONOMY_REQUIRED_GUIDES,"calibration_source_ref":digest,
+        "tension_check":"A choice has a cost."}
+    assert _validate_stage_detail("direction",detail,[digest,*AUTONOMY_REQUIRED_GUIDES.values()],
+        attempt=base,digest="b"*64)==detail
+    with pytest.raises(GatewayError,match="approved guide"):
+        _validate_stage_detail("direction",detail,[digest],attempt=base,digest="b"*64)
+    with pytest.raises(GatewayError,match="stage evidence schema"):
+        _validate_stage_detail("direction",{**detail,"profile":"trace"},
+            [digest,*AUTONOMY_REQUIRED_GUIDES.values()],attempt=base,digest="b"*64)
+    with pytest.raises(GatewayError,match="trusted Trace"):
+        _validate_stage_detail("draft",{"assembly_note":"assembled"},[],
+            attempt={**base,"observed_profile":"cobre"},digest="b"*64)
+    with pytest.raises(GatewayError,match="actor-mode"):
+        _validate_stage_detail("actor",{"choice":"I hide the letter","closeout_id":"real-id"},[],
+            attempt=base,digest="b"*64)
+    evaluation={"verdict":"sufficient","locations":[{"location":"p1","finding":"clear turn","suggestion":"keep"}],
+        "whole_work_hash":digest}
+    with pytest.raises(GatewayError,match="complete input work"):
+        _validate_stage_detail("evaluation",evaluation,[],
+            attempt={"observed_profile":"cobre","profile_mode":"editor","hydration_mode":"editor"},
+            digest="b"*64)
+
+
+def test_artifact_evidence_projection_uses_attempt_identity_and_exact_artifact_bytes(service):
+    svc,connect,_=service
+    run=admit(svc)
+    attempt_id=str(uuid.uuid4())
+    body="A verified treatment.".encode()
+    digest=hashlib.sha256(body).hexdigest()
+    svc.start_attempt({"attempt_id":attempt_id,"run_id":run["run_id"],"turn":0,"attempt_no":1,
+        "observed_profile":"trace","profile_mode":"conversation","hydration_mode":"conversation",
+        "sandbox_id":"sandbox-1","provider_session_id":"session-1","requested_route":"gpt-5.6-luna/medium",
+        "started_at":datetime.now(timezone.utc),"cleanup_state":"finished","provider_started":True,
+        "effective_route_verified":True})
+    detail={"playable_setup":"A witness returns before dawn."}
+    with connect() as conn:
+        conn.execute("insert into autonomy_artifacts(project_id,digest,run_id,media_type,body,metadata) values('garden',%s,%s,'text/plain',%s,'{}')",
+            (digest,run["run_id"],body))
+        conn.execute("insert into autonomy_stage_evidence(run_id,attempt_id,stage,digest,inputs,detail) values(%s,%s,'treatment',%s,'[]',%s)",
+            (run["run_id"],attempt_id,digest,json.dumps(detail)))
+    evidence=svc._artifact_evidence(run["run_id"])
+    assert evidence==[{"stage":"treatment","profile":"trace","mode":"conversation",
+        "run_id":run["run_id"],"attempt_id":attempt_id,"session_id":"session-1","sandbox_id":"sandbox-1",
+        "digest":digest,"inputs":[],"detail":detail}]
+    assert svc.collect_turn_artifacts(attempt_id)==[{"run_id":run["run_id"],"attempt_id":attempt_id,
+        "stage":"treatment","digest":digest}]
+    with connect() as conn:
+        conn.execute("update autonomy_artifacts set body=%s where run_id=%s and digest=%s",(b"altered",run["run_id"],digest))
+    assert svc._artifact_evidence(run["run_id"])==[]
+
+
+def test_committed_partial_turn_delivers_only_explicit_handoff_artifacts(service):
+    from types import SimpleNamespace
+    svc,connect,_=service
+    root=admit(svc)
+    svc.verify_turn_capability=lambda principal,parent,token:{"capability_id":"cap-1","turn_id":1} \
+        if (principal,parent,token)==("owner",root["run_id"],"valid") else None
+    with connect() as conn:
+        conn.execute("update autonomy_runs set state='running' where run_id=%s",(root["run_id"],))
+    attempt_id=str(uuid.uuid4())
+    svc.start_attempt({"attempt_id":attempt_id,"run_id":root["run_id"],"turn":1,"attempt_no":1,
+        "observed_profile":"trace","profile_mode":"conversation","hydration_mode":"conversation",
+        "sandbox_id":"parent-sandbox","provider_session_id":"parent-session","requested_route":"gpt-5.6-luna/medium",
+        "started_at":datetime.now(timezone.utc),"cleanup_state":"active","provider_started":True,
+        "effective_route_verified":True})
+    artifact=b"Only the authorized excerpt is handed to the scene lead."
+    digest=hashlib.sha256(artifact).hexdigest()
+    with connect() as conn:
+        conn.execute("insert into autonomy_turn_capabilities(capability_hash,principal_id,run_id,turn,session_id,attempt_id,expires_at) values('cap-1','owner',%s,1,'session',%s,now()+interval '1 hour')",
+            (root["run_id"],attempt_id))
+        conn.execute("insert into autonomy_artifacts(project_id,digest,run_id,media_type,body,metadata) values('garden',%s,%s,'text/plain',%s,'{}')",
+            (digest,root["run_id"],artifact))
+        conn.execute("insert into autonomy_stage_evidence(run_id,attempt_id,stage,digest,inputs,detail) values(%s,%s,'treatment',%s,'[]',%s)",
+            (root["run_id"],attempt_id,digest,json.dumps({"playable_setup":"A lead returns to the pier."})))
+    child_task=CanonicalTaskInput.model_validate({**task("child",root["task_id"]),"objective":"react to the excerpt"})
+    child=svc.spawn_subtask("owner",root["run_id"],"actor",child_task,[],"handoff-child","valid",
+        caller_session_id="session",handoff_refs=[digest])
+    with connect() as conn:
+        parent_task=conn.execute("select canonical_input from autonomy_tasks where task_id=%s",(root["task_id"],)).fetchone()["canonical_input"]
+    parsed_parent=CanonicalTaskInput.model_validate(parent_task)
+    output=_MODULE.TaskOutput(task_id=root["task_id"],status=_MODULE.TaskStatus.PARTIAL,
+        summary="The directing turn committed its private excerpt and child intent.",
+        remaining_work="Continue with the joined scene lead result.",
+        evidence=[{"description":"treatment artifact","reference":digest,"verified":True}])
+    children=svc.commit_turn(SimpleNamespace(run_id=root["run_id"],root_run_id=root["run_id"],
+        project_id="garden",task_id=root["task_id"],depth=0,turn=1),parsed_parent,output,"c"*64)
+    child_ref=next(item for item in children if item["run_id"]==child["run_id"])
+    assert child_ref["result_refs"]==[{"run_id":root["run_id"],"digest":digest}]
+    envelope=SimpleNamespace(project_id="garden",task_id=child["task_id"],run_id=child["run_id"],
+        root_run_id=root["run_id"],depth=1,turn=0,result_refs=child_ref["result_refs"])
+    loaded,_=svc.load_turn_task(envelope,profile_mode="actor")
+    continuity=json.loads(next(item.split("\n",1)[1] for item in loaded.context
+        if item.startswith("Trusted autonomy continuity:\n")))
+    assert continuity["project_checkpoint"] is None and continuity["previous_partial_turn"] is None
+    assert continuity["joined_results"][0]["artifacts"]==[{"digest":digest,"media_type":"text/plain",
+        "content":artifact.decode()}]
+
+
+def test_actor_closeout_uses_server_operation_and_stores_only_canonical_receipt(service):
+    svc,connect,_=service
+    run=admit(svc)
+    attempt_id=str(uuid.uuid4())
+    svc.start_attempt({"attempt_id":attempt_id,"run_id":run["run_id"],"turn":0,"attempt_no":1,
+        "observed_profile":"actor","profile_mode":"actor","hydration_mode":"actor",
+        "sandbox_id":"actor-sandbox","provider_session_id":"actor-session","requested_route":"gpt-5.6-luna/medium",
+        "started_at":datetime.now(timezone.utc),"cleanup_state":"active","provider_started":True,
+        "effective_route_verified":True})
+    svc.broker_context=lambda *_args,**_kwargs:{"run_id":run["run_id"],"persona":"actor",
+        "profile_mode":"actor","attempt_id":attempt_id}
+    svc.assert_broker_run=lambda *_args,**_kwargs:None
+    class Adapter:
+        def __init__(self): self.prepares=[]; self.commits=[]
+        def prepare(self,**kwargs):
+            self.prepares.append(kwargs)
+            return {"operation_id":kwargs["operation_id"],"state":"prepared",
+                "instructions":["Complete the canonical closeout."],"required_fields":["facts","texture","exchange","notes"]}
+        def commit(self,**kwargs):
+            self.commits.append(kwargs)
+            return {"operation_id":kwargs["operation_id"],"state":"complete",
+                "receipt":{"id":"canonical-closeout-id","profile_id":kwargs["profile_id"],"facts":kwargs["closeout"]["facts"]}}
+    adapter=Adapter(); svc.closeout_adapter=adapter
+    prepared=svc.closeout("owner",run["run_id"],"actor","conversational",{},"session")
+    assert prepared["state"]=="prepared" and adapter.commits==[]
+    payload={"facts":"I kept the letter hidden.","texture":"The room stayed quiet.","exchange":"The scene ended on the unanswered knock."}
+    committed=svc.closeout("owner",run["run_id"],"actor","conversational",payload,"session")
+    assert committed["closeout_id"]=="canonical-closeout-id"
+    assert adapter.commits[0]["closeout"]["notes"]==""
+    replay=svc.closeout("owner",run["run_id"],"actor","conversational",payload,"session")
+    assert replay["replayed"] is True and replay["receipt"]==committed["receipt"]
+    with connect() as conn:
+        row=conn.execute("select closeout_id,attempt_id,operation_id,payload_hash from autonomy_closeouts where run_id=%s",(run["run_id"],)).fetchone()
+    assert row["closeout_id"]=="canonical-closeout-id" and str(row["attempt_id"])==attempt_id
+    assert row["operation_id"]==prepared["operation_id"]
+
+
 def test_idempotent_admission_and_changed_payload_conflict(service):
     svc,connect,_=service
     first=admit(svc)
@@ -97,6 +237,8 @@ def test_idempotent_admission_and_changed_payload_conflict(service):
         admit(svc,objective="changed")
     with connect() as conn:
         assert conn.execute("select count(*) n from autonomy_runs").fetchone()["n"]==1
+        stored=conn.execute("select canonical_input from autonomy_tasks where task_id=%s",(first["task_id"],)).fetchone()["canonical_input"]
+        assert stored["model"]=="gpt-5.6-luna" and stored["reasoning_effort"]=="medium"
         assert conn.execute("select count(*) n from autonomy_outbox").fetchone()["n"]==1
         envelope=conn.execute("select payload from autonomy_outbox where kind='root_run'").fetchone()["payload"]
         budget=conn.execute("select deadline_at from autonomy_root_budgets where root_run_id=%s",(first["run_id"],)).fetchone()["deadline_at"]
@@ -123,6 +265,33 @@ def test_pending_broker_token_carries_exact_run_and_turn_and_is_list_only(servic
         svc.broker_context("owner","broker-nonce",root["run_id"],3,identity["capability_id"])
     with pytest.raises(GatewayError):
         svc.broker_context("owner","broker-nonce",str(uuid.uuid4()),3,identity["capability_id"])
+
+
+def test_real_turn_bearer_gets_no_companions_resource_surface(service,monkeypatch):
+    pytest.importorskip("cryptography.hazmat.primitives.asymmetric.ed25519")
+    from profile_os.mcp_server import MCPSettings, create_mcp_app
+    svc,connect,_=service
+    root=admit(svc)
+    with connect() as conn:
+        conn.execute("update autonomy_runs set state='running' where run_id=%s",(root["run_id"],))
+    attempt_id=str(uuid.uuid4())
+    svc.start_attempt({"attempt_id":attempt_id,"run_id":root["run_id"],"turn":0,"attempt_no":1,
+        "observed_profile":"trace","profile_mode":"conversation","hydration_mode":"conversation",
+        "sandbox_id":"resource-test-sandbox","provider_session_id":"resource-test-session",
+        "requested_route":"gpt-5.6-luna/medium","started_at":datetime.now(timezone.utc),
+        "cleanup_state":"active","provider_started":True,"effective_route_verified":True})
+    monkeypatch.setenv("AUTONOMY_TURN_CAPABILITY_KEY","test-only-resource-signing-key")
+    token=svc.open_turn_capability("owner",root["run_id"],0,"resource-test-session",attempt_id=attempt_id)
+    app=create_mcp_app(settings=MCPSettings(auth_required=True,oauth_signing_key="test-only-oauth-signing-key"),
+        autonomy_gateway=build_turn_broker_gateway(svc,CanonicalTaskInput),autonomy_broker_only=True)
+    with TestClient(app) as client:
+        headers={"Authorization":"Bearer "+token,"Accept":"application/json"}
+        for method,field in (("resources/list","resources"),("resources/templates/list","resourceTemplates")):
+            response=client.post("/mcp",headers=headers,json={"jsonrpc":"2.0","id":1,"method":method})
+            assert response.status_code==200 and response.json()["result"][field]==[]
+        denied=client.post("/mcp",headers=headers,json={"jsonrpc":"2.0","id":2,"method":"resources/read",
+            "params":{"uri":"companions://profiles/trace/private"}})
+        assert denied.status_code==200 and denied.json()["error"]["code"]==-32003
 
 
 def test_check_attempt_stop_is_scoped_read_only_and_fences_cancel_or_deadline(service):

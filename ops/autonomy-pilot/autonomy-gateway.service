@@ -1,0 +1,26 @@
+[Unit]
+Description=Isolated Autonomy V1 private MCP gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=autonomy-v1
+Group=autonomy-v1
+WorkingDirectory=/opt/autonomy/current
+EnvironmentFile=/etc/autonomy-v1/gateway.env
+ExecStart=/opt/autonomy/venv/bin/python -m profile_os.autonomy_pilot serve
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/autonomy-v1
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

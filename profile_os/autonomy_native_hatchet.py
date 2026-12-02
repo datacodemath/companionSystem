@@ -5,12 +5,86 @@ engine fire metadata. This adapter never expands a task template into engine
 payloads. Ambiguous writes are reconciled by the domain outbox, never retried
 here. Feature qualification is required before activating live admission.
 """
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from importlib.metadata import version
 from typing import Any, Callable
 from uuid import UUID
 
+from pydantic import BaseModel, ConfigDict, Field
+
 from .autonomy_mcp import GatewayError
+
+
+SCHEDULE_ENTRY_WORKFLOW = "autonomy-schedule-entry-v1"
+
+
+class ScheduleEntryInput(BaseModel):
+    """The only data accepted by the native schedule control-plane workflow."""
+    model_config = ConfigDict(extra="forbid", strict=True)
+    schedule_id: str = Field(pattern=r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$")
+
+
+def inspect_schedule_fire(value: ScheduleEntryInput, context: Any, runs: Any) -> datetime:
+    """Extract an occurrence only from a matching SDK trigger and fetched run.
+
+    Hatchet 1.46's actual scheduled-fire fields must be qualified on the pilot
+    tenant. Until the SDK supplies this exact timestamp shape, this function
+    fails closed; it never substitutes worker start or local wall-clock time.
+    """
+    try:
+        run_id = context.workflow_run_id
+        trigger_data = context.trigger_data
+        additional = context.additional_metadata
+    except Exception as exc:
+        raise GatewayError("invalid_input", "native schedule context is incomplete") from exc
+    if not isinstance(run_id, str) or not run_id:
+        raise GatewayError("invalid_input", "native schedule run identity is missing")
+    if not isinstance(trigger_data, dict) or set(trigger_data) != {"scheduled_at"}:
+        raise GatewayError("invalid_input", "native scheduled fire timestamp is unavailable")
+    if not isinstance(additional, dict) or additional.get("autonomy_schedule_id") != str(value.schedule_id):
+        raise GatewayError("forbidden", "native schedule metadata does not match the typed input")
+    scheduled_at = trigger_data["scheduled_at"]
+    if not isinstance(scheduled_at, str):
+        raise GatewayError("invalid_input", "native scheduled fire timestamp has an invalid type")
+    try:
+        occurrence = datetime.fromisoformat(scheduled_at.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise GatewayError("invalid_input", "native scheduled fire timestamp is invalid") from exc
+    if occurrence.tzinfo is None or occurrence.utcoffset() != timezone.utc.utcoffset(occurrence):
+        raise GatewayError("invalid_input", "native scheduled fire timestamp must be UTC")
+
+    details = runs.get(run_id)
+    run = getattr(details, "run", None)
+    if run is None:
+        raise GatewayError("invalid_input", "Hatchet did not return exact native fire history")
+    run_meta = getattr(run, "metadata", None)
+    fetched_id = getattr(run_meta, "id", None)
+    if fetched_id != run_id or getattr(run, "input", None) != {"schedule_id": str(value.schedule_id)}:
+        raise GatewayError("forbidden", "native fire history does not match its scheduled input")
+    if getattr(run, "additional_metadata", None) != additional:
+        raise GatewayError("forbidden", "native fire history metadata differs from the active context")
+    triggered_by = getattr(run, "triggered_by", None)
+    if (triggered_by is None or getattr(triggered_by, "parent_workflow_run_id", None)
+            or not (getattr(triggered_by, "cron_parent_id", None)
+                    or getattr(triggered_by, "event_id", None))):
+        raise GatewayError("forbidden", "Hatchet run was not triggered by a native schedule")
+    return occurrence.astimezone(timezone.utc)
+
+
+def build_schedule_entry_worker(hatchet: Any, service: Any, *,
+        workflow_name: str = SCHEDULE_ENTRY_WORKFLOW) -> tuple[Any, Any]:
+    """Register a one-slot, provider-free worker for native schedule admission."""
+    workflow = hatchet.workflow(name=workflow_name, input_validator=ScheduleEntryInput)
+
+    @workflow.task(name="admit-scheduled-occurrence", input_validator=ScheduleEntryInput, retries=0,
+                   execution_timeout=timedelta(seconds=30))
+    def admit_occurrence(value: ScheduleEntryInput, context: Any) -> dict[str, Any]:
+        occurrence = inspect_schedule_fire(value, context, hatchet.runs)
+        return service.admit_scheduled_occurrence(str(value.schedule_id), occurrence)
+
+    worker = hatchet.worker(name="autonomy-schedule-control", slots=1, durable_slots=0,
+                            workflows=[workflow])
+    return workflow, worker
 
 
 class PinnedHatchetAdapter:

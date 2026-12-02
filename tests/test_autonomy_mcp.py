@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+from jsonschema import Draft202012Validator
 
 import pytest
 
@@ -36,6 +37,17 @@ def test_exposes_all_mandatory_strict_tools():
     assert {"submit_task","spawn_subtask","get_run_status","list_runs","get_result","schedule_task","get_metrics"} <= names
     assert {"cancel_run","disable_schedule","get_project","checkpoint_project"} <= names
     assert all(tool["inputSchema"]["additionalProperties"] is False for tool in AUTONOMY_TOOLS)
+
+
+def test_publish_artifact_tool_exposes_exact_stage_detail_contracts():
+    tool=next(t for t in AUTONOMY_TOOLS if t["name"]=="publish_artifact")
+    validator=Draft202012Validator(tool["inputSchema"])
+    base={"run_id":"r","body":"text","media_type":"text/plain","inputs":[]}
+    good={**base,"stage":"treatment","detail":{"playable_setup":"A witness returns."}}
+    bad={**base,"stage":"treatment","detail":{"profile":"trace"}}
+    assert validator.is_valid(good)
+    assert not validator.is_valid(bad)
+    assert not validator.is_valid({**good,"detail":{"playable_setup":"x","profile":"trace"}})
 
 
 def test_submit_validates_canonical_input_and_uses_authenticated_principal():

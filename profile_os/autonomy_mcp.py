@@ -76,6 +76,7 @@ AUTONOMY_TOOLS = [
           ["project_id", "persona", "task", "request_key"], "Durably admit an authorized root task and return immediately."),
     _tool("spawn_subtask", {"parent_run_id": ID, "persona": ID, "task": TASK_SCHEMA,
                             "depends_on": {"type": "array", "items": ID, "uniqueItems": True},
+                            "handoff_refs":{"type":"array","maxItems":8,"uniqueItems":True,"items":{"type":"string","pattern":"^[0-9a-f]{64}$"}},
                             "request_key": KEY},
           ["parent_run_id", "persona", "task", "depends_on", "request_key"], "Record a child intent in the active parent turn."),
     _tool("get_run_status", {"run_id": ID}, ["run_id"], "Read one authorized run status."),
@@ -107,14 +108,35 @@ AUTONOMY_TOOLS = [
           ["run_id","digest"],"Read a packet reference authorized for the current turn."),
     _tool("publish_artifact", {"run_id":ID,"stage":{"enum":["direction","treatment","actor","reaction","draft","development_review","revision","evaluation","delivery"]},
           "body":{"type":"string","minLength":1,"maxLength":2000000},"media_type":{"type":"string","minLength":1,"maxLength":128},
-          "inputs":{"type":"array","items":{"type":"string","pattern":"^[0-9a-f]{64}$"},"uniqueItems":True},"detail":{"type":"object"}},
+          "inputs":{"type":"array","maxItems":16,"items":{"type":"string","pattern":"^[0-9a-f]{64}$"},"uniqueItems":True},"detail":{"type":"object"}},
           ["run_id","stage","body","media_type","inputs","detail"],"Publish an immutable artifact from the active trusted attempt."),
-    _tool("closeout", {"run_id":ID,"profile_id":ID,"category":{"enum":["conversational","technical"]},
-          "facts":{"type":"string","maxLength":800},"texture":{"type":"string","maxLength":800},
-          "exchange":{"type":"string","maxLength":800},"technical":{"type":"string","maxLength":1200},
-          "notes":{"type":"string","maxLength":700}},["run_id","profile_id","category"],
-          "Write the exact closeout for the current bound companion profile."),
+    _tool("closeout", {"run_id":ID,"profile_id":ID,"category":{"const":"conversational"},
+          "facts":{"type":"string","maxLength":800},"texture":{"type":"string","maxLength":700},
+          "exchange":{"type":"string","maxLength":800},"notes":{"type":"string","maxLength":600}},["run_id","profile_id","category"],
+          "For an actor session, call first with run_id/profile_id/category only to receive the canonical closeout instructions. Then call again with facts (up to 800 chars), texture (700), exchange (800), and notes (up to 600; empty is allowed). The gateway records the exact canonical receipt."),
 ]
+
+# The detail contract is conditional on the requested artifact stage. These
+# are tool-shape requirements only; server-side validation additionally binds
+# role, mode, reads, artifact bytes, route receipt and session to the attempt.
+_ARTIFACT_DETAIL_SCHEMAS={
+    "direction":{"type":"object","properties":{"guides":{"type":"object","properties":{
+        "proceso_direccion.md":{"const":"4411150eb223a20c3d5b284d19101a1b7e6f8c7d822c9aca07bf8977e34686b2"},
+        "aprendizajes_direccion.md":{"const":"618c8cc84d62855558fe943f868c63aae41f82a7277677cdf8414a9a88ac7fa8"}},
+        "required":["proceso_direccion.md","aprendizajes_direccion.md"],"additionalProperties":False},
+        "calibration_source_ref":{"type":"string","pattern":"^[0-9a-f]{64}$"},"tension_check":{"type":"string","minLength":1}},
+        "required":["guides","calibration_source_ref","tension_check"],"additionalProperties":False},
+    "treatment":{"type":"object","properties":{"playable_setup":{"type":"string","minLength":1},"roles":{"type":"array","items":{"type":"string","minLength":1},"minItems":1}},"required":["playable_setup"],"additionalProperties":False},
+    "actor":{"type":"object","properties":{"choice":{"type":"string","minLength":1},"closeout_id":{"type":"string","minLength":1}},"required":["choice","closeout_id"],"additionalProperties":False},
+    "reaction":{"type":"object","properties":{"source_digest":{"type":"string","pattern":"^[0-9a-f]{64}$"},"reaction":{"type":"string","minLength":1}},"required":["source_digest","reaction"],"additionalProperties":False},
+    "draft":{"type":"object","properties":{"assembly_note":{"type":"string","minLength":1}},"required":["assembly_note"],"additionalProperties":False},
+    "development_review":{"type":"object","properties":{"locations":{"type":"array","minItems":1,"items":{"type":"object","properties":{"location":{"type":"string","minLength":1},"finding":{"type":"string","minLength":1},"suggestion":{"type":"string","minLength":1}},"required":["location","finding","suggestion"],"additionalProperties":False}}},"required":["locations"],"additionalProperties":False},
+    "revision":{"type":"object","properties":{"change_log":{"type":"array","minItems":1,"items":{"type":"object","properties":{"decision":{"enum":["accepted","adapted","rejected"]},"note":{"type":"string","minLength":1},"change":{"type":"string","minLength":1}},"required":["decision","note","change"],"additionalProperties":False}}},"required":["change_log"],"additionalProperties":False},
+    "evaluation":{"type":"object","properties":{"verdict":{"enum":["sufficient","insufficient","unevaluable"]},"locations":{"type":"array","minItems":1,"items":{"type":"object","properties":{"location":{"type":"string","minLength":1},"finding":{"type":"string","minLength":1},"suggestion":{"type":"string","minLength":1}},"required":["location","finding","suggestion"],"additionalProperties":False}},"whole_work_hash":{"type":"string","pattern":"^[0-9a-f]{64}$"}},"required":["verdict","locations","whole_work_hash"],"additionalProperties":False},
+    "delivery":{"type":"object","properties":{"listening_check":{"enum":["mental","audio"]},"checkpoint_version":{"type":"integer","minimum":1}},"required":["listening_check","checkpoint_version"],"additionalProperties":False}}
+_artifact_tool=next(tool for tool in AUTONOMY_TOOLS if tool["name"]=="publish_artifact")
+_artifact_tool["inputSchema"]["allOf"]=[{"if":{"properties":{"stage":{"const":stage}},"required":["stage"]},
+    "then":{"properties":{"detail":schema}}} for stage,schema in _ARTIFACT_DETAIL_SCHEMAS.items()]
 AUTONOMY_TOOL_NAMES = frozenset(t["name"] for t in AUTONOMY_TOOLS)
 BROKER_TOOL_NAMES = frozenset({"spawn_subtask","get_run_status","get_result","get_project","checkpoint_project","read_reference","publish_artifact","closeout"})
 BROKER_TOOLS = [tool for tool in AUTONOMY_TOOLS if tool["name"] in BROKER_TOOL_NAMES]
@@ -142,7 +164,9 @@ class AutonomyService(Protocol):
                       turn_capability: str | None, caller_session_id: str | None) -> dict: ...
     def get_run_status(self, principal_id: str, run_id: str) -> dict: ...
     def list_runs(self, principal_id: str, **filters: Any) -> dict: ...
-    def get_result(self, principal_id: str, run_id: str, digest: str | None) -> dict: ...
+    def get_result(self, principal_id: str, run_id: str, digest: str | None,
+                   session_id:str|None=None,broker_run_id:str|None=None,
+                   broker_turn_id:int|None=None,capability_id:str|None=None) -> dict: ...
     def schedule_task(self, principal_id: str, project_id: str, persona: str,
                       task: TaskInput, when: dict, request_key: str) -> dict: ...
     def get_metrics(self, principal_id: str, **filters: Any) -> dict: ...
@@ -208,7 +232,8 @@ class AutonomyMCPGateway:
                 raise GatewayError("expired_capability", "no active turn capability for this parent")
             return self.service.spawn_subtask(principal_id,args["parent_run_id"],args["persona"],
                 args["task"],args["depends_on"],args["request_key"],capability,
-                **({"caller_session_id":caller_session_id} if session_bound else {}))
+                **({"caller_session_id":caller_session_id} if session_bound else {}),
+                **({"handoff_refs":args.get("handoff_refs",[])} if "handoff_refs" in inspect.signature(self.service.spawn_subtask).parameters else {}))
         if name == "schedule_task":
             if args["task"].parent_id is not None:
                 raise GatewayError("invalid_input", "scheduled TaskInput.parent_id must be null")
@@ -235,7 +260,10 @@ class AutonomyMCPGateway:
             return self.service.list_runs(principal_id, **args)
         if name == "get_result":
             if self.broker_only: self.service.assert_broker_run(principal_id,caller_session_id,args["run_id"],result=True,digest=args.get("digest"),broker_run_id=caller_run_id,broker_turn_id=caller_turn_id,capability_id=caller_capability_id)
-            return self.service.get_result(principal_id, args["run_id"], args.get("digest"))
+            if self.broker_only:
+                return self.service.get_result(principal_id,args["run_id"],args.get("digest"),caller_session_id,
+                    caller_run_id,caller_turn_id,caller_capability_id)
+            return self.service.get_result(principal_id,args["run_id"],args.get("digest"))
         if name == "read_reference":
             return self.service.read_reference(principal_id,args["run_id"],args["digest"],caller_session_id,caller_run_id,caller_turn_id,caller_capability_id)
         if name == "publish_artifact":

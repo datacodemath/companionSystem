@@ -145,6 +145,24 @@ CREATE TABLE IF NOT EXISTS autonomy_artifacts (
  created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(project_id,digest,run_id),
  CHECK(octet_length(body) <= 2000000)
 );
+CREATE TABLE IF NOT EXISTS autonomy_artifact_reads (
+ run_id uuid NOT NULL REFERENCES autonomy_runs(run_id), turn integer NOT NULL,
+ attempt_id uuid NOT NULL REFERENCES autonomy_attempts(attempt_id), digest char(64) NOT NULL,
+ source_run_id uuid NOT NULL REFERENCES autonomy_runs(run_id), read_at timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY(run_id,turn,attempt_id,digest)
+);
+CREATE TABLE IF NOT EXISTS autonomy_stage_evidence (
+ run_id uuid NOT NULL REFERENCES autonomy_runs(run_id), attempt_id uuid NOT NULL REFERENCES autonomy_attempts(attempt_id),
+ stage text NOT NULL CHECK(stage IN ('direction','treatment','actor','reaction','draft','development_review','revision','evaluation','delivery')),
+ digest char(64) NOT NULL, inputs jsonb NOT NULL, detail jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY(run_id,attempt_id,stage,digest)
+);
+CREATE TABLE IF NOT EXISTS autonomy_child_handoffs (
+ parent_run_id uuid NOT NULL REFERENCES autonomy_runs(run_id), parent_turn integer NOT NULL,
+ child_run_id uuid NOT NULL REFERENCES autonomy_runs(run_id), attempt_id uuid NOT NULL REFERENCES autonomy_attempts(attempt_id),
+ digest char(64) NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY(parent_run_id,parent_turn,child_run_id,digest)
+);
 CREATE TABLE IF NOT EXISTS autonomy_references (
  project_id text NOT NULL REFERENCES autonomy_projects(project_id), run_id uuid NOT NULL REFERENCES autonomy_runs(run_id),
  digest char(64) NOT NULL, body bytea NOT NULL, media_type text NOT NULL,
@@ -161,6 +179,9 @@ CREATE TABLE IF NOT EXISTS autonomy_closeouts (
  closeout_id text NOT NULL UNIQUE, receipt jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
  PRIMARY KEY(run_id,profile_id)
 );
+ALTER TABLE autonomy_closeouts ADD COLUMN IF NOT EXISTS attempt_id uuid REFERENCES autonomy_attempts(attempt_id);
+ALTER TABLE autonomy_closeouts ADD COLUMN IF NOT EXISTS operation_id text;
+ALTER TABLE autonomy_closeouts ADD COLUMN IF NOT EXISTS payload_hash char(64);
 CREATE TABLE IF NOT EXISTS autonomy_schedules (
  schedule_id uuid PRIMARY KEY, project_id text NOT NULL REFERENCES autonomy_projects(project_id),
  project_version_read bigint NOT NULL,
@@ -220,6 +241,105 @@ class HatchetNativeAdapter:
 def canonical_hash(value: Any) -> str:
     raw = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
     return hashlib.sha256(raw).hexdigest()
+
+
+AUTONOMY_STAGE_NAMES={"direction","treatment","actor","reaction","draft",
+    "development_review","revision","evaluation","delivery"}
+AUTONOMY_REQUIRED_GUIDES={
+    "proceso_direccion.md":"4411150eb223a20c3d5b284d19101a1b7e6f8c7d822c9aca07bf8977e34686b2",
+    "aprendizajes_direccion.md":"618c8cc84d62855558fe943f868c63aae41f82a7277677cdf8414a9a88ac7fa8",
+}
+
+
+def _validate_stage_detail(stage:str,detail:Any,inputs:list[str],*,attempt:dict,
+                           digest:str)->dict[str,Any]:
+    """Validate the precise evidence keys for each stage; technical identity is server-owned."""
+    if stage not in AUTONOMY_STAGE_NAMES or not isinstance(detail,dict):
+        raise GatewayError("invalid_input","unsupported creative evidence stage or detail")
+    schemas={
+        "direction":{"required":{"guides","calibration_source_ref","tension_check"},"optional":set()},
+        "treatment":{"required":{"playable_setup"},"optional":{"roles"}},
+        "actor":{"required":{"choice","closeout_id"},"optional":set()},
+        "reaction":{"required":{"source_digest","reaction"},"optional":set()},
+        "draft":{"required":{"assembly_note"},"optional":set()},
+        "development_review":{"required":{"locations"},"optional":set()},
+        "revision":{"required":{"change_log"},"optional":set()},
+        "evaluation":{"required":{"verdict","locations","whole_work_hash"},"optional":set()},
+        "delivery":{"required":{"listening_check","checkpoint_version"},"optional":set()},
+    }
+    schema=schemas[stage]
+    if not schema["required"]<=set(detail) or set(detail)-schema["required"]-schema["optional"]:
+        raise GatewayError("invalid_input","artifact detail does not match the stage evidence schema")
+    def nonempty_string(value:Any)->bool:
+        return isinstance(value,str) and bool(value.strip())
+    profile=attempt["observed_profile"]
+    mode=attempt["profile_mode"]
+    if stage in {"direction","treatment","draft","revision","delivery"}:
+        if profile!="trace" or mode not in {"conversation","workbench"}:
+            raise GatewayError("forbidden","this stage requires the trusted Trace directing role")
+    elif stage=="actor":
+        if mode!="actor" or attempt["hydration_mode"]!="actor":
+            raise GatewayError("forbidden","actor evidence requires an actor-mode attempt")
+    elif stage=="reaction":
+        if mode!="actor" or attempt["hydration_mode"]!="actor":
+            raise GatewayError("forbidden","reaction evidence requires an actor-mode attempt")
+    elif stage in {"development_review","evaluation"}:
+        if mode!="editor" or attempt["hydration_mode"]!="editor":
+            raise GatewayError("forbidden","review and evaluation evidence require an editor-mode attempt")
+    if stage=="direction":
+        if (detail["guides"]!=AUTONOMY_REQUIRED_GUIDES
+                or any(digest not in inputs for digest in AUTONOMY_REQUIRED_GUIDES.values())):
+            raise GatewayError("invalid_input","direction evidence must identify the approved guide snapshots")
+        source=detail["calibration_source_ref"]
+        if not re.fullmatch(r"[0-9a-f]{64}",source or "") or source not in inputs:
+            raise GatewayError("invalid_input","direction calibration must reference an authorized input digest")
+        if not nonempty_string(detail["tension_check"]):
+            raise GatewayError("invalid_input","direction evidence requires a consequential tension check")
+    elif stage=="treatment":
+        if not nonempty_string(detail["playable_setup"]):
+            raise GatewayError("invalid_input","treatment must state a playable setup")
+        if "roles" in detail and (not isinstance(detail["roles"],list) or not detail["roles"]
+                or any(not nonempty_string(role) for role in detail["roles"])):
+            raise GatewayError("invalid_input","treatment roles must be a nonempty string list")
+    elif stage=="actor":
+        if not nonempty_string(detail["choice"]) or not nonempty_string(detail["closeout_id"]):
+            raise GatewayError("invalid_input","actor evidence requires the actor choice and confirmed closeout")
+    elif stage=="reaction":
+        source=detail["source_digest"]
+        if (not re.fullmatch(r"[0-9a-f]{64}",source or "") or source not in inputs
+                or not nonempty_string(detail["reaction"])):
+            raise GatewayError("invalid_input","reaction evidence must cite the source return and response")
+    elif stage=="draft":
+        if not nonempty_string(detail["assembly_note"]):
+            raise GatewayError("invalid_input","draft evidence requires its assembly note")
+    elif stage=="development_review":
+        if not _valid_locations(detail["locations"]):
+            raise GatewayError("invalid_input","development review requires localized findings")
+    elif stage=="revision":
+        log=detail["change_log"]
+        if (not isinstance(log,list) or not log or any(not isinstance(item,dict)
+                or set(item)!={"decision","note","change"}
+                or item["decision"] not in {"accepted","adapted","rejected"}
+                or not nonempty_string(item["note"]) or not nonempty_string(item["change"])
+                for item in log)):
+            raise GatewayError("invalid_input","revision evidence requires a typed decision and tangible change log")
+    elif stage=="evaluation":
+        if (detail["verdict"] not in {"sufficient","insufficient","unevaluable"}
+                or not _valid_locations(detail["locations"])
+                or not re.fullmatch(r"[0-9a-f]{64}",detail["whole_work_hash"] or "")
+                or detail["whole_work_hash"] not in inputs):
+            raise GatewayError("invalid_input","evaluation must locate findings and identify the complete input work")
+    elif stage=="delivery":
+        if detail["listening_check"] not in {"mental","audio"} or type(detail["checkpoint_version"]) is not int or detail["checkpoint_version"]<1:
+            raise GatewayError("invalid_input","delivery requires a listening check and positive checkpoint version")
+    return detail
+
+
+def _valid_locations(value:Any)->bool:
+    return isinstance(value,list) and bool(value) and all(
+        isinstance(item,dict) and set(item)=={"location","finding","suggestion"}
+        and all(isinstance(item[key],str) and item[key].strip() for key in ("location","finding","suggestion"))
+        for item in value)
 
 
 class PostgresAutonomyService:
@@ -375,7 +495,6 @@ class PostgresAutonomyService:
         payload = {"project_id": project_id, "persona": persona, "task": task.model_dump(mode="json"),
                    "expected_version": expected_version}
         digest = canonical_hash(payload)
-        task_json = task.model_dump(mode="json")
         with self.connect() as conn:
             self._lock_command(conn, principal_id, "submit_task", request_key)
             prior = self._command(conn, principal_id, "submit_task", request_key, digest)
@@ -385,6 +504,9 @@ class PostgresAutonomyService:
             if expected_version is not None and expected_version != version:
                 raise GatewayError("conflict", f"expected project version {expected_version}; current version is {version}")
             task=self._resolve_route(task,route_policy)
+            # Persist the resolved route, while keeping idempotency bound to
+            # the caller's exact canonical request above.
+            task_json = task.model_dump(mode="json")
             task_id, run_id = task.task_id, uuid.uuid4()
             conn.execute("INSERT INTO autonomy_tasks(task_id,project_id,parent_task_id,persona,canonical_input,canonical_input_hash) VALUES(%s,%s,NULL,%s,%s,%s)",
                          (task_id, project_id, persona, json.dumps(task_json), canonical_hash(task_json)))
@@ -404,13 +526,17 @@ class PostgresAutonomyService:
 
     def spawn_subtask(self, principal_id: str, parent_run_id: str, persona: str, task: TaskInput,
                       depends_on: list[str], request_key: str, turn_capability: str | None,
-                      caller_session_id: str | None = None) -> dict:
+                      caller_session_id: str | None = None, handoff_refs: list[str] | None = None) -> dict:
         if not turn_capability:
             raise GatewayError("expired_capability", "active turn capability required")
         capability = self._check_turn_capability(principal_id,parent_run_id,turn_capability,caller_session_id)
         if not capability:
             raise GatewayError("expired_capability", "active turn capability rejected")
-        payload = {"parent_run_id": parent_run_id, "persona": persona, "task": task.model_dump(mode="json"), "depends_on": depends_on}
+        handoff_refs=handoff_refs or []
+        if (not isinstance(handoff_refs,list) or len(handoff_refs)>8 or len(handoff_refs)!=len(set(handoff_refs))
+                or any(not isinstance(ref,str) or not re.fullmatch(r"[0-9a-f]{64}",ref) for ref in handoff_refs)):
+            raise GatewayError("invalid_input","partial-turn handoff references must be up to eight unique SHA-256 digests")
+        payload = {"parent_run_id": parent_run_id, "persona": persona, "task": task.model_dump(mode="json"), "depends_on": depends_on,"handoff_refs":handoff_refs}
         digest = canonical_hash(payload)
         with self.connect() as conn:
             self._lock_command(conn, principal_id, "spawn_subtask", request_key)
@@ -419,7 +545,7 @@ class PostgresAutonomyService:
                 return prior
             from .autonomy_budgets import RootBudgetGuard
             RootBudgetGuard.check_child_admission(conn,parent_run_id,1)
-            parent = conn.execute("SELECT r.project_id,r.root_run_id,r.task_id,r.state,r.project_version_read,t.task_id,r.admission_closed FROM autonomy_runs r JOIN autonomy_tasks t ON t.task_id=r.task_id WHERE r.run_id=%s FOR UPDATE OF r",
+            parent = conn.execute("SELECT r.project_id,r.root_run_id,r.task_id,r.state,r.project_version_read,t.task_id AS parent_task_id,r.admission_closed FROM autonomy_runs r JOIN autonomy_tasks t ON t.task_id=r.task_id WHERE r.run_id=%s FOR UPDATE OF r",
                                   (parent_run_id,)).fetchone()
             if not parent:
                 raise GatewayError("not_found", "parent run not found")
@@ -440,12 +566,36 @@ class PostgresAutonomyService:
             if depth >= 4:
                 raise GatewayError("budget_exhausted", "root delegation depth limit reached")
             self.authorize(principal_id, project_id, "spawn", persona)
+            policy_row=conn.execute("SELECT route_policy FROM autonomy_projects WHERE project_id=%s AND active",(project_id,)).fetchone()
+            if not policy_row: raise GatewayError("not_found","project route policy not found")
+            route_policy=policy_row["route_policy"] if isinstance(policy_row,dict) else policy_row[0]
+            if isinstance(route_policy,str): route_policy=json.loads(route_policy)
+            task=self._resolve_route(task,route_policy)
+            approved_handoffs=[]
+            if handoff_refs:
+                with self.connect() as verify_conn:
+                    for ref in handoff_refs:
+                        verified=verify_conn.execute("""SELECT a.attempt_id,a.turn
+                            FROM autonomy_turn_capabilities c
+                            JOIN autonomy_attempts a ON a.attempt_id=c.attempt_id AND a.run_id=c.run_id
+                            JOIN autonomy_artifacts f ON f.project_id=%s AND f.run_id=c.run_id AND f.digest=%s
+                            JOIN autonomy_stage_evidence e ON e.run_id=f.run_id AND e.attempt_id=a.attempt_id AND e.digest=f.digest
+                            WHERE c.capability_hash=%s AND c.run_id=%s AND c.turn=%s AND c.committed_at IS NULL
+                              AND a.provider_started AND a.effective_route_verified AND a.cleanup_state='active'
+                            LIMIT 1""",(project_id,ref,capability.get("capability_id"),parent_run_id,capability.get("turn_id"))).fetchone()
+                        if not verified:
+                            raise GatewayError("forbidden","handoff must cite an artifact published by this active parent attempt")
+                        verified_data=self._row_dict(verified)
+                        approved_handoffs.append((str(verified_data["attempt_id"]),verified_data["turn"],ref))
             task_json = task.model_dump(mode="json")
             child_run_id = uuid.uuid4()
             conn.execute("INSERT INTO autonomy_tasks(task_id,project_id,parent_task_id,persona,canonical_input,canonical_input_hash) VALUES(%s,%s,%s,%s,%s,%s)",
                          (task.task_id, project_id, parent_task_id, persona, json.dumps(task_json), canonical_hash(task_json)))
             conn.execute("INSERT INTO autonomy_runs(run_id,task_id,project_id,root_run_id,parent_run_id,project_version_read,state,origin,caller_run_id,turn_capability_id,spawn_turn) VALUES(%s,%s,%s,%s,%s,%s,'accepted','agent_spawn',%s,%s,%s)",
                          (child_run_id, task.task_id, project_id, root_run_id, parent_run_id, version, parent_run_id, capability.get("capability_id"),capability.get("turn_id")))
+            for attempt_id,handoff_turn,ref in approved_handoffs:
+                conn.execute("INSERT INTO autonomy_child_handoffs(parent_run_id,parent_turn,child_run_id,attempt_id,digest) VALUES(%s,%s,%s,%s,%s)",
+                    (parent_run_id,handoff_turn,child_run_id,attempt_id,ref))
             for dep in depends_on:
                 dep_row = conn.execute("SELECT project_id,state,receipt_hash FROM autonomy_runs WHERE run_id=%s", (dep,)).fetchone()
                 if not dep_row:
@@ -581,11 +731,14 @@ class PostgresAutonomyService:
             sql=f"""SELECT 1 FROM autonomy_runs target WHERE {allowed}
               AND target.root_run_id=%s AND target.project_id=%s"""
             if result:
-                sql+=""" AND EXISTS (SELECT 1 FROM autonomy_turn_result_refs ref
+                sql+=""" AND (EXISTS (SELECT 1 FROM autonomy_turn_result_refs ref
                     WHERE ref.run_id=%s AND ref.turn=%s AND ref.producer_run_id=target.run_id AND ref.digest=%s)
+                    OR (target.run_id=%s AND EXISTS (SELECT 1 FROM autonomy_artifacts prior
+                        JOIN autonomy_attempts prior_attempt ON prior.metadata->>'attempt_id'=prior_attempt.attempt_id::text
+                        WHERE prior.run_id=target.run_id AND prior.digest=%s AND prior_attempt.turn<%s)))
                     AND (EXISTS (SELECT 1 FROM autonomy_turns t WHERE t.run_id=target.run_id AND t.receipt_ref=%s AND t.task_output->>'status'='done')
                     OR EXISTS (SELECT 1 FROM autonomy_artifacts a WHERE a.run_id=target.run_id AND a.digest=%s))"""
-                params.extend([context["run_id"],context["turn"],digest,digest,digest])
+                params.extend([context["run_id"],context["turn"],digest,context["run_id"],digest,context["turn"],digest,digest])
             row=conn.execute(sql,tuple(params)).fetchone()
         if not row: raise GatewayError("forbidden","run is outside this turn and its declared result dependencies")
 
@@ -605,6 +758,29 @@ class PostgresAutonomyService:
                 digests.append(digest)
         return digests
 
+    def collect_turn_artifacts(self,attempt_id:str)->list[dict[str,str]]:
+        """Return verified stage artifact identities from this worker attempt."""
+        with self.connect() as conn:
+            rows=conn.execute("""SELECT e.run_id,e.attempt_id,e.stage,e.digest,a.body
+                FROM autonomy_stage_evidence e JOIN autonomy_attempts t
+                  ON t.attempt_id=e.attempt_id AND t.run_id=e.run_id
+                JOIN autonomy_artifacts a ON a.run_id=e.run_id AND a.digest=e.digest
+                WHERE e.attempt_id=%s AND t.provider_started AND t.effective_route_verified
+                ORDER BY e.stage,e.digest""",(attempt_id,)).fetchall()
+        result=[]
+        for row in rows:
+            item=self._row_dict(row)
+            if hashlib.sha256(bytes(item["body"])).hexdigest()!=item["digest"]:
+                raise GatewayError("indeterminate","published stage artifact bytes failed digest verification")
+            result.append({key:str(item[key]) for key in ("run_id","attempt_id","stage","digest")})
+        return result
+
+    def _record_broker_artifact_read(self,context:dict[str,Any],digest:str,source_run_id:str)->None:
+        with self.connect() as conn:
+            conn.execute("""INSERT INTO autonomy_artifact_reads(run_id,turn,attempt_id,digest,source_run_id)
+                VALUES(%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+                (context["run_id"],context["turn"],context["attempt_id"],digest,source_run_id))
+
     def read_reference(self,principal_id:str,run_id:str,digest:str,session_id:str|None,broker_run_id:str|None=None,
                        broker_turn_id:int|None=None,capability_id:str|None=None)->dict[str,Any]:
         context=self.broker_context(principal_id,session_id,broker_run_id,broker_turn_id,capability_id)
@@ -614,6 +790,7 @@ class PostgresAutonomyService:
                 (context["project_id"],run_id,digest)).fetchone()
         if not row: raise GatewayError("not_found","authorized reference not found")
         value=self._row_dict(row)
+        self._record_broker_artifact_read(context,value["digest"],run_id)
         return {"digest":value["digest"],"body":bytes(value["body"]).decode("utf-8"),"media_type":value["media_type"],"kind":value["reference_kind"]}
 
     def publish_artifact(self,principal_id:str,run_id:str,stage:str,body:str,media_type:str,
@@ -623,10 +800,11 @@ class PostgresAutonomyService:
             broker_turn_id=broker_turn_id,capability_id=capability_id)
         ctx=self.broker_context(principal_id,session_id,broker_run_id,broker_turn_id,capability_id)
         if run_id!=ctx["run_id"]: raise GatewayError("forbidden","artifacts can only be published by the active run")
+        if (not isinstance(inputs,list) or len(inputs)>16 or len(inputs)!=len(set(inputs))
+                or any(not isinstance(value,str) or not re.fullmatch(r"[0-9a-f]{64}",value) for value in inputs)):
+            raise GatewayError("invalid_input","artifact inputs must be up to sixteen unique SHA-256 references")
         raw=body.encode("utf-8")
         if len(raw)>self.artifact_limit: raise GatewayError("invalid_input","artifact exceeds size limit")
-        allowed_detail={"summary","rationale","confidence","warnings"}
-        if set(detail)-allowed_detail: raise GatewayError("invalid_input","artifact detail contains unsupported fields")
         digest=hashlib.sha256(raw).hexdigest()
         with self.connect() as conn:
             attempt=conn.execute("SELECT c.attempt_id,a.observed_profile,a.profile_mode,a.hydration_mode,a.provider_session_id,a.sandbox_id,a.hydration_proof,a.provider_started,a.effective_route_verified,a.cleanup_state,t.persona,r.project_id FROM autonomy_turn_capabilities c JOIN autonomy_attempts a ON a.attempt_id=c.attempt_id JOIN autonomy_runs r USING(run_id) JOIN autonomy_tasks t USING(task_id,project_id) WHERE c.capability_hash=%s AND c.principal_id=%s AND c.session_id=%s AND c.run_id=%s AND c.committed_at IS NULL AND c.expires_at>now() AND c.attempt_id IS NOT NULL",
@@ -635,10 +813,78 @@ class PostgresAutonomyService:
             a=self._row_dict(attempt)
             if not (a["provider_started"] and a["effective_route_verified"] and a["cleanup_state"]=="active" and a["observed_profile"]==a["persona"] and a["provider_session_id"]):
                 raise GatewayError("forbidden","attempt evidence does not authorize artifact publication")
+            _validate_stage_detail(stage,detail,inputs,attempt=a,digest=digest)
             for source in inputs:
-                ref=conn.execute("SELECT 1 FROM autonomy_references WHERE project_id=%s AND run_id=%s AND digest=%s UNION ALL SELECT 1 FROM autonomy_artifacts WHERE project_id=%s AND run_id=%s AND digest=%s LIMIT 1",
-                    (a["project_id"],run_id,source,a["project_id"],run_id,source)).fetchone()
+                ref=conn.execute("""SELECT 1 FROM autonomy_references
+                    WHERE project_id=%s AND run_id=%s AND digest=%s
+                    UNION ALL SELECT 1 FROM autonomy_artifacts
+                    WHERE project_id=%s AND run_id=%s AND digest=%s
+                    UNION ALL SELECT 1 FROM autonomy_turn_result_refs delivered
+                    JOIN autonomy_artifacts source ON source.project_id=%s
+                        AND source.run_id=delivered.producer_run_id AND source.digest=delivered.digest
+                    WHERE delivered.run_id=%s AND delivered.turn=%s AND delivered.digest=%s
+                    LIMIT 1""",
+                    (a["project_id"],run_id,source,a["project_id"],run_id,source,
+                     a["project_id"],run_id,ctx["turn"],source)).fetchone()
                 if not ref: raise GatewayError("forbidden","artifact input is not a scoped immutable reference")
+                delivered=conn.execute("""SELECT 1 WHERE EXISTS (SELECT 1 FROM autonomy_artifact_reads
+                    WHERE run_id=%s AND turn=%s AND attempt_id=%s AND digest=%s)
+                    OR EXISTS (SELECT 1 FROM autonomy_turn_result_refs
+                    WHERE run_id=%s AND turn=%s AND digest=%s)""",
+                    (run_id,ctx["turn"],ctx["attempt_id"],source,run_id,ctx["turn"],source)).fetchone()
+                if not delivered:
+                    raise GatewayError("forbidden","artifact input was not delivered to this attempt")
+            def input_stages(source_digest:str)->list[dict[str,Any]]:
+                rows=conn.execute("""SELECT DISTINCT e.stage,e.digest,a.observed_profile,a.profile_mode,a.hydration_mode
+                    FROM autonomy_stage_evidence e JOIN autonomy_artifacts f
+                      ON f.run_id=e.run_id AND f.digest=e.digest AND f.project_id=%s
+                    JOIN autonomy_attempts a ON a.attempt_id=e.attempt_id AND a.run_id=e.run_id
+                    WHERE e.digest=%s AND (e.run_id=%s OR EXISTS (
+                      SELECT 1 FROM autonomy_turn_result_refs ref WHERE ref.run_id=%s AND ref.turn=%s
+                        AND ref.producer_run_id=e.run_id AND ref.digest=e.digest))""",
+                    (a["project_id"],source_digest,run_id,run_id,ctx["turn"])).fetchall()
+                return [self._row_dict(row) for row in rows]
+            stages_by_input={source:input_stages(source) for source in inputs}
+            if stage=="treatment" and not any(x["stage"]=="direction" for rows in stages_by_input.values() for x in rows):
+                raise GatewayError("invalid_input","treatment must consume verified direction evidence")
+            if stage=="actor" and not any(x["stage"]=="treatment" for rows in stages_by_input.values() for x in rows):
+                raise GatewayError("invalid_input","actor evidence must consume the approved treatment packet")
+            if stage=="reaction":
+                sources=[x for rows in stages_by_input.values() for x in rows if x["stage"]=="actor"
+                    and x["profile_mode"]=="actor" and x["hydration_mode"]=="actor"
+                    and x["observed_profile"]!=a["observed_profile"]]
+                if not sources:
+                    raise GatewayError("invalid_input","reaction must cite a different actor's verified return")
+            if stage=="draft" and not any(x["stage"]=="actor" for rows in stages_by_input.values() for x in rows):
+                raise GatewayError("invalid_input","draft must consume a verified actor return")
+            if stage=="development_review" and not any(x["stage"]=="draft" for rows in stages_by_input.values() for x in rows):
+                raise GatewayError("invalid_input","development review must cite the exact draft it reviews")
+            if stage=="revision" and not any(x["stage"]=="development_review" for rows in stages_by_input.values() for x in rows):
+                raise GatewayError("invalid_input","revision must consume verified development feedback")
+            if stage=="evaluation" and not any(x["stage"]=="revision" and x["digest"]==detail["whole_work_hash"]
+                    for source in inputs for x in input_stages(source)):
+                raise GatewayError("invalid_input","evaluation must identify and receive the revised whole work")
+            if stage=="actor":
+                closeout=conn.execute("SELECT 1 FROM autonomy_closeouts WHERE run_id=%s AND profile_id=%s AND closeout_id=%s",
+                    (run_id,a["observed_profile"],detail["closeout_id"])).fetchone()
+                if not closeout:
+                    raise GatewayError("forbidden","actor evidence must cite a confirmed closeout for this attempt profile")
+            if stage=="delivery":
+                revisions=conn.execute("""SELECT 1 FROM autonomy_stage_evidence e JOIN autonomy_artifacts f
+                    ON f.run_id=e.run_id AND f.digest=e.digest WHERE f.project_id=%s AND e.digest=%s AND e.stage='revision' LIMIT 1""",
+                    (a["project_id"],digest)).fetchone()
+                approval=conn.execute("""SELECT 1 FROM autonomy_stage_evidence e JOIN autonomy_artifacts f
+                    ON f.run_id=e.run_id AND f.digest=e.digest WHERE f.project_id=%s AND e.stage='evaluation'
+                    AND e.detail->>'verdict'='sufficient' AND e.detail->>'whole_work_hash'=%s LIMIT 1""",
+                    (a["project_id"],digest)).fetchone()
+                if not revisions or not approval:
+                    raise GatewayError("conflict","delivery must match a revised manuscript with a sufficient evaluation")
+                version=conn.execute("SELECT artifact_refs FROM autonomy_project_versions WHERE project_id=%s AND version=%s",
+                    (a["project_id"],detail["checkpoint_version"])).fetchone()
+                refs=version["artifact_refs"] if version and isinstance(version,dict) else (version[0] if version else [])
+                if isinstance(refs,str):refs=json.loads(refs)
+                if not version or digest not in refs:
+                    raise GatewayError("conflict","delivery must be the exact manuscript in its versioned project checkpoint")
             metadata={"stage":stage,"inputs":inputs,"detail":detail,"attempt_id":str(ctx["attempt_id"]),
                 "profile_id":a["observed_profile"],"profile_mode":a["profile_mode"],"hydration_mode":a["hydration_mode"],
                 "session_id":a["provider_session_id"],"sandbox_id":a["sandbox_id"],"hydration_proof":a["hydration_proof"]}
@@ -647,6 +893,15 @@ class PostgresAutonomyService:
             old=conn.execute("SELECT body FROM autonomy_artifacts WHERE project_id=%s AND digest=%s AND run_id=%s",(a["project_id"],digest,run_id)).fetchone()
             oldbody=old["body"] if isinstance(old,dict) else old[0]
             if bytes(oldbody)!=raw: raise GatewayError("conflict","artifact digest replay has conflicting content")
+            conn.execute("""INSERT INTO autonomy_stage_evidence(run_id,attempt_id,stage,digest,inputs,detail)
+                VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+                (run_id,ctx["attempt_id"],stage,digest,json.dumps(inputs),json.dumps(detail)))
+            prior=conn.execute("SELECT inputs,detail FROM autonomy_stage_evidence WHERE run_id=%s AND attempt_id=%s AND stage=%s AND digest=%s",
+                (run_id,ctx["attempt_id"],stage,digest)).fetchone()
+            old_inputs=prior["inputs"] if isinstance(prior,dict) else prior[0]
+            old_detail=prior["detail"] if isinstance(prior,dict) else prior[1]
+            if old_inputs!=inputs or old_detail!=detail:
+                raise GatewayError("conflict","stage evidence digest replay has conflicting details")
         return {"run_id":run_id,"digest":digest,"media_type":media_type,"bytes":len(raw),"metadata":metadata}
 
     def closeout(self,principal_id:str,run_id:str,profile_id:str,category:str,closeout:dict,session_id:str|None,
@@ -658,15 +913,66 @@ class PostgresAutonomyService:
             raise GatewayError("forbidden","closeout must target the active actor profile")
         if self.closeout_adapter is None:
             raise GatewayError("unavailable","Companions closeout adapter is not configured")
+        if category!="conversational":
+            raise GatewayError("invalid_input","actor closeout must use the conversational category")
+        operation_id=str(uuid.uuid5(uuid.UUID(run_id),"companions-closeout:"+profile_id))
+        fields={"facts","texture","exchange","notes"}
+        if set(closeout)-fields:
+            raise GatewayError("invalid_input","closeout fields do not match the canonical conversational form")
+        if closeout:
+            closeout={**closeout,"notes":closeout.get("notes","")}
         with self.connect() as conn:
-            prior=conn.execute("SELECT closeout_id,receipt FROM autonomy_closeouts WHERE run_id=%s AND profile_id=%s",(run_id,profile_id)).fetchone()
-            if prior:
-                item=self._row_dict(prior); return {"run_id":run_id,"closeout_id":item["closeout_id"],"receipt":item["receipt"],"replayed":True}
+            prior=conn.execute("SELECT closeout_id,receipt,attempt_id,payload_hash FROM autonomy_closeouts WHERE run_id=%s AND profile_id=%s",(run_id,profile_id)).fetchone()
+        if prior:
+            item=self._row_dict(prior)
+            if item.get("attempt_id") and str(item["attempt_id"])!=str(ctx.get("attempt_id")):
+                raise GatewayError("forbidden","closeout belongs to another trusted actor attempt")
+            if closeout:
+                submitted_hash=canonical_hash(closeout)
+                if item.get("payload_hash") and item["payload_hash"]!=submitted_hash:
+                    raise GatewayError("conflict","closeout operation was replayed with changed fields")
+            return {"run_id":run_id,"closeout_id":item["closeout_id"],"receipt":item["receipt"],"replayed":True}
+        if not hasattr(self.closeout_adapter,"prepare") or not hasattr(self.closeout_adapter,"commit"):
+            # Fixture compatibility. Isolated live bootstrap requires the
+            # two-step metadata adapter configured in autonomy_pilot.
             receipt=self.closeout_adapter(profile_id=profile_id,category=category,**closeout)
             closeout_id=str(receipt.get("id") or receipt.get("closeout_id") or "")
             if not closeout_id: raise GatewayError("indeterminate","closeout backend returned no durable identifier")
-            conn.execute("INSERT INTO autonomy_closeouts(run_id,profile_id,closeout_id,receipt) VALUES(%s,%s,%s,%s)",(run_id,profile_id,closeout_id,json.dumps(receipt)))
-        return {"run_id":run_id,"closeout_id":closeout_id,"receipt":receipt,"replayed":False}
+            with self.connect() as conn:
+                conn.execute("INSERT INTO autonomy_closeouts(run_id,profile_id,closeout_id,receipt,attempt_id,operation_id,payload_hash) VALUES(%s,%s,%s,%s,%s,%s,%s)",
+                    (run_id,profile_id,closeout_id,json.dumps(receipt),ctx.get("attempt_id"),operation_id,canonical_hash(closeout)))
+            return {"run_id":run_id,"closeout_id":closeout_id,"receipt":receipt,"replayed":False}
+        if not closeout:
+            challenge=self.closeout_adapter.prepare(operation_id=operation_id,profile_id=profile_id,category=category)
+            if challenge.get("operation_id")!=operation_id or challenge.get("state")!="prepared" or not isinstance(challenge.get("instructions"),list):
+                raise GatewayError("indeterminate","canonical closeout preparation was not confirmed")
+            return {"run_id":run_id,"operation_id":operation_id,"state":"prepared",
+                "instructions":challenge["instructions"],"required_fields":challenge.get("required_fields",[])}
+        required={"facts","texture","exchange"}
+        if not required<=set(closeout) or any(not isinstance(closeout[k],str) or not closeout[k].strip() for k in required):
+            raise GatewayError("invalid_input","closeout requires nonempty facts, texture and exchange")
+        if "notes" in closeout and (not isinstance(closeout["notes"],str) or len(closeout["notes"])>600):
+            raise GatewayError("invalid_input","closeout notes exceed the canonical limit")
+        payload_hash=canonical_hash(closeout)
+        challenge=self.closeout_adapter.prepare(operation_id=operation_id,profile_id=profile_id,category=category)
+        if challenge.get("operation_id")!=operation_id or challenge.get("state") not in {"prepared","complete"}:
+            raise GatewayError("indeterminate","canonical closeout preparation could not be reconciled")
+        committed=self.closeout_adapter.commit(operation_id=operation_id,profile_id=profile_id,
+            category=category,closeout=closeout,payload_hash=payload_hash)
+        receipt=committed.get("receipt")
+        closeout_id=str(receipt.get("id") or receipt.get("closeout_id") or "") if isinstance(receipt,dict) else ""
+        if (committed.get("operation_id")!=operation_id or committed.get("state")!="complete"
+                or not closeout_id or receipt.get("profile_id")!=profile_id):
+            raise GatewayError("indeterminate","canonical closeout commit has no verified receipt")
+        with self.connect() as conn:
+            conn.execute("INSERT INTO autonomy_closeouts(run_id,profile_id,closeout_id,receipt,attempt_id,operation_id,payload_hash) VALUES(%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(run_id,profile_id) DO NOTHING",
+                (run_id,profile_id,closeout_id,json.dumps(receipt),ctx.get("attempt_id"),operation_id,payload_hash))
+            stored=conn.execute("SELECT closeout_id,receipt,payload_hash FROM autonomy_closeouts WHERE run_id=%s AND profile_id=%s",(run_id,profile_id)).fetchone()
+        item=self._row_dict(stored)
+        if item["closeout_id"]!=closeout_id or item["payload_hash"]!=payload_hash:
+            raise GatewayError("conflict","canonical closeout was concurrently committed with different fields")
+        return {"run_id":run_id,"operation_id":operation_id,"closeout_id":closeout_id,
+            "receipt":item["receipt"],"state":"complete","replayed":False}
 
     def load_turn_task(self, value: Any, *, profile_mode: str | None = None) -> tuple[Any,str]:
         """Executor TaskInputLoader: resolve canonical task and granted persona by IDs."""
@@ -701,22 +1007,30 @@ class PostgresAutonomyService:
             if not re.fullmatch(r"[0-9a-f]{64}",digest or ""):
                 raise GatewayError("invalid_input","result reference digest must be SHA-256")
             with self.connect() as conn:
-                row=conn.execute("""SELECT r.run_id,r.task_id,r.project_id,t.persona,turn.task_output,turn.output_hash
+                row=conn.execute("""SELECT r.run_id,r.task_id,r.project_id,t.persona,turn.task_output,turn.output_hash,
+                        EXISTS (SELECT 1 FROM autonomy_child_handoffs hx WHERE hx.child_run_id=%s
+                            AND hx.parent_run_id=r.run_id AND hx.digest=%s) AS is_handoff
                     FROM autonomy_runs r JOIN autonomy_tasks t USING(task_id,project_id)
-                    JOIN autonomy_turns turn ON turn.run_id=r.run_id AND turn.receipt_ref=%s
+                    JOIN autonomy_turns turn ON turn.run_id=r.run_id AND (turn.receipt_ref=%s OR EXISTS (
+                        SELECT 1 FROM autonomy_child_handoffs h WHERE h.child_run_id=%s
+                          AND h.parent_run_id=r.run_id AND h.digest=%s AND h.parent_turn=turn.turn))
                     WHERE r.run_id=%s AND r.project_id=%s AND r.root_run_id=%s
                       AND (EXISTS (SELECT 1 FROM autonomy_turn_children j WHERE j.parent_run_id=%s AND j.child_run_id=r.run_id)
                            OR EXISTS (SELECT 1 FROM autonomy_dependencies d
-                           WHERE d.consumer_run_id=%s AND d.producer_run_id=r.run_id))
+                           WHERE d.consumer_run_id=%s AND d.producer_run_id=r.run_id)
+                           OR EXISTS (SELECT 1 FROM autonomy_child_handoffs h WHERE h.child_run_id=%s
+                           AND h.parent_run_id=r.run_id AND h.digest=%s))
                     ORDER BY turn.turn DESC LIMIT 1""",
-                    (digest,producer,value.project_id,value.root_run_id,value.run_id,value.run_id)).fetchone()
+                    (value.run_id,digest,digest,value.run_id,digest,producer,value.project_id,value.root_run_id,
+                     value.run_id,value.run_id,value.run_id,digest)).fetchone()
                 if not row: raise GatewayError("forbidden","result reference is not a joined child or declared dependency")
                 result=self._row_dict(row); output=result["task_output"]
                 if isinstance(output,str): output=json.loads(output)
                 try: typed=self.canonical_output_model.model_validate_json(json.dumps(output)) if self.canonical_output_model else output
                 except Exception as exc: raise GatewayError("unavailable","stored child output failed canonical validation") from exc
                 typed_data=typed.model_dump(mode="json") if hasattr(typed,"model_dump") else output
-                if typed_data.get("status")!="done":
+                is_handoff=bool(result.get("is_handoff"))
+                if typed_data.get("status")!="done" and not (is_handoff and typed_data.get("status")=="partial"):
                     raise GatewayError("dependency_failed","joined result is not a successful canonical TaskOutput")
                 conn.execute("INSERT INTO autonomy_turn_result_refs(run_id,turn,producer_run_id,digest,output_hash) VALUES(%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
                     (value.run_id,value.turn,producer,digest,result["output_hash"]))
@@ -897,7 +1211,14 @@ class PostgresAutonomyService:
                              (child_run_id,child_task_id,value.project_id,value.root_run_id,value.run_id,project_version,value.run_id,value.turn))
                 total+=1
             intents=conn.execute("SELECT run_id,task_id FROM autonomy_runs WHERE parent_run_id=%s AND spawn_turn=%s AND intent_state IN ('accepted','ready') ORDER BY accepted_at,run_id FOR UPDATE",(value.run_id,value.turn)).fetchall()
-            children=[{"intent_id":str(r["run_id"]),"run_id":str(r["run_id"]),"task_id":r["task_id"]} if isinstance(r,dict) else {"intent_id":str(r[0]),"run_id":str(r[0]),"task_id":r[1]} for r in intents]
+            children=[]
+            for r in intents:
+                child_id=str(r["run_id"] if isinstance(r,dict) else r[0])
+                child_task_id=r["task_id"] if isinstance(r,dict) else r[1]
+                handoffs=conn.execute("SELECT digest FROM autonomy_child_handoffs WHERE parent_run_id=%s AND parent_turn=%s AND child_run_id=%s ORDER BY digest",
+                    (value.run_id,value.turn,child_id)).fetchall()
+                refs=[{"run_id":str(value.run_id),"digest":h["digest"] if isinstance(h,dict) else h[0]} for h in handoffs]
+                children.append({"intent_id":child_id,"run_id":child_id,"task_id":child_task_id,"result_refs":refs})
             for child in children:
                 conn.execute("INSERT INTO autonomy_turn_children(parent_run_id,turn,child_run_id,intent_id,task_id) VALUES(%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
                     (value.run_id,value.turn,child["run_id"],child["intent_id"],child["task_id"]))
@@ -955,7 +1276,15 @@ class PostgresAutonomyService:
         nxt = self._encode_cursor(project_id, filters, rows[limit]) if len(rows)>limit else None
         return {"items": items, "next_cursor": nxt, "as_of": datetime.now(timezone.utc).isoformat()}
 
-    def get_result(self, principal_id: str, run_id: str, digest: str | None) -> dict:
+    def get_result(self, principal_id: str, run_id: str, digest: str | None,
+                   session_id:str|None=None,broker_run_id:str|None=None,
+                   broker_turn_id:int|None=None,capability_id:str|None=None) -> dict:
+        broker=None
+        if capability_id is not None:
+            broker=self.broker_context(principal_id,session_id,broker_run_id,broker_turn_id,capability_id)
+            if digest is not None:
+                self.assert_broker_run(principal_id,session_id,run_id,result=True,digest=digest,
+                    broker_run_id=broker_run_id,broker_turn_id=broker_turn_id,capability_id=capability_id)
         with self.connect() as conn:
             row = conn.execute("SELECT project_id,state FROM autonomy_runs WHERE run_id=%s", (run_id,)).fetchone()
             if not row:
@@ -966,6 +1295,8 @@ class PostgresAutonomyService:
                 artifact = conn.execute("SELECT media_type,body FROM autonomy_artifacts WHERE project_id=%s AND digest=%s AND run_id=%s", (project_id,digest,run_id)).fetchone()
                 if artifact:
                     media, body = (artifact["media_type"],artifact["body"]) if isinstance(artifact,dict) else artifact
+                    if broker is not None:
+                        self._record_broker_artifact_read(broker,digest,run_id)
                     return {"digest": digest, "body_b64": base64.b64encode(body).decode(), "media_type": media}
                 turn=conn.execute("SELECT task_output,receipt_ref,turn FROM autonomy_turns WHERE run_id=%s AND receipt_ref=%s ORDER BY turn DESC LIMIT 1",(run_id,digest)).fetchone()
                 if not turn: raise GatewayError("not_found", "receipt or artifact digest not found")
@@ -975,10 +1306,10 @@ class PostgresAutonomyService:
             turn=None if result else conn.execute("SELECT task_output,receipt_ref,turn FROM autonomy_turns WHERE run_id=%s ORDER BY turn DESC LIMIT 1",(run_id,)).fetchone()
         if result:
             output, receipt_hash, receipt = (result["task_output"],result["receipt_hash"],result["receipt"]) if isinstance(result,dict) else result
-            return {"task_output": output, "artifacts": self._artifacts(run_id), "receipt_hash": receipt_hash,"receipt":receipt}
+            return {"task_output": output, "artifacts": self._artifacts(run_id), "evidence": self._artifact_evidence(run_id),"receipt_hash": receipt_hash,"receipt":receipt}
         if turn:
             value=self._row_dict(turn); output=value["task_output"] if isinstance(value["task_output"],dict) else json.loads(value["task_output"])
-            return {"task_output":output,"artifacts":self._artifacts(run_id),"receipt_hash":value["receipt_ref"],"turn":value["turn"]}
+            return {"task_output":output,"artifacts":self._artifacts(run_id),"evidence":self._artifact_evidence(run_id),"receipt_hash":value["receipt_ref"],"turn":value["turn"]}
         if state=="cancelled":
             raise GatewayError("indeterminate","cancelled run is missing its verified cleanup result")
         return {"state": state, "retry_after_ms": 5000}
@@ -987,6 +1318,29 @@ class PostgresAutonomyService:
         with self.connect() as conn:
             rows = conn.execute("SELECT digest,media_type,metadata FROM autonomy_artifacts WHERE run_id=%s", (run_id,)).fetchall()
         return [self._row_dict(r) for r in rows]
+
+    def _artifact_evidence(self,run_id:str)->list[dict[str,Any]]:
+        with self.connect() as conn:
+            rows=conn.execute("""SELECT e.stage,e.digest,e.inputs,e.detail,a.body,a.media_type,
+                t.attempt_id,t.observed_profile,t.hydration_mode,t.provider_session_id,t.sandbox_id,
+                t.provider_started,t.effective_route_verified
+                FROM autonomy_stage_evidence e JOIN autonomy_artifacts a
+                    ON a.run_id=e.run_id AND a.digest=e.digest
+                JOIN autonomy_attempts t ON t.attempt_id=e.attempt_id AND t.run_id=e.run_id
+                WHERE e.run_id=%s ORDER BY e.created_at,e.stage,e.digest""",(run_id,)).fetchall()
+        evidence=[]
+        for row in rows:
+            item=self._row_dict(row)
+            if (item["stage"] not in AUTONOMY_STAGE_NAMES or not item["provider_started"]
+                    or not item["effective_route_verified"]
+                    or hashlib.sha256(bytes(item["body"])).hexdigest()!=item["digest"]
+                    or not isinstance(item["inputs"],list) or not isinstance(item["detail"],dict)):
+                continue
+            evidence.append({"stage":item["stage"],"profile":item["observed_profile"],
+                "mode":item["hydration_mode"],"run_id":run_id,"attempt_id":str(item["attempt_id"]),
+                "session_id":item["provider_session_id"],"sandbox_id":item["sandbox_id"],
+                "digest":item["digest"],"inputs":item["inputs"],"detail":item["detail"]})
+        return evidence
 
     def checkpoint_project(self, principal_id: str, project_id: str, expected_version: int,
                            checkpoint: dict, open_questions: list[str], next_action: str,

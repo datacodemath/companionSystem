@@ -1,0 +1,33 @@
+{
+  "environment": "pilot",
+  "submit_principal": "<new isolated operator principal>",
+  "observer_principal": "<different read-only principal>",
+  "project_id": "<approved exclusive project UUID>",
+  "canonical_project_name_prefix": "autonomy_at_trace_",
+  "canonical_project_status": "active",
+  "project_grants": {
+    "submit_principal": ["submit", "spawn", "read", "metrics", "checkpoint", "schedule", "cancel"],
+    "observer_principal": ["read", "metrics"]
+  },
+  "persona_grants": {
+    "submit_principal": ["trace", "rook", "noctambulo", "cobre", "rita", "faro", "<other approved real companion members>"],
+    "observer_principal": []
+  },
+  "profile_modes": {
+    "trace": "conversation",
+    "rook": "conversation",
+    "noctambulo": "conversation",
+    "cobre": "editor",
+    "rita": "editor",
+    "faro": "editor",
+    "<other approved real companion members>": "actor"
+  },
+  "secret_environment_keys": [
+    "MCP_QUEUE_CALLERS_JSON",
+    "MCP_QUEUE_WORKERS_JSON",
+    "AUTONOMY_DB_APP_URL",
+    "AUTONOMY_TURN_CAPABILITY_KEY",
+    "AUTONOMY_CONTROL_HATCHET_TOKEN",
+    "AUTONOMY_CLOSEOUT_SERVICE_TOKEN"
+  ]
+}
