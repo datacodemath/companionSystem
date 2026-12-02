@@ -30,7 +30,7 @@ class PinnedHatchetAdapter:
         from hatchet_sdk.types.trigger import TriggerWorkflowOptions
         UUID(logical_run_id)
         allowed = {"project_id", "task_id", "run_id", "root_run_id", "parent_run_id",
-                   "depth", "turn", "result_refs"}
+                   "depth", "turn", "result_refs", "deadline_at"}
         if set(input_envelope) - allowed:
             raise GatewayError("invalid_input", "engine envelope contains nonopaque fields")
         value = self.input_model.model_validate(input_envelope)

@@ -20,9 +20,11 @@ from .autonomy_mcp import GatewayError
 
 PARAMETERS = {
     "load_turn_task": ("value",),
+    "load_turn_context": ("value",),
     "commit_turn": ("value", "task", "output", "receipt_ref"),
     "bind_child_native": ("child_run_id", "native_run_id", "native_parent_run_id"),
     "start_attempt": ("attempt",),
+    "check_attempt_stop": ("attempt_id",),
     "admit_provider_turn": ("run_id", "turn", "attempt_id"),
     "authorize_provider_launch": ("attempt_id",),
     "record_hydration": ("attempt_id",),
@@ -35,7 +37,7 @@ PARAMETERS = {
     "append_attempt_usage": ("attempt", "invocations"),
     "record_native_status": ("run_id", "native_run_id", "state"),
 }
-READS = {"load_turn_task"}
+READS = {"load_turn_task", "load_turn_context", "check_attempt_stop"}
 
 
 @dataclass(frozen=True)
@@ -116,9 +118,11 @@ def install_worker_routes(app, *, service, settings, grants, canonical_task_mode
                 raise GatewayError("forbidden", "worker project scope denied")
             if operation == "open_turn_capability":
                 arguments["principal_id"] = grant.principal_id
-            if operation in {"load_turn_task", "commit_turn"}:
+            if operation in {"load_turn_task", "load_turn_context", "commit_turn"}:
                 value = arguments.get("value")
-                allowed = {"project_id", "task_id", "run_id", "root_run_id", "depth", "turn", "result_refs"}
+                allowed = {"project_id", "task_id", "run_id", "root_run_id", "depth", "turn", "result_refs", "deadline_at"}
+                if operation == "load_turn_context" and isinstance(value, dict) and "attempt_id" in value:
+                    allowed.add("attempt_id")
                 if not isinstance(value, dict) or set(value) != allowed or value["project_id"] != project:
                     raise GatewayError("invalid_input", "invalid worker turn envelope")
                 arguments["value"] = SimpleNamespace(**value)
@@ -161,7 +165,11 @@ class WorkerGatewayClient:
     def _invoke(self, operation, arguments):
         import httpx
         try:
-            response = self.client.post("/autonomy-worker/" + operation, json={"arguments": pack(arguments)})
+            # Stop-state polling participates in provider cancellation and must
+            # not hold a worker lease for the generic RPC timeout.
+            request_options = {"timeout": 2} if operation == "check_attempt_stop" else {}
+            response = self.client.post("/autonomy-worker/" + operation,
+                json={"arguments": pack(arguments)}, **request_options)
         except httpx.TransportError as exc:
             code = "unavailable" if operation in READS else "indeterminate"
             raise GatewayError(code, "worker transport disposition requires reconciliation") from None

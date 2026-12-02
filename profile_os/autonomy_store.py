@@ -88,6 +88,12 @@ CREATE TABLE IF NOT EXISTS autonomy_late_turn_receipts (
  reason text NOT NULL, committed_at timestamptz NOT NULL DEFAULT now(),
  PRIMARY KEY(run_id,turn)
 );
+CREATE TABLE IF NOT EXISTS autonomy_late_results (
+ run_id uuid NOT NULL REFERENCES autonomy_runs(run_id), receipt_hash char(64) NOT NULL,
+ task_output jsonb NOT NULL, receipt jsonb NOT NULL, receipt_body bytea NOT NULL,
+ artifact_digests jsonb NOT NULL, reason text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY(run_id,receipt_hash), CHECK(octet_length(receipt_body)<=4000000)
+);
 CREATE TABLE IF NOT EXISTS autonomy_turn_capabilities (
  capability_hash char(64) PRIMARY KEY, principal_id text NOT NULL,
  run_id uuid NOT NULL REFERENCES autonomy_runs(run_id), turn integer NOT NULL,
@@ -130,8 +136,9 @@ CREATE TABLE IF NOT EXISTS autonomy_usage (
  project_id text NOT NULL REFERENCES autonomy_projects(project_id), provider text NOT NULL, model text NOT NULL,
  observed_at timestamptz NOT NULL, tokens_in jsonb NOT NULL, tokens_out jsonb NOT NULL,
  cost_usd jsonb NOT NULL, quota jsonb NOT NULL, evidence_hash char(64) NOT NULL,
- source text NOT NULL, price_version text
+ source text NOT NULL, price_version text, receipt_hash char(64)
 );
+ALTER TABLE autonomy_usage ADD COLUMN IF NOT EXISTS receipt_hash char(64);
 CREATE TABLE IF NOT EXISTS autonomy_artifacts (
  project_id text NOT NULL, digest char(64) NOT NULL, run_id uuid NOT NULL REFERENCES autonomy_runs(run_id),
  media_type text NOT NULL, body bytea NOT NULL, metadata jsonb NOT NULL DEFAULT '{}',
@@ -223,7 +230,8 @@ class PostgresAutonomyService:
                  artifact_limit: int = 2_000_000, native_adapter: Any | None = None,
                  metrics_reader: Any | None = None, canonical_task_model: Any | None = None,
                  canonical_output_model: Any | None = None, closeout_adapter: Any | None = None,
-                 broker_route_refresher: Callable[[str],dict[str,Any]|None] | None = None):
+                 broker_route_refresher: Callable[[str],dict[str,Any]|None] | None = None,
+                 fixture_receipts_allowed: bool = False):
         self.connect = connection_factory
         self.verify_turn_capability = turn_capability_verifier or self._verify_turn_capability
         self.artifact_limit = artifact_limit
@@ -233,6 +241,7 @@ class PostgresAutonomyService:
         self.canonical_output_model = canonical_output_model
         self.closeout_adapter = closeout_adapter
         self.broker_route_refresher=broker_route_refresher
+        self.fixture_receipts_allowed=fixture_receipts_allowed
 
     @classmethod
     def from_env(cls, *, native_adapter: Any | None = None,
@@ -962,14 +971,16 @@ class PostgresAutonomyService:
                 if not turn: raise GatewayError("not_found", "receipt or artifact digest not found")
                 value=self._row_dict(turn); output=value["task_output"] if isinstance(value["task_output"],dict) else json.loads(value["task_output"])
                 return {"digest":digest,"task_output":output,"receipt_hash":value["receipt_ref"],"turn":value["turn"]}
-            result = conn.execute("SELECT task_output,receipt_hash FROM autonomy_results WHERE run_id=%s", (run_id,)).fetchone()
+            result = conn.execute("SELECT task_output,receipt_hash,receipt FROM autonomy_results WHERE run_id=%s", (run_id,)).fetchone()
+            turn=None if result else conn.execute("SELECT task_output,receipt_ref,turn FROM autonomy_turns WHERE run_id=%s ORDER BY turn DESC LIMIT 1",(run_id,)).fetchone()
         if result:
-            output, receipt_hash = (result["task_output"],result["receipt_hash"]) if isinstance(result,dict) else result
-            return {"task_output": output, "artifacts": self._artifacts(run_id), "receipt_hash": receipt_hash}
-        turn=conn.execute("SELECT task_output,receipt_ref,turn FROM autonomy_turns WHERE run_id=%s ORDER BY turn DESC LIMIT 1",(run_id,)).fetchone()
+            output, receipt_hash, receipt = (result["task_output"],result["receipt_hash"],result["receipt"]) if isinstance(result,dict) else result
+            return {"task_output": output, "artifacts": self._artifacts(run_id), "receipt_hash": receipt_hash,"receipt":receipt}
         if turn:
             value=self._row_dict(turn); output=value["task_output"] if isinstance(value["task_output"],dict) else json.loads(value["task_output"])
             return {"task_output":output,"artifacts":self._artifacts(run_id),"receipt_hash":value["receipt_ref"],"turn":value["turn"]}
+        if state=="cancelled":
+            raise GatewayError("indeterminate","cancelled run is missing its verified cleanup result")
         return {"state": state, "retry_after_ms": 5000}
 
     def _artifacts(self, run_id: str) -> list[dict]:
@@ -1180,6 +1191,33 @@ class PostgresAutonomyService:
             if not old or str(old["attempt_id"])!=str(attempt["attempt_id"]) or old["native_activity_id"]!=attempt.get("native_activity_id"):
                 raise GatewayError("conflict","attempt identity was replayed with different trusted bindings")
 
+    def check_attempt_stop(self,attempt_id:str)->dict[str,Any]:
+        """Fail-closed, read-only supervisor poll for cancellation and root expiry."""
+        with self.connect() as conn:
+            conn.execute("SET LOCAL statement_timeout = '1500ms'")
+            row=conn.execute("""SELECT r.state,r.admission_closed,root.state AS root_state,
+                root.admission_closed AS root_admission_closed,b.deadline_at,
+                floor(extract(epoch from b.deadline_at-now()))::integer AS remaining_seconds
+                FROM autonomy_attempts a JOIN autonomy_runs r ON r.run_id=a.run_id
+                JOIN autonomy_runs root ON root.run_id=r.root_run_id
+                JOIN autonomy_root_budgets b ON b.root_run_id=r.root_run_id
+                WHERE a.attempt_id=%s""",(attempt_id,)).fetchone()
+            if not row: raise GatewayError("forbidden","attempt scope is not registered")
+            stop_reason=None
+            if (row["admission_closed"] or row["root_admission_closed"]
+                or row["state"] in {"cancelling","cancelled"}
+                or row["root_state"] in {"cancelling","cancelled"}):
+                stop_reason="cancellation"
+            elif row["remaining_seconds"]<=0:
+                stop_reason="root_deadline"
+            elif row["state"] not in {"accepted","queued","running","waiting"}:
+                stop_reason="run_terminal"
+            return {"stop_requested":stop_reason is not None,"reason":stop_reason,
+                "state":row["state"],"root_state":row["root_state"],
+                "admission_closed":bool(row["admission_closed"] or row["root_admission_closed"]),
+                "deadline_at":row["deadline_at"].isoformat(),
+                "remaining_seconds":max(0,row["remaining_seconds"])}
+
     def admit_provider_turn(self,run_id:str,turn:int,attempt_id:str)->dict[str,Any]:
         """Atomically claim a root-budgeted turn before provider preparation."""
         from .autonomy_budgets import RootBudgetGuard
@@ -1371,8 +1409,40 @@ class PostgresAutonomyService:
                 result=self.native_adapter.cancel_subtree(run_id=data["entity_id"],native_run_id=native,
                     idempotency_key=f"autonomy-cancel:{data['entity_id']}")
                 with self.connect() as conn:
+                    from .autonomy_budgets import RootBudgetGuard
+                    RootBudgetGuard.lock_root(conn,str(data["entity_id"]))
                     state="cancelled" if result.get("cleanup_proven") else "cancelling"
-                    conn.execute("WITH RECURSIVE tree(run_id) AS (SELECT %s::uuid UNION ALL SELECT c.run_id FROM autonomy_runs c JOIN tree p ON c.parent_run_id=p.run_id) UPDATE autonomy_runs SET state=CASE WHEN state IN ('succeeded','partial','blocked','failed') THEN state ELSE %s END,finished_at=CASE WHEN %s='cancelled' THEN now() ELSE finished_at END WHERE run_id IN (SELECT run_id FROM tree)",(data["entity_id"],state,state))
+                    rows=conn.execute("""WITH RECURSIVE tree(run_id) AS (
+                        SELECT %s::uuid UNION ALL SELECT c.run_id FROM autonomy_runs c JOIN tree p ON c.parent_run_id=p.run_id)
+                        SELECT r.run_id,r.task_id,r.state FROM autonomy_runs r JOIN tree USING(run_id)
+                        ORDER BY r.run_id FOR UPDATE OF r""",(data["entity_id"],)).fetchall()
+                    if state=="cancelled":
+                        output_model=self.canonical_output_model
+                        if output_model is None:
+                            try: from task_system.io_models import TaskOutput as output_model
+                            except ImportError:
+                                try: from io_models import TaskOutput as output_model
+                                except ImportError as exc: raise GatewayError("unavailable","canonical TaskOutput model is unavailable for cancellation receipt") from exc
+                        for item in rows:
+                            run_id=str(item["run_id"]); task_id=item["task_id"]
+                            if item["state"] in {"succeeded","partial","blocked","failed","cancelled"}:
+                                continue
+                            blocker="Cancellation was applied and descendant cleanup was verified."
+                            summary="Execution stopped after cancellation cleanup was verified."
+                            status_type=output_model.model_fields["status"].annotation
+                            blocked_status=getattr(status_type,"BLOCKED","blocked")
+                            output=output_model.model_validate({"task_id":task_id,"status":blocked_status,
+                                "summary":summary,"blocker":blocker}).model_dump(mode="json")
+                            cleanup={"run_id":run_id,"status":"cancelled","cleanup_proven":True,
+                                "cause":"authorized subtree cancellation","source":"verified_cleanup_adapter",
+                                "verified_at":datetime.now(timezone.utc).isoformat()}
+                            cleanup_body=json.dumps(cleanup,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()
+                            cleanup_hash=hashlib.sha256(cleanup_body).hexdigest()
+                            conn.execute("INSERT INTO autonomy_results(run_id,task_output,receipt_hash,receipt) VALUES(%s,%s,%s,%s) ON CONFLICT(run_id) DO NOTHING",
+                                (run_id,json.dumps(output),cleanup_hash,json.dumps(cleanup)))
+                            conn.execute("UPDATE autonomy_runs SET receipt_hash=COALESCE(receipt_hash,%s) WHERE run_id=%s",
+                                (cleanup_hash,run_id))
+                    conn.execute("WITH RECURSIVE tree(run_id) AS (SELECT %s::uuid UNION ALL SELECT c.run_id FROM autonomy_runs c JOIN tree p ON c.parent_run_id=p.run_id) UPDATE autonomy_runs SET admission_closed=true,state=CASE WHEN state IN ('succeeded','partial','blocked','failed','cancelled') THEN state ELSE %s END,finished_at=CASE WHEN %s='cancelled' THEN COALESCE(finished_at,now()) ELSE finished_at END WHERE run_id IN (SELECT run_id FROM tree)",(data["entity_id"],state,state))
                     conn.execute("UPDATE autonomy_outbox SET state=%s,bound_at=CASE WHEN %s THEN now() ELSE NULL END WHERE id=%s",("bound" if state=="cancelled" else "uncertain",state=="cancelled",data["id"]))
             elif data["kind"] == "disable_schedule":
                 with self.connect() as conn:
@@ -1419,15 +1489,26 @@ class PostgresAutonomyService:
                              dispatch_seq: int | None = None, failure: dict | None = None) -> None:
         if state not in {"accepted","queued","running","waiting","succeeded","partial","blocked","failed","cancelling","cancelled","uncertain"}:
             raise GatewayError("invalid_input","unsupported run state")
+        from .autonomy_budgets import RootBudgetGuard
         with self.connect() as conn:
+            _root,budget,run=RootBudgetGuard.lock_root(conn,run_id)
+            if (run["admission_closed"] or budget["root_admission_closed"]
+                or run["state"] in {"cancelling","cancelled"} or budget["root_state"] in {"cancelling","cancelled"}):
+                # Hatchet can report a late success after cancellation closed
+                # logical admission. Only cleanup reconciliation may finalize it.
+                return
             cur = conn.execute("UPDATE autonomy_runs SET state=%s,started_at=COALESCE(started_at,%s),finished_at=%s,dispatch_seq=COALESCE(dispatch_seq,%s),failure=%s WHERE run_id=%s AND native_run_id=%s",
                                (state,started_at,finished_at,dispatch_seq,json.dumps(failure) if failure else None,run_id,native_run_id))
             if getattr(cur,"rowcount",1) != 1:
                 raise GatewayError("conflict","native binding does not match logical run")
 
     def commit_result(self, run_id: str, task_output: dict, receipt: dict,
-                      artifacts: list[dict] = ()) -> str:
-        """Persist validated terminal output, receipt and artifact bytes atomically."""
+                      artifacts: list[dict] = (), *, receipt_body_b64: str | None = None) -> str:
+        """Persist canonical terminal output with its exact receipt bytes.
+
+        Raw receipt bytes are mandatory in runtime deployments. Component tests
+        may opt into an explicitly marked fixture receipt at construction.
+        """
         output_model=self.canonical_output_model
         if output_model is None:
             try: from task_system.io_models import TaskOutput as output_model
@@ -1436,57 +1517,211 @@ class PostgresAutonomyService:
                 except ImportError as exc: raise GatewayError("unavailable","pinned canonical TaskOutput model is not configured") from exc
         try: task_output=output_model.model_validate_json(json.dumps(task_output)).model_dump(mode="json")
         except Exception as exc: raise GatewayError("invalid_input","terminal output does not satisfy canonical TaskOutput") from exc
-        receipt_hash = canonical_hash(receipt)
+        if receipt_body_b64 is None:
+            if not self.fixture_receipts_allowed:
+                raise GatewayError("invalid_input","exact persisted terminal receipt bytes are required")
+            receipt_document={"source":"component_fixture","payload":receipt}
+            receipt_body=json.dumps(receipt_document,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()
+            receipt_hash=canonical_hash(receipt)
+        else:
+            try: receipt_body=base64.b64decode(receipt_body_b64,validate=True)
+            except Exception as exc: raise GatewayError("invalid_input","terminal receipt body is not valid base64") from exc
+            if len(receipt_body)>4_000_000: raise GatewayError("invalid_input","terminal receipt exceeds the bounded size")
+            try:
+                receipt_document=json.loads(receipt_body)
+                if receipt_document!=receipt: raise ValueError("receipt object differs from exact bytes")
+                from executor_slice_01.contracts import OUTPUT_VALIDATOR
+                OUTPUT_VALIDATOR.validate(receipt_document)
+            except ImportError as exc:
+                raise GatewayError("unavailable","canonical execution receipt validator is unavailable") from exc
+            except Exception as exc:
+                raise GatewayError("invalid_input","receipt bytes do not satisfy the canonical execution output contract") from exc
+            metadata=receipt_document.get("execution_metadata",{})
+            if (metadata.get("receipt_state")!="terminal" or metadata.get("receipt_persisted") is not True
+                or receipt_document.get("status") not in {"completed","failed","interrupted","timed_out","blocked"}):
+                raise GatewayError("conflict","receipt is not verified terminal persistence")
+            receipt_hash=hashlib.sha256(receipt_body).hexdigest()
+        if not re.fullmatch(r"[0-9a-f]{64}",receipt_hash):
+            raise GatewayError("invalid_input","terminal receipt hash is invalid")
+        artifact_values=[]
+        for item in artifacts:
+            body=item["body"]
+            if isinstance(body,str): body=body.encode("utf-8")
+            if len(body)>self.artifact_limit: raise GatewayError("invalid_input","artifact exceeds size limit")
+            digest=hashlib.sha256(body).hexdigest()
+            if item.get("digest",digest)!=digest: raise GatewayError("invalid_input","artifact digest mismatch")
+            artifact_values.append((digest,body,item.get("media_type","text/plain; charset=utf-8"),item.get("metadata",{})))
+        terminal=task_output.get("status","failed")
+        state_map={"done":"succeeded","partial":"partial","blocked":"blocked","failed":"failed"}
+        terminal_state=state_map.get(terminal)
+        if not terminal_state: raise GatewayError("invalid_input","unsupported TaskOutput status")
+        output_hash=canonical_hash(task_output)
         with self.connect() as conn:
-            row = conn.execute("SELECT project_id,state,task_id FROM autonomy_runs WHERE run_id=%s FOR UPDATE",(run_id,)).fetchone()
+            from .autonomy_budgets import RootBudgetGuard
+            _root,budget,locked_run=RootBudgetGuard.lock_root(conn,run_id)
+            row = conn.execute("SELECT project_id,state,task_id,root_run_id,admission_closed FROM autonomy_runs WHERE run_id=%s FOR UPDATE",(run_id,)).fetchone()
             if not row:
                 raise GatewayError("not_found","run not found")
-            project_id,state,task_id=(row["project_id"],row["state"],row["task_id"]) if isinstance(row,dict) else row
+            project_id,state,task_id,root_run_id,admission_closed=(row["project_id"],row["state"],row["task_id"],row["root_run_id"],row["admission_closed"]) if isinstance(row,dict) else row
+            if task_output.get("task_id") != task_id:
+                raise GatewayError("invalid_input","TaskOutput task_id does not match admitted TaskInput")
+            for digest,body,media_type,metadata in artifact_values:
+                conn.execute("INSERT INTO autonomy_artifacts(project_id,digest,run_id,media_type,body,metadata) VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT(project_id,digest,run_id) DO NOTHING",
+                    (project_id,digest,run_id,media_type,body,json.dumps(metadata)))
+                old=conn.execute("SELECT body FROM autonomy_artifacts WHERE project_id=%s AND digest=%s AND run_id=%s",
+                    (project_id,digest,run_id)).fetchone()
+                oldbody=old["body"] if isinstance(old,dict) else old[0]
+                if bytes(oldbody)!=body: raise GatewayError("conflict","artifact digest replay has conflicting content")
+            cancelled=(state in {"cancelling","cancelled"} or admission_closed
+                or budget["root_admission_closed"] or budget["remaining_seconds"]<=0
+                or locked_run["admission_closed"])
+            if cancelled:
+                late_reason="cancelled" if (state in {"cancelling","cancelled"} or admission_closed or budget["root_admission_closed"]) else "execution_fenced"
+                conn.execute("INSERT INTO autonomy_late_results(run_id,receipt_hash,task_output,receipt,receipt_body,artifact_digests,reason) VALUES(%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(run_id,receipt_hash) DO NOTHING",
+                    (run_id,receipt_hash,json.dumps(task_output),json.dumps(receipt_document),receipt_body,json.dumps([v[0] for v in artifact_values]),late_reason))
+                late=conn.execute("SELECT task_output,receipt,receipt_body,artifact_digests,reason FROM autonomy_late_results WHERE run_id=%s AND receipt_hash=%s",
+                    (run_id,receipt_hash)).fetchone()
+                if (late["receipt_body"]!=receipt_body or late["task_output"]!=task_output
+                    or late["artifact_digests"]!=[v[0] for v in artifact_values]):
+                    raise GatewayError("conflict","late terminal receipt replay conflicts with immutable evidence")
+                return receipt_hash
             if state in {"succeeded","partial","blocked","failed","cancelled"}:
                 old=conn.execute("SELECT receipt_hash FROM autonomy_results WHERE run_id=%s",(run_id,)).fetchone()
                 if old and (old["receipt_hash"] if isinstance(old,dict) else old[0]) == receipt_hash:
                     return receipt_hash
                 raise GatewayError("conflict","terminal receipt is immutable")
-            if task_output.get("task_id") != task_id:
-                raise GatewayError("invalid_input","TaskOutput task_id does not match admitted TaskInput")
-            for item in artifacts:
-                body=item["body"]
-                if isinstance(body,str): body=body.encode("utf-8")
-                if len(body)>self.artifact_limit: raise GatewayError("invalid_input","artifact exceeds size limit")
-                digest=hashlib.sha256(body).hexdigest()
-                if item.get("digest",digest)!=digest: raise GatewayError("invalid_input","artifact digest mismatch")
-                conn.execute("INSERT INTO autonomy_artifacts(project_id,digest,run_id,media_type,body,metadata) VALUES(%s,%s,%s,%s,%s,%s)",
-                             (project_id,digest,run_id,item.get("media_type","text/plain; charset=utf-8"),body,json.dumps(item.get("metadata",{}))))
             conn.execute("INSERT INTO autonomy_results(run_id,task_output,receipt_hash,receipt) VALUES(%s,%s,%s,%s)",
-                         (run_id,json.dumps(task_output),receipt_hash,json.dumps(receipt)))
-            terminal = task_output.get("status","failed")
-            state_map={"done":"succeeded","partial":"partial","blocked":"blocked","failed":"failed"}
-            state=state_map.get(terminal)
-            if not state: raise GatewayError("invalid_input","unsupported TaskOutput status")
-            conn.execute("UPDATE autonomy_runs SET state=%s,finished_at=now(),receipt_hash=%s WHERE run_id=%s",(state,receipt_hash,run_id))
+                         (run_id,json.dumps(task_output),receipt_hash,json.dumps(receipt_document)))
+            conn.execute("UPDATE autonomy_runs SET state=%s,finished_at=now(),receipt_hash=%s WHERE run_id=%s",(terminal_state,receipt_hash,run_id))
         return receipt_hash
 
-    def append_attempt_usage(self, attempt: dict, invocations: list[dict]) -> None:
-        """Append receipt-bound usage rows; exact replay is idempotent, conflicts fail."""
+    def append_attempt_usage(self, attempt: dict, invocations: list[dict], *,
+                             receipt_hash: str, receipt_body_b64: str) -> None:
+        """Persist usage only when its rows and evidence are in the bound raw receipt."""
+        from .autonomy_metrics import aggregate_usage, validate_measure
+        if not isinstance(attempt,dict) or not isinstance(invocations,list) or not invocations:
+            raise GatewayError("invalid_input","usage requires a bound attempt and nonempty invocation list")
+        try:
+            raw=base64.b64decode(receipt_body_b64,validate=True)
+            if len(raw)>4_000_000: raise ValueError("receipt too large")
+            actual_hash=hashlib.sha256(raw).hexdigest()
+            if not re.fullmatch(r"[0-9a-f]{64}",receipt_hash or "") or actual_hash!=receipt_hash:
+                raise ValueError("receipt hash mismatch")
+            receipt=json.loads(raw)
+            from executor_slice_01.contracts import OUTPUT_VALIDATOR
+            OUTPUT_VALIDATOR.validate(receipt)
+            metadata=receipt.get("execution_metadata",{})
+            if (metadata.get("receipt_state")!="terminal" or metadata.get("receipt_persisted") is not True
+                    or receipt.get("status") not in {"completed","failed","interrupted","timed_out","blocked"}):
+                raise ValueError("receipt is not terminal")
+            recorded_rows=metadata.get("autonomy_usage")
+            recorded_evidence=metadata.get("usage_evidence")
+            if not isinstance(recorded_rows,list) or not isinstance(recorded_evidence,dict):
+                raise ValueError("receipt lacks usage evidence")
+        except GatewayError:
+            raise
+        except Exception as exc:
+            raise GatewayError("invalid_input","usage evidence is not bound to a canonical terminal receipt") from exc
+
+        supplied_attempt={key:attempt.get(key) for key in ("attempt_id","run_id","task_id","project_id")}
+        if any(not isinstance(value,str) or not value for value in supplied_attempt.values()):
+            raise GatewayError("invalid_input","usage attempt binding is incomplete")
+        if attempt.get("receipt_hash") not in (None,receipt_hash):
+            raise GatewayError("conflict","usage attempt names a different terminal receipt")
+        fields=("invocation_id","provider","model","observed_at","tokens_in","tokens_out",
+                "cost_usd","quota","evidence_hash","source","price_version")
+        expected_rows={}
+        expected_evidence={}
+        normalized=[]
+        for call in invocations:
+            if not isinstance(call,dict) or set(call)!=set(fields):
+                raise GatewayError("invalid_input","usage invocation fields do not match the receipt contract")
+            row={key:call[key] for key in fields}
+            evidence=recorded_evidence.get(row["evidence_hash"])
+            if not isinstance(evidence,dict):
+                raise GatewayError("conflict","receipt has no evidence object for this invocation")
+            try: evidence_body=json.dumps(evidence,sort_keys=True,separators=(",",":"),ensure_ascii=False,allow_nan=False).encode("utf-8")
+            except (TypeError,ValueError) as exc: raise GatewayError("invalid_input","usage evidence is not canonical JSON") from exc
+            if row["evidence_hash"]!=hashlib.sha256(evidence_body).hexdigest() or row["evidence_hash"] in expected_evidence:
+                raise GatewayError("conflict","usage evidence digest does not match the invocation")
+            expected_evidence[row["evidence_hash"]]=evidence
+            if not isinstance(row["invocation_id"],str) or not row["invocation_id"]:
+                raise GatewayError("invalid_input","usage invocation identity is missing")
+            if row["invocation_id"] in expected_rows:
+                raise GatewayError("conflict","duplicate invocation ID in usage packet")
+            if row["provider"]!="openai" or not isinstance(row["model"],str) or not row["model"]:
+                raise GatewayError("forbidden","usage provider/model is not an allowed observed route")
+            try:
+                observed_at=datetime.fromisoformat(row["observed_at"].replace("Z","+00:00"))
+                if observed_at.tzinfo is None: raise ValueError("timezone required")
+                row["observed_at"]=observed_at.astimezone(timezone.utc)
+                validate_measure(row["tokens_in"],integer=True)
+                validate_measure(row["tokens_out"],integer=True)
+                validate_measure(row["cost_usd"])
+                aggregate_usage([{**row,"task_id":supplied_attempt["task_id"],
+                    "project_id":supplied_attempt["project_id"]}],[])
+            except Exception as exc:
+                raise GatewayError("invalid_input","usage measures or observation time are invalid") from exc
+            expected_rows[row["invocation_id"]]={key:call[key] for key in fields}
+            normalized.append(row)
+        if set(recorded_evidence)!=set(expected_evidence) or recorded_evidence!=expected_evidence:
+            raise GatewayError("conflict","receipt usage evidence index does not match invocations")
+        if not isinstance(recorded_rows,list) or len(recorded_rows)!=len(expected_rows):
+            raise GatewayError("conflict","receipt usage rows do not match invocations")
+        receipt_rows={}
+        for row in recorded_rows:
+            if not isinstance(row,dict) or set(row)!=set(fields) or row.get("invocation_id") in receipt_rows:
+                raise GatewayError("conflict","receipt contains malformed or duplicate usage rows")
+            receipt_rows[row["invocation_id"]]=row
+        if receipt_rows!=expected_rows:
+            raise GatewayError("conflict","usage invocation rows differ from the canonical receipt")
+
         with self.connect() as conn:
-            for call in invocations:
-                row={**call,"attempt_id":attempt["attempt_id"],"run_id":attempt["run_id"],"task_id":attempt["task_id"],"project_id":attempt["project_id"]}
-                fields=("invocation_id","attempt_id","run_id","task_id","project_id","provider","model","observed_at","tokens_in","tokens_out","cost_usd","quota","evidence_hash","source","price_version")
-                vals=[row.get(k) for k in fields]
-                old=conn.execute("SELECT invocation_id,attempt_id,run_id,task_id,project_id,provider,model,observed_at,tokens_in,tokens_out,cost_usd,quota,evidence_hash,source,price_version FROM autonomy_usage WHERE invocation_id=%s FOR UPDATE",(row["invocation_id"],)).fetchone()
-                if old:
-                    def normalize(value: Any) -> Any:
-                        if isinstance(value,uuid.UUID): return str(value)
-                        if isinstance(value,datetime): return value.isoformat()
-                        return value
-                    before=tuple(normalize(old[k]) for k in fields) if isinstance(old,dict) else tuple(old)
-                    after=tuple(normalize(value) for value in vals)
-                    if isinstance(after[7],str):
-                        try: after=(*after[:7],datetime.fromisoformat(after[7].replace("Z","+00:00")).isoformat(),*after[8:])
-                        except ValueError: pass
-                    if before!=after: raise GatewayError("conflict","invocation ID replay conflicts with immutable usage")
-                    continue
-                conn.execute("INSERT INTO autonomy_usage(invocation_id,attempt_id,run_id,task_id,project_id,provider,model,observed_at,tokens_in,tokens_out,cost_usd,quota,evidence_hash,source,price_version) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",tuple(json.dumps(v) if i in {8,9,10,11} else v for i,v in enumerate(vals)))
+            binding=conn.execute("""SELECT a.run_id,r.task_id,r.project_id,a.receipt_hash,
+                a.provider_started,a.effective_route_verified,a.provider_session_id,a.effective_route,
+                a.cleanup_state
+                FROM autonomy_attempts a JOIN autonomy_runs r USING(run_id)
+                WHERE a.attempt_id=%s FOR UPDATE OF a""",(supplied_attempt["attempt_id"],)).fetchone()
+            if not binding:
+                raise GatewayError("forbidden","usage attempt scope is not registered")
+            actual={"attempt_id":supplied_attempt["attempt_id"],"run_id":str(binding["run_id"]),
+                    "task_id":binding["task_id"],"project_id":binding["project_id"]}
+            if actual!=supplied_attempt:
+                raise GatewayError("forbidden","usage attempt binding does not match the registered task")
+            if (binding["receipt_hash"]!=receipt_hash or not binding["provider_started"]
+                    or not binding["effective_route_verified"] or binding["cleanup_state"] not in {"clean","complete","reaped"}
+                    or not binding["provider_session_id"] or not binding["effective_route"]):
+                raise GatewayError("forbidden","usage receipt or effective provider route is not verified for this attempt")
+            if receipt.get("session_id")!=binding["provider_session_id"]:
+                raise GatewayError("conflict","usage receipt session differs from the observed provider session")
+            approved_model=binding["effective_route"].rsplit("/",1)[0]
+            if any(row["model"]!=approved_model for row in normalized):
+                raise GatewayError("forbidden","usage model differs from the observed effective route")
+            for row in normalized:
+                evidence=expected_evidence[row["evidence_hash"]]
+                if evidence.get("session_id")!=binding["provider_session_id"]:
+                    raise GatewayError("forbidden","usage evidence belongs to a different provider session")
+                if evidence.get("model") not in (None,row["model"]):
+                    raise GatewayError("forbidden","usage evidence model differs from the observed effective route")
+                values=(row["invocation_id"],supplied_attempt["attempt_id"],actual["run_id"],actual["task_id"],actual["project_id"],
+                    row["provider"],row["model"],row["observed_at"],json.dumps(row["tokens_in"]),json.dumps(row["tokens_out"]),
+                    json.dumps(row["cost_usd"]),json.dumps(row["quota"]),row["evidence_hash"],row["source"],row["price_version"],receipt_hash)
+                conn.execute("""INSERT INTO autonomy_usage(invocation_id,attempt_id,run_id,task_id,project_id,provider,model,
+                    observed_at,tokens_in,tokens_out,cost_usd,quota,evidence_hash,source,price_version,receipt_hash)
+                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(invocation_id) DO NOTHING""",values)
+                old=conn.execute("""SELECT invocation_id,attempt_id,run_id,task_id,project_id,provider,model,observed_at,
+                    tokens_in,tokens_out,cost_usd,quota,evidence_hash,source,price_version,receipt_hash
+                    FROM autonomy_usage WHERE invocation_id=%s FOR UPDATE""",(row["invocation_id"],)).fetchone()
+                if not old:
+                    raise GatewayError("unavailable","usage idempotency outcome could not be verified")
+                compare=(str(old["invocation_id"]),str(old["attempt_id"]),str(old["run_id"]),old["task_id"],old["project_id"],
+                    old["provider"],old["model"],old["observed_at"],old["tokens_in"],old["tokens_out"],old["cost_usd"],
+                    old["quota"],old["evidence_hash"],old["source"],old["price_version"],old["receipt_hash"])
+                expected=(row["invocation_id"],supplied_attempt["attempt_id"],actual["run_id"],actual["task_id"],actual["project_id"],
+                    row["provider"],row["model"],row["observed_at"],row["tokens_in"],row["tokens_out"],row["cost_usd"],
+                    row["quota"],row["evidence_hash"],row["source"],row["price_version"],receipt_hash)
+                if compare!=expected:
+                    raise GatewayError("conflict","invocation ID replay conflicts with immutable receipt-bound usage")
 
     @staticmethod
     def _row_dict(row: Any) -> dict:

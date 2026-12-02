@@ -1,10 +1,12 @@
 """PostgreSQL integration tests; configure AUTONOMY_TEST_DATABASE_URL to run."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import importlib.util
 import json
 import os
+import sys
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -39,6 +41,7 @@ def service():
     svc=PostgresAutonomyService(connect,
         canonical_task_model=CanonicalTaskInput,
         canonical_output_model=_MODULE.TaskOutput,
+        fixture_receipts_allowed=True,
         turn_capability_verifier=lambda principal,parent,cap: {
             "capability_id":"cap-1","turn_id":1} if (principal,parent,cap)==("owner","parent","valid") else None)
     svc.bootstrap(); svc.bootstrap()
@@ -61,6 +64,28 @@ def task(task_id="root", parent_id=None):
 def admit(svc, key="key", task_id="root", objective="write"):
     parsed=CanonicalTaskInput.model_validate({**task(task_id),"objective":objective})
     return svc.submit_task("owner","garden","trace",parsed,key,1)
+
+
+def bound_usage_receipt(calls,session_id="session"):
+    fields=("invocation_id","provider","model","observed_at","tokens_in","tokens_out",
+            "cost_usd","quota","evidence_hash","source","price_version")
+    rows=[{key:call[key] for key in fields} for call in calls]
+    evidence={call["evidence_hash"]:call["evidence"] for call in calls}
+    receipt={"contract_version":"1.0","execution_id":str(uuid.uuid4()),"input_sha256":"a"*64,
+        "status":"completed","session_id":session_id,"result":"finished","structured_result":None,
+        "task_outcome":"done","result_validation":{"status":"not_requested","schema_sha256":None,"errors":[]},
+        "result_is_partial":False,"error":None,
+        "execution_metadata":{"receipt_state":"terminal","receipt_persisted":True,
+            "autonomy_usage":rows,"usage_evidence":evidence},
+        "requested_session_id":session_id,"observed_session_id":session_id}
+    raw=json.dumps(receipt,ensure_ascii=False).encode()
+    return receipt,raw,hashlib.sha256(raw).hexdigest()
+
+
+def add_usage_evidence(call,session_id="session",index=0):
+    evidence={"session_id":session_id,"index":index,"source":"fixture_usage"}
+    body=json.dumps(evidence,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()
+    return {**call,"evidence":evidence,"evidence_hash":hashlib.sha256(body).hexdigest()}
 
 
 def test_idempotent_admission_and_changed_payload_conflict(service):
@@ -98,6 +123,44 @@ def test_pending_broker_token_carries_exact_run_and_turn_and_is_list_only(servic
         svc.broker_context("owner","broker-nonce",root["run_id"],3,identity["capability_id"])
     with pytest.raises(GatewayError):
         svc.broker_context("owner","broker-nonce",str(uuid.uuid4()),3,identity["capability_id"])
+
+
+def test_check_attempt_stop_is_scoped_read_only_and_fences_cancel_or_deadline(service):
+    svc,connect,_=service
+    root=admit(svc)
+    attempt_id=str(uuid.uuid4())
+    svc.start_attempt({"attempt_id":attempt_id,"run_id":root["run_id"],"turn":0,"attempt_no":1,
+        "observed_profile":"trace","profile_mode":"conversation","hydration_mode":"conversation",
+        "sandbox_id":"sandbox-stop","requested_route":"gpt-5.6-luna/medium",
+        "started_at":datetime.now(timezone.utc),"cleanup_state":"prepared"})
+    with connect() as conn:
+        budget_before=conn.execute("select deadline_at,turns_used from autonomy_root_budgets where root_run_id=%s",(root["run_id"],)).fetchone()
+    active=svc.check_attempt_stop(attempt_id)
+    assert active["stop_requested"] is False and active["reason"] is None and active["remaining_seconds"]>0
+    with connect() as conn:
+        before=conn.execute("select state,admission_closed from autonomy_runs where run_id=%s",(root["run_id"],)).fetchone()
+        budget_after=conn.execute("select deadline_at,turns_used from autonomy_root_budgets where root_run_id=%s",(root["run_id"],)).fetchone()
+    assert budget_after==budget_before
+    svc.cancel_run("owner",root["run_id"],"stop-poll-cancel")
+    stopped=svc.check_attempt_stop(attempt_id)
+    assert stopped["stop_requested"] is True and stopped["reason"]=="cancellation"
+    with connect() as conn:
+        after=conn.execute("select state,admission_closed from autonomy_runs where run_id=%s",(root["run_id"],)).fetchone()
+    assert before["state"]=="accepted" and before["admission_closed"] is False
+    assert after["state"]=="cancelling" and after["admission_closed"] is True
+    with pytest.raises(GatewayError,match="attempt scope"):
+        svc.check_attempt_stop(str(uuid.uuid4()))
+
+    expired=admit(svc,"deadline-root","deadline-task")
+    expired_attempt=str(uuid.uuid4())
+    svc.start_attempt({"attempt_id":expired_attempt,"run_id":expired["run_id"],"turn":0,"attempt_no":1,
+        "observed_profile":"trace","profile_mode":"conversation","hydration_mode":"conversation",
+        "sandbox_id":"sandbox-deadline","requested_route":"gpt-5.6-luna/medium",
+        "started_at":datetime.now(timezone.utc),"cleanup_state":"prepared"})
+    with connect() as conn:
+        conn.execute("update autonomy_root_budgets set deadline_at=now()-interval '1 second' where root_run_id=%s",(expired["run_id"],))
+    timeout=svc.check_attempt_stop(expired_attempt)
+    assert timeout["stop_requested"] is True and timeout["reason"]=="root_deadline"
 
 
 def test_broker_token_cannot_be_rebound_to_another_run_on_same_session(service,monkeypatch):
@@ -283,6 +346,44 @@ def test_cancelled_turn_keeps_late_receipt_without_returning_children(service):
         assert conn.execute("select count(*) n from autonomy_turns where run_id=%s",(root["run_id"],)).fetchone()["n"]==0
 
 
+def test_cancel_racing_terminal_publish_preserves_late_receipt_and_returns_blocked_cleanup_result(service):
+    svc,connect,_=service
+    root=admit(svc)
+    class Native:
+        def cancel_subtree(self,**_kwargs): return {"applied":True,"cleanup_proven":True}
+    svc.native_adapter=Native()
+    with connect() as conn:
+        conn.execute("update autonomy_runs set native_run_id='native-root' where run_id=%s",(root["run_id"],))
+    svc.cancel_run("owner",root["run_id"],"cancel-vs-terminal")
+    artifact=b"late private artifact"
+    artifact_digest=hashlib.sha256(artifact).hexdigest()
+    output={"task_id":"root","status":"done","summary":"late completed output",
+        "evidence":[{"description":"late output","reference":artifact_digest,"verified":True}]}
+    late_receipt_hash=svc.commit_result(root["run_id"],output,{"fixture":"late"},
+        [{"body":artifact,"digest":artifact_digest}])
+    svc.record_native_status(root["run_id"],"native-root","succeeded")
+    with connect() as conn:
+        assert conn.execute("select state from autonomy_runs where run_id=%s",(root["run_id"],)).fetchone()["state"]=="cancelling"
+        late=conn.execute("select receipt_hash,receipt_body,artifact_digests from autonomy_late_results where run_id=%s",(root["run_id"],)).fetchone()
+        assert late["receipt_hash"]==late_receipt_hash and late["receipt_body"] and late["artifact_digests"]==[artifact_digest]
+        assert conn.execute("select count(*) n from autonomy_results where run_id=%s",(root["run_id"],)).fetchone()["n"]==0
+        cancel_outbox_id=conn.execute("select id from autonomy_outbox where kind='cancel_run' and entity_id=%s",(root["run_id"],)).fetchone()["id"]
+    svc.dispatch_outbox_once(cancel_outbox_id)
+    with connect() as conn:
+        outbox=conn.execute("select state,last_error from autonomy_outbox where id=%s",(cancel_outbox_id,)).fetchone()
+    assert outbox["state"]=="bound",outbox
+    result=svc.get_result("owner",root["run_id"],None)
+    assert "task_output" in result, result
+    assert result["task_output"]["status"]=="blocked"
+    assert "cleanup was verified" in result["task_output"]["blocker"]
+    assert result["receipt"]["cleanup_proven"] is True
+    assert result["receipt"]["cause"]=="authorized subtree cancellation"
+    with connect() as conn:
+        row=conn.execute("select state,admission_closed,receipt_hash from autonomy_runs where run_id=%s",(root["run_id"],)).fetchone()
+        assert row["state"]=="cancelled" and row["admission_closed"] is True
+        assert row["receipt_hash"]==result["receipt_hash"] and row["receipt_hash"]!=late_receipt_hash
+
+
 def test_concurrent_same_key_admission_has_one_logical_run(service):
     svc,connect,_=service
     barrier=threading.Barrier(8)
@@ -341,6 +442,29 @@ def test_result_artifact_and_terminal_receipt_are_immutable(service):
         assert conn.execute("select state from autonomy_runs").fetchone()["state"]=="succeeded"
 
 
+def test_terminal_result_uses_sha256_of_exact_receipt_bytes(service):
+    svc,connect,_=service
+    contracts_path="/home/agent/work/task-system-autonomy-executor/vendor/task-system-executor"
+    if contracts_path not in sys.path: sys.path.insert(0,contracts_path)
+    run=admit(svc)
+    receipt={"contract_version":"1.0","execution_id":str(uuid.uuid4()),"input_sha256":"a"*64,
+        "status":"completed","session_id":"provider-session","result":"finished",
+        "structured_result":None,"task_outcome":"done","result_validation":{"status":"not_requested",
+            "schema_sha256":None,"errors":[]},"result_is_partial":False,"error":None,
+        "execution_metadata":{"receipt_state":"terminal","receipt_persisted":True},
+        "requested_session_id":"provider-session","observed_session_id":"provider-session"}
+    raw=json.dumps(receipt,indent=2,ensure_ascii=False).encode()
+    digest=hashlib.sha256(raw).hexdigest()
+    output={"task_id":"root","status":"done","summary":"finished",
+        "evidence":[{"description":"scene","reference":"c"*64,"verified":True}]}
+    stored=svc.commit_result(run["run_id"],output,receipt,receipt_body_b64=base64.b64encode(raw).decode())
+    assert stored==digest
+    with connect() as conn:
+        row=conn.execute("select receipt_hash,receipt from autonomy_results where run_id=%s",(run["run_id"],)).fetchone()
+    assert row["receipt_hash"]==digest and row["receipt"]==receipt
+    assert svc.get_result("owner",run["run_id"],None)["receipt_hash"]==digest
+
+
 def test_terminal_output_rejects_noncanonical_status_and_missing_required_fields(service):
     svc,_,_=service
     run=admit(svc)
@@ -367,15 +491,27 @@ def test_usage_is_receipt_bound_immutable_and_aggregated(service):
         "cost_usd":{"value":"0.02","unavailable":False,"source":"receipt"},
         "quota":[{"quota_bucket":"week","unit":"requests","consumed":{"value":"2","unavailable":False,"source":"receipt"}}],
         "evidence_hash":"b"*64,"source":"worker receipt","price_version":None}
-    attempt={"attempt_id":aid,"run_id":run["run_id"],"task_id":"root","project_id":"garden"}
-    svc.append_attempt_usage(attempt,[invocation]); svc.append_attempt_usage(attempt,[invocation])
+    invocation={**add_usage_evidence({**invocation,"provider":"openai"},"sess"),"model":"m"}
+    receipt,raw,receipt_hash=bound_usage_receipt([invocation],"sess")
+    with connect() as conn:
+        conn.execute("update autonomy_attempts set provider_started=true,effective_route_verified=true,effective_route='m/medium',provider_kind='codex',cleanup_state='clean',receipt_hash=%s where attempt_id=%s",(receipt_hash,aid))
+    attempt={"attempt_id":aid,"run_id":run["run_id"],"task_id":"root","project_id":"garden","receipt_hash":receipt_hash}
+    receipt_args={"receipt_hash":receipt_hash,"receipt_body_b64":base64.b64encode(raw).decode()}
+    invocation_row={key:value for key,value in invocation.items() if key!="evidence"}
+    svc.append_attempt_usage(attempt,[invocation_row],**receipt_args); svc.append_attempt_usage(attempt,[invocation_row],**receipt_args)
     result=svc.get_metrics("owner",project_id="garden")
     assert len(result["runs"])==1 and result["runs"][0]["attempts"][0]["usage"][0]["invocation_id"]=="call-1"
     grouped=svc.get_metrics("owner",project_id="garden",group_by=["provider"])
     assert grouped["groups"][0]["metrics"]["tokens_in"]["total"]==10
+    forged={**attempt,"task_id":"different-task"}
+    with pytest.raises(GatewayError,match="binding"):
+        svc.append_attempt_usage(forged,[invocation_row],**receipt_args)
+    with pytest.raises(GatewayError,match="canonical terminal receipt"):
+        svc.append_attempt_usage(attempt,[invocation_row],receipt_hash=receipt_hash,
+            receipt_body_b64=base64.b64encode(raw+b" ").decode())
     conflicting={**invocation,"tokens_in":{"value":99,"unavailable":False,"source":"receipt"}}
-    with pytest.raises(GatewayError,match="conflicts"):
-        svc.append_attempt_usage(attempt,[conflicting])
+    with pytest.raises(GatewayError,match="receipt"):
+        svc.append_attempt_usage(attempt,[{key:value for key,value in conflicting.items() if key!="evidence"}],**receipt_args)
 
 
 def test_persisted_q3_known_replay_then_unknown_failed_attempt(service):
@@ -407,9 +543,20 @@ def test_persisted_q3_known_replay_then_unknown_failed_attempt(service):
                    "consumed":{"value":None,"unavailable":True,"reason":"provider_omitted"}}],
         "evidence_hash":"d"*64,"source":"worker receipt","price_version":None}
     parent={"run_id":run["run_id"],"task_id":"root","project_id":"garden"}
-    svc.append_attempt_usage({**parent,"attempt_id":aid1},[call_a])
-    svc.append_attempt_usage({**parent,"attempt_id":aid1},[call_a]) # exact replay is one row
-    svc.append_attempt_usage({**parent,"attempt_id":aid2},[call_b])
+    call_a=add_usage_evidence({**call_a,"provider":"openai"},"session-1")
+    call_b=add_usage_evidence({**call_b,"provider":"openai"},"session-2")
+    receipt_a,raw_a,hash_a=bound_usage_receipt([call_a],"session-1")
+    receipt_b,raw_b,hash_b=bound_usage_receipt([call_b],"session-2")
+    with connect() as conn:
+        conn.execute("update autonomy_attempts set provider_started=true,effective_route_verified=true,effective_route='m/medium',provider_kind='codex',cleanup_state='clean',receipt_hash=%s where attempt_id=%s",(hash_a,aid1))
+        conn.execute("update autonomy_attempts set provider_started=true,effective_route_verified=true,effective_route='m/medium',provider_kind='codex',cleanup_state='clean',receipt_hash=%s where attempt_id=%s",(hash_b,aid2))
+    attempt_a={**parent,"attempt_id":aid1,"receipt_hash":hash_a}
+    attempt_b={**parent,"attempt_id":aid2,"receipt_hash":hash_b}
+    row_a={key:value for key,value in call_a.items() if key!="evidence"}
+    row_b={key:value for key,value in call_b.items() if key!="evidence"}
+    svc.append_attempt_usage(attempt_a,[row_a],receipt_hash=hash_a,receipt_body_b64=base64.b64encode(raw_a).decode())
+    svc.append_attempt_usage(attempt_a,[row_a],receipt_hash=hash_a,receipt_body_b64=base64.b64encode(raw_a).decode()) # exact replay is one row
+    svc.append_attempt_usage(attempt_b,[row_b],receipt_hash=hash_b,receipt_body_b64=base64.b64encode(raw_b).decode())
     grouped=svc.get_metrics("owner",project_id="garden",group_by=[])["groups"][0]["metrics"]
     assert grouped["tokens_in"]=={"observed_subtotal":15,"available_count":2,"unavailable_count":0,"complete":True,"total":15}
     assert grouped["tokens_out"]["observed_subtotal"]==4 and grouped["tokens_out"]["total"] is None

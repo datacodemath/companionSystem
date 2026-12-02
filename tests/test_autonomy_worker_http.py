@@ -16,16 +16,22 @@ models=importlib.util.module_from_spec(spec);spec.loader.exec_module(models)
 
 class Service:
     calls=0
+    stop_calls=[]
     @contextmanager
     def connect(self):
         class Conn:
-            def execute(self,*_):
-                return SimpleNamespace(fetchone=lambda:{"project_id":"project","environment":"pilot"})
+            def execute(self,query,*_):
+                row={"run_id":"run"} if "FROM autonomy_attempts" in query else {"project_id":"project","environment":"pilot"}
+                return SimpleNamespace(fetchone=lambda:row)
         yield Conn()
     def load_turn_task(self,value):
         self.calls+=1
         return models.TaskInput(task_id=value.task_id,objective="fixture",repository="repo",branch="main",
                                 deliverable="fixture",acceptance_criteria=["fixture"]),"trace"
+    def check_attempt_stop(self,attempt_id):
+        self.stop_calls.append(attempt_id)
+        return {"stop_requested":False,"reason":None,"state":"running","root_state":"running",
+                "admission_closed":False,"deadline_at":"2030-01-01T00:00:00+00:00","remaining_seconds":42}
 
 
 def app_for(project="project"):
@@ -40,7 +46,7 @@ def app_for(project="project"):
 
 def packet():
     return {"arguments":{"value":{"project_id":"project","task_id":"task","run_id":"run",
-        "root_run_id":"run","depth":0,"turn":0,"result_refs":[]}}}
+        "root_run_id":"run","depth":0,"turn":0,"result_refs":[],"deadline_at":"2030-01-01T00:00:00Z"}}}
 
 
 def test_model_capability_cannot_use_private_worker_rpc():
@@ -72,6 +78,24 @@ def test_worker_principal_is_not_request_controlled():
     assert service.calls==0
 
 
+def test_worker_stop_poll_is_scoped_read_only_rpc():
+    app=FastAPI();service=Service()
+    grant=WorkerGrant("pilot","worker-owner",frozenset({"project"}),frozenset({"check_attempt_stop"}))
+    install_worker_routes(app,service=service,settings=None,
+        grants={("pilot","provider"):grant},canonical_task_model=models.TaskInput,
+        canonical_output_model=models.TaskOutput,
+        binding_matcher=lambda settings,token:SimpleNamespace(route="pilot",worker_id="provider") if token=="worker-only" else None)
+    with TestClient(app) as client:
+        response=client.post('/autonomy-worker/check_attempt_stop',json={"arguments":{"attempt_id":"attempt-1"}},
+                             headers={"Authorization":"Bearer worker-only"})
+        assert response.status_code==200
+        assert response.json()["result"]["stop_requested"] is False
+        denied=client.post('/autonomy-worker/check_attempt_stop',json={"arguments":{"attempt_id":"attempt-2"}},
+                           headers={"Authorization":"Bearer model-turn-capability"})
+        assert denied.status_code==403
+    assert service.stop_calls==["attempt-1"]
+
+
 def test_lost_worker_write_ack_is_indeterminate_and_never_retried():
     calls=[]
     def lost(request):
@@ -84,4 +108,20 @@ def test_lost_worker_write_ack_is_indeterminate_and_never_retried():
             client.authorize_provider_launch(attempt_id="attempt")
         assert error.value.code=="indeterminate"
         assert len(calls)==1
+    finally:client.close()
+
+
+def test_stop_poll_uses_bounded_timeout_and_fails_closed_on_transport_error():
+    seen=[]
+    def lost(request):
+        seen.append(request.extensions.get("timeout"))
+        raise httpx.ReadTimeout("stop poll timeout")
+    client=WorkerGatewayClient("https://127.0.0.1:30889","worker-only",
+        canonical_task_model=models.TaskInput,transport=httpx.MockTransport(lost))
+    try:
+        with pytest.raises(GatewayError) as error:
+            client.check_attempt_stop(attempt_id="attempt-1")
+        assert error.value.code=="unavailable"
+        assert len(seen)==1
+        assert seen[0]["read"]==2
     finally:client.close()

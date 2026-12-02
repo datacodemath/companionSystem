@@ -97,7 +97,8 @@ class RootBudgetGuard:
                             "WHERE run_id=%s AND turn=%s FOR UPDATE", (run_id, turn)).fetchone()
         if prior and (str(prior["attempt_id"]) == str(attempt_id) or prior["state"] != "not_started_failed"):
             return {"new": False, "state": prior["state"], "attempt_id": str(prior["attempt_id"]),
-                    "receipt_hash": prior["receipt_hash"], "remaining_seconds": budget["remaining_seconds"]}
+                    "receipt_hash": prior["receipt_hash"], "remaining_seconds": budget["remaining_seconds"],
+                    "deadline_at":budget["deadline_at"].isoformat()}
         failed = conn.execute("SELECT count(*) AS n FROM autonomy_infra_failures WHERE run_id=%s", (run_id,)).fetchone()["n"]
         if failed >= 2:
             raise GatewayError("budget_exhausted", "logical task infrastructure attempt ceiling reached")
@@ -114,7 +115,7 @@ class RootBudgetGuard:
             conn.execute("INSERT INTO autonomy_turn_admissions(run_id,turn,root_run_id,attempt_id,state) "
                          "VALUES(%s,%s,%s,%s,'admitted')", (run_id, turn, root, attempt_id))
         return {"new": True, "state": "admitted", "attempt_id": str(attempt_id),
-                "remaining_seconds": budget["remaining_seconds"]}
+                "remaining_seconds": budget["remaining_seconds"],"deadline_at":budget["deadline_at"].isoformat()}
 
     @classmethod
     def mark_launched(cls, conn, attempt_id):
