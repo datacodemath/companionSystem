@@ -32,6 +32,25 @@ _GUIDE_SNAPSHOT=json.loads((Path(__file__).parent/"fixtures"/"at_trace_guide_sna
 assert AUTONOMY_REQUIRED_GUIDES==_GUIDE_SNAPSHOT["guides"]
 
 
+def test_one_shot_owner_bootstrap_grants_app_role_without_runtime_owner_access(monkeypatch):
+    statements=[]
+    class Connection:
+        def __enter__(self): return self
+        def __exit__(self,*args): return None
+        def execute(self,statement): statements.append(statement)
+    monkeypatch.setenv("AUTONOMY_DB_OWNER_URL","postgresql://one-shot-owner-only")
+    monkeypatch.setattr(PostgresAutonomyService,"bootstrap",lambda self: None)
+    monkeypatch.setattr(psycopg,"connect",lambda dsn: Connection())
+    PostgresAutonomyService.bootstrap_from_owner_env()
+    assert statements==[
+        "GRANT USAGE ON SCHEMA public TO autonomy_app",
+        "GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO autonomy_app",
+        "GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO autonomy_app",
+        "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL PRIVILEGES ON TABLES TO autonomy_app",
+        "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL PRIVILEGES ON SEQUENCES TO autonomy_app",
+    ]
+
+
 @pytest.fixture
 def service():
     dsn=os.environ.get("AUTONOMY_TEST_DATABASE_URL")
