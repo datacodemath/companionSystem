@@ -1378,7 +1378,7 @@ class PostgresAutonomyService:
     def get_project(self, principal_id: str, project_id: str, version: int | None = None) -> dict:
         self.authorize(principal_id, project_id, "read")
         with self.connect() as conn:
-            row = conn.execute("SELECT v.* FROM autonomy_project_versions v WHERE v.project_id=%s AND (%s IS NULL OR v.version=%s) ORDER BY v.version DESC LIMIT 1", (project_id,version,version)).fetchone()
+            row = conn.execute("SELECT v.* FROM autonomy_project_versions v WHERE v.project_id=%s AND (%s::bigint IS NULL OR v.version=%s::bigint) ORDER BY v.version DESC LIMIT 1", (project_id,version,version)).fetchone()
         if not row:
             raise GatewayError("not_found", "project version not found")
         return self._row_dict(row)

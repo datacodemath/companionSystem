@@ -205,6 +205,10 @@ class AutonomyMCPGateway:
                 raise GatewayError("expired_capability","exact authenticated turn capability is required")
             broker_context=self.service.broker_context(principal_id,caller_session_id,caller_run_id,
                 caller_turn_id,caller_capability_id)
+            if (name in {"spawn_subtask","get_project","checkpoint_project"}
+                    and broker_context.get("profile_mode") not in {"conversation","workbench"}):
+                raise GatewayError("forbidden",
+                    "project checkpoints and child delegation require the trusted conversation or workbench role")
         if "task" in args:
             if self.task_input_model is None:
                 raise GatewayError("unavailable", "pinned canonical TaskInput model is not configured")

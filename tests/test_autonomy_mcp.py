@@ -21,6 +21,8 @@ class Service:
     def get_run_status(self,*args): return {"state":"running"}
     def list_runs(self,*args,**kwargs): return {"items":[],"next_cursor":None}
     def get_result(self,*args): return {"state":"running","retry_after_ms":1000}
+    def get_project(self,*args): self.calls.append(("get_project",args)); return {"version":1}
+    def checkpoint_project(self,*args,**kwargs): self.calls.append(("checkpoint_project",args,kwargs)); return {"version":2}
     def schedule_task(self,*args): return {"schedule_id":"s1","native_trigger_id":"native-s1","enabled":True}
     def get_metrics(self,*args,**kwargs): return {"runs":[]}
 
@@ -97,4 +99,50 @@ def test_broker_gateway_requires_exact_authenticated_capability_id():
     result=gateway.call("principal","get_run_status",args,"session-a","run-a",4,capability_id)
     assert result=={"state":"running"}
     assert service.calls[0]==("broker_context","principal","session-a","run-a",4,capability_id)
+
+
+@pytest.mark.parametrize("mode",["actor","editor",None])
+def test_actor_editor_or_unknown_turn_cannot_read_checkpoint_or_delegate(mode):
+    class BrokerService(Service):
+        def broker_context(self,principal,session,run,turn,capability):
+            return {"run_id":run,"project_id":"garden","profile_mode":mode}
+        def spawn_subtask(self,*args,**kwargs): self.calls.append(("spawn",args,kwargs)); return {"run_id":"child"}
+    service=BrokerService()
+    gateway=AutonomyMCPGateway(service,task_input_model=models.TaskInput,broker_only=True,
+        turn_capability=lambda *_args:"scoped")
+    common=("principal","actor-session","run-a",1,"a"*64)
+    calls=[
+        ("get_project",{"project_id":"garden"}),
+        ("checkpoint_project",{"project_id":"garden","expected_version":1,
+            "checkpoint":{"goal":"private"},"open_questions":[],"next_action":"continue",
+            "state":"active","artifact_refs":[],"request_key":"checkpoint"}),
+        ("spawn_subtask",{"parent_run_id":"run-a","persona":"trace",
+            "task":valid_task("parent"),"depends_on":[],"request_key":"delegate"}),
+    ]
+    for name,args in calls:
+        with pytest.raises(GatewayError) as err:
+            gateway.call(*common[:1],name,args,*common[1:])
+        assert err.value.code=="forbidden"
+    assert service.calls==[]
+
+
+@pytest.mark.parametrize("mode",["conversation","workbench"])
+def test_conversation_and_workbench_turn_can_read_checkpoint_and_delegate(mode):
+    class BrokerService(Service):
+        def broker_context(self,principal,session,run,turn,capability):
+            return {"run_id":run,"project_id":"garden","profile_mode":mode}
+        def spawn_subtask(self,*args,**kwargs): self.calls.append(("spawn",args,kwargs)); return {"run_id":"child"}
+    service=BrokerService()
+    gateway=AutonomyMCPGateway(service,task_input_model=models.TaskInput,broker_only=True,
+        turn_capability=lambda *_args:"scoped")
+    common=("principal","director-session","run-a",1,"b"*64)
+    assert gateway.call(*common[:1],"get_project",{"project_id":"garden"},*common[1:])=={"version":1}
+    checkpoint={"project_id":"garden","expected_version":1,"checkpoint":{"goal":"next"},
+        "open_questions":[],"next_action":"continue","state":"active","artifact_refs":[],
+        "request_key":"checkpoint"}
+    assert gateway.call(*common[:1],"checkpoint_project",checkpoint,*common[1:])=={"version":2}
+    child={"parent_run_id":"run-a","persona":"actor","task":valid_task("parent"),
+        "depends_on":[],"request_key":"delegate"}
+    assert gateway.call(*common[:1],"spawn_subtask",child,*common[1:])=={"run_id":"child"}
+    assert [call[0] for call in service.calls]==["authorize","get_project","authorize","checkpoint_project","spawn"]
 

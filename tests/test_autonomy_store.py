@@ -73,7 +73,7 @@ def service():
     route={"default_model":"gpt-5.6-luna","default_reasoning_effort":"medium",
            "allowed_routes":[{"model":"gpt-5.6-luna","reasoning_effort":"medium"}]}
     svc.seed_project("garden","isolated","Write a scene",{"goal":"write"},route_policy=route)
-    svc.grant_project("owner","garden",["submit","spawn","read","metrics","checkpoint","schedule","cancel"],["trace","actor"])
+    svc.grant_project("owner","garden",["submit","spawn","read","metrics","checkpoint","schedule","cancel"],["trace","actor","editor"])
     try:
         yield svc, connect, schema
     finally:
@@ -315,6 +315,53 @@ def test_real_turn_bearer_gets_no_companions_resource_surface(service,monkeypatc
         denied=client.post("/mcp",headers=headers,json={"jsonrpc":"2.0","id":2,"method":"resources/read",
             "params":{"uri":"companions://profiles/trace/private"}})
         assert denied.status_code==200 and denied.json()["error"]["code"]==-32003
+
+
+@pytest.mark.parametrize("mode,persona",[("actor","actor"),("editor","editor"),("conversation","trace")])
+def test_real_turn_broker_role_gates_project_reads_checkpoint_and_child_spawn(service,monkeypatch,mode,persona):
+    from profile_os.mcp_server import MCPSettings, create_mcp_app
+    svc,connect,_=service
+    root=svc.submit_task("owner","garden",persona,
+        CanonicalTaskInput.model_validate(task("root")),"role-gate-"+mode,1)
+    with connect() as conn:
+        conn.execute("update autonomy_runs set state='running' where run_id=%s",(root["run_id"],))
+    attempt_id=str(uuid.uuid4()); session="role-gate-session-"+mode
+    svc.start_attempt({"attempt_id":attempt_id,"run_id":root["run_id"],"turn":0,"attempt_no":1,
+        "observed_profile":persona,"profile_mode":mode,"hydration_mode":mode,
+        "sandbox_id":"role-gate-sandbox","provider_session_id":session,
+        "requested_route":"gpt-5.6-luna/medium","started_at":datetime.now(timezone.utc),
+        "cleanup_state":"active","provider_started":True,"effective_route_verified":True})
+    monkeypatch.setenv("AUTONOMY_TURN_CAPABILITY_KEY","test-only-role-gate-signing-key")
+    if mode=="conversation":
+        svc.verify_turn_capability=svc._verify_turn_capability
+    token=svc.open_turn_capability("owner",root["run_id"],0,session,attempt_id=attempt_id)
+    app=create_mcp_app(settings=MCPSettings(auth_required=True,oauth_signing_key="test-only-role-gate-oauth-key"),
+        autonomy_gateway=build_turn_broker_gateway(svc,CanonicalTaskInput),autonomy_broker_only=True)
+    with TestClient(app) as client:
+        headers={"Authorization":"Bearer "+token,"Accept":"application/json"}
+        def call(name,arguments,request_id):
+            response=client.post("/mcp",headers=headers,json={"jsonrpc":"2.0","id":request_id,
+                "method":"tools/call","params":{"name":name,"arguments":arguments}})
+            assert response.status_code==200
+            return response.json()["result"]
+        project=call("get_project",{"project_id":"garden"},10)
+        checkpoint=call("checkpoint_project",{"project_id":"garden","expected_version":1,
+            "checkpoint":{"goal":"director-owned change"},"open_questions":[],
+            "next_action":"continue","state":"active","artifact_refs":[],"request_key":"role-checkpoint"},11)
+        child=call("spawn_subtask",{"parent_run_id":root["run_id"],"persona":"actor",
+            "task":task("child","root"),"depends_on":[],"request_key":"role-child"},12)
+    if mode in {"actor","editor"}:
+        for result in (project,checkpoint,child):
+            assert result["isError"] is True
+            assert result["structuredContent"]["error"]["code"]=="forbidden"
+        with connect() as conn:
+            assert conn.execute("select count(*) AS n from autonomy_commands where operation='spawn_subtask'").fetchone()["n"]==0
+            assert conn.execute("select count(*) AS n from autonomy_project_versions where project_id='garden'").fetchone()["n"]==1
+    else:
+        assert all(result.get("isError") is not True for result in (project,checkpoint,child))
+        with connect() as conn:
+            assert conn.execute("select count(*) AS n from autonomy_commands where operation='spawn_subtask'").fetchone()["n"]==1
+            assert conn.execute("select count(*) AS n from autonomy_project_versions where project_id='garden'").fetchone()["n"]==2
 
 
 def test_check_attempt_stop_is_scoped_read_only_and_fences_cancel_or_deadline(service):
