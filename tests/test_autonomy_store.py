@@ -142,6 +142,29 @@ def test_turn_context_uses_admin_role_mode_and_hides_private_ancestor_checkpoint
     assert rendered["joined_results"]==[]
 
 
+def test_broker_result_read_requires_exact_reference_digest_for_this_turn(service):
+    svc,connect,_=service
+    run=admit(svc)
+    body=b"authorized result"
+    hidden=b"unreferenced sibling packet"
+    allowed_digest=hashlib.sha256(body).hexdigest()
+    hidden_digest=hashlib.sha256(hidden).hexdigest()
+    output={"task_id":"root","status":"done","summary":"finished",
+        "evidence":[{"description":"authorized output","reference":allowed_digest,"verified":True}]}
+    svc.commit_result(run["run_id"],output,{"attempt":"fixture"},[
+        {"body":body,"digest":allowed_digest},{"body":hidden,"digest":hidden_digest}])
+    with connect() as conn:
+        conn.execute("insert into autonomy_turn_result_refs(run_id,turn,producer_run_id,digest,output_hash) values(%s,3,%s,%s,%s)",
+            (run["run_id"],run["run_id"],allowed_digest,"f"*64))
+    svc.broker_context=lambda _principal,_session,_run,_turn,_cap:{
+        "run_id":run["run_id"],"root_run_id":run["run_id"],"project_id":"garden","turn":3}
+    svc.assert_broker_run("owner","broker",run["run_id"],result=True,digest=allowed_digest,
+        broker_run_id=run["run_id"],broker_turn_id=3,capability_id="a"*64)
+    with pytest.raises(GatewayError,match="outside this turn"):
+        svc.assert_broker_run("owner","broker",run["run_id"],result=True,digest=hidden_digest,
+            broker_run_id=run["run_id"],broker_turn_id=3,capability_id="a"*64)
+
+
 def test_native_schedule_occurrence_admits_one_stable_root(service):
     svc,connect,_=service
     svc.canonical_task_model=CanonicalTaskInput

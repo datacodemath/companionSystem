@@ -228,22 +228,22 @@ class AutonomyMCPGateway:
             return self.service.schedule_task(principal_id, args["project_id"], args["persona"],
                                               args["task"], when, args["request_key"])
         if name == "get_run_status":
-            if self.broker_only: self.service.assert_broker_run(principal_id,caller_session_id,args["run_id"],broker_run_id=caller_run_id,broker_turn_id=caller_turn_id)
+            if self.broker_only: self.service.assert_broker_run(principal_id,caller_session_id,args["run_id"],broker_run_id=caller_run_id,broker_turn_id=caller_turn_id,capability_id=caller_capability_id)
             return self.service.get_run_status(principal_id, args["run_id"])
         if name == "list_runs":
             self.service.authorize(principal_id, args["project_id"], "read")
             return self.service.list_runs(principal_id, **args)
         if name == "get_result":
-            if self.broker_only: self.service.assert_broker_run(principal_id,caller_session_id,args["run_id"],result=True,digest=args.get("digest"),broker_run_id=caller_run_id,broker_turn_id=caller_turn_id)
+            if self.broker_only: self.service.assert_broker_run(principal_id,caller_session_id,args["run_id"],result=True,digest=args.get("digest"),broker_run_id=caller_run_id,broker_turn_id=caller_turn_id,capability_id=caller_capability_id)
             return self.service.get_result(principal_id, args["run_id"], args.get("digest"))
         if name == "read_reference":
-            return self.service.read_reference(principal_id,args["run_id"],args["digest"],caller_session_id,caller_run_id,caller_turn_id)
+            return self.service.read_reference(principal_id,args["run_id"],args["digest"],caller_session_id,caller_run_id,caller_turn_id,caller_capability_id)
         if name == "publish_artifact":
             return self.service.publish_artifact(principal_id,args["run_id"],args["stage"],args["body"],
-                args["media_type"],args["inputs"],args["detail"],caller_session_id,caller_run_id,caller_turn_id)
+                args["media_type"],args["inputs"],args["detail"],caller_session_id,caller_run_id,caller_turn_id,caller_capability_id)
         if name == "closeout":
             closeout={k:v for k,v in args.items() if k not in {"run_id","profile_id","category"}}
-            return self.service.closeout(principal_id,args["run_id"],args["profile_id"],args["category"],closeout,caller_session_id,caller_run_id,caller_turn_id)
+            return self.service.closeout(principal_id,args["run_id"],args["profile_id"],args["category"],closeout,caller_session_id,caller_run_id,caller_turn_id,caller_capability_id)
         if name == "cancel_run":
             return self.service.cancel_run(principal_id,args["run_id"],args["request_key"])
         if name == "disable_schedule":

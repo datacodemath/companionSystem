@@ -558,8 +558,9 @@ class PostgresAutonomyService:
                 for key,val in value.items()}
 
     def assert_broker_run(self, principal_id:str,session_id:str|None,run_id:str,*,result:bool=False,
-                          digest:str|None=None,broker_run_id:str|None=None,broker_turn_id:int|None=None)->None:
-        context=self.broker_context(principal_id,session_id,broker_run_id,broker_turn_id)
+                          digest:str|None=None,broker_run_id:str|None=None,broker_turn_id:int|None=None,
+                          capability_id:str|None=None)->None:
+        context=self.broker_context(principal_id,session_id,broker_run_id,broker_turn_id,capability_id)
         if result and not digest: raise GatewayError("invalid_input","broker result reads require an exact receipt or artifact digest")
         with self.connect() as conn:
             allowed="target.run_id=%s" if run_id==context["run_id"] else "(EXISTS (SELECT 1 FROM autonomy_turn_children j WHERE j.parent_run_id=%s AND j.child_run_id=target.run_id) OR EXISTS (SELECT 1 FROM autonomy_dependencies d WHERE d.consumer_run_id=%s AND d.producer_run_id=target.run_id))"
@@ -569,9 +570,11 @@ class PostgresAutonomyService:
             sql=f"""SELECT 1 FROM autonomy_runs target WHERE {allowed}
               AND target.root_run_id=%s AND target.project_id=%s"""
             if result:
-                sql+=""" AND (EXISTS (SELECT 1 FROM autonomy_turns t WHERE t.run_id=target.run_id AND t.receipt_ref=%s AND t.task_output->>'status'='done')
+                sql+=""" AND EXISTS (SELECT 1 FROM autonomy_turn_result_refs ref
+                    WHERE ref.run_id=%s AND ref.turn=%s AND ref.producer_run_id=target.run_id AND ref.digest=%s)
+                    AND (EXISTS (SELECT 1 FROM autonomy_turns t WHERE t.run_id=target.run_id AND t.receipt_ref=%s AND t.task_output->>'status'='done')
                     OR EXISTS (SELECT 1 FROM autonomy_artifacts a WHERE a.run_id=target.run_id AND a.digest=%s))"""
-                params.extend([digest,digest])
+                params.extend([context["run_id"],context["turn"],digest,digest,digest])
             row=conn.execute(sql,tuple(params)).fetchone()
         if not row: raise GatewayError("forbidden","run is outside this turn and its declared result dependencies")
 
@@ -591,8 +594,9 @@ class PostgresAutonomyService:
                 digests.append(digest)
         return digests
 
-    def read_reference(self,principal_id:str,run_id:str,digest:str,session_id:str|None,broker_run_id:str|None=None,broker_turn_id:int|None=None)->dict[str,Any]:
-        context=self.broker_context(principal_id,session_id,broker_run_id,broker_turn_id)
+    def read_reference(self,principal_id:str,run_id:str,digest:str,session_id:str|None,broker_run_id:str|None=None,
+                       broker_turn_id:int|None=None,capability_id:str|None=None)->dict[str,Any]:
+        context=self.broker_context(principal_id,session_id,broker_run_id,broker_turn_id,capability_id)
         if run_id!=context["run_id"]: raise GatewayError("forbidden","input packet references are scoped to the current run")
         with self.connect() as conn:
             row=conn.execute("SELECT digest,body,media_type,reference_kind,metadata FROM autonomy_references WHERE project_id=%s AND run_id=%s AND digest=%s",
@@ -602,9 +606,11 @@ class PostgresAutonomyService:
         return {"digest":value["digest"],"body":bytes(value["body"]).decode("utf-8"),"media_type":value["media_type"],"kind":value["reference_kind"]}
 
     def publish_artifact(self,principal_id:str,run_id:str,stage:str,body:str,media_type:str,
-                         inputs:list[str],detail:dict,session_id:str|None,broker_run_id:str|None=None,broker_turn_id:int|None=None)->dict[str,Any]:
-        self.assert_broker_run(principal_id,session_id,run_id,broker_run_id=broker_run_id,broker_turn_id=broker_turn_id)
-        ctx=self.broker_context(principal_id,session_id,broker_run_id,broker_turn_id)
+                         inputs:list[str],detail:dict,session_id:str|None,broker_run_id:str|None=None,
+                         broker_turn_id:int|None=None,capability_id:str|None=None)->dict[str,Any]:
+        self.assert_broker_run(principal_id,session_id,run_id,broker_run_id=broker_run_id,
+            broker_turn_id=broker_turn_id,capability_id=capability_id)
+        ctx=self.broker_context(principal_id,session_id,broker_run_id,broker_turn_id,capability_id)
         if run_id!=ctx["run_id"]: raise GatewayError("forbidden","artifacts can only be published by the active run")
         raw=body.encode("utf-8")
         if len(raw)>self.artifact_limit: raise GatewayError("invalid_input","artifact exceeds size limit")
@@ -612,8 +618,8 @@ class PostgresAutonomyService:
         if set(detail)-allowed_detail: raise GatewayError("invalid_input","artifact detail contains unsupported fields")
         digest=hashlib.sha256(raw).hexdigest()
         with self.connect() as conn:
-            attempt=conn.execute("SELECT c.attempt_id,a.observed_profile,a.profile_mode,a.hydration_mode,a.provider_session_id,a.sandbox_id,a.hydration_proof,a.provider_started,a.effective_route_verified,a.cleanup_state,t.persona,r.project_id FROM autonomy_turn_capabilities c JOIN autonomy_attempts a ON a.attempt_id=c.attempt_id JOIN autonomy_runs r USING(run_id) JOIN autonomy_tasks t USING(task_id,project_id) WHERE c.principal_id=%s AND c.session_id=%s AND c.run_id=%s AND c.committed_at IS NULL AND c.expires_at>now() AND c.attempt_id IS NOT NULL",
-                (principal_id,session_id,run_id)).fetchone()
+            attempt=conn.execute("SELECT c.attempt_id,a.observed_profile,a.profile_mode,a.hydration_mode,a.provider_session_id,a.sandbox_id,a.hydration_proof,a.provider_started,a.effective_route_verified,a.cleanup_state,t.persona,r.project_id FROM autonomy_turn_capabilities c JOIN autonomy_attempts a ON a.attempt_id=c.attempt_id JOIN autonomy_runs r USING(run_id) JOIN autonomy_tasks t USING(task_id,project_id) WHERE c.capability_hash=%s AND c.principal_id=%s AND c.session_id=%s AND c.run_id=%s AND c.committed_at IS NULL AND c.expires_at>now() AND c.attempt_id IS NOT NULL",
+                (capability_id,principal_id,session_id,run_id)).fetchone()
             if not attempt: raise GatewayError("forbidden","artifact requires an active trusted attempt")
             a=self._row_dict(attempt)
             if not (a["provider_started"] and a["effective_route_verified"] and a["cleanup_state"]=="active" and a["observed_profile"]==a["persona"] and a["provider_session_id"]):
@@ -632,9 +638,11 @@ class PostgresAutonomyService:
             if bytes(oldbody)!=raw: raise GatewayError("conflict","artifact digest replay has conflicting content")
         return {"run_id":run_id,"digest":digest,"media_type":media_type,"bytes":len(raw),"metadata":metadata}
 
-    def closeout(self,principal_id:str,run_id:str,profile_id:str,category:str,closeout:dict,session_id:str|None,broker_run_id:str|None=None,broker_turn_id:int|None=None)->dict[str,Any]:
-        self.assert_broker_run(principal_id,session_id,run_id,broker_run_id=broker_run_id,broker_turn_id=broker_turn_id)
-        ctx=self.broker_context(principal_id,session_id,broker_run_id,broker_turn_id)
+    def closeout(self,principal_id:str,run_id:str,profile_id:str,category:str,closeout:dict,session_id:str|None,
+                 broker_run_id:str|None=None,broker_turn_id:int|None=None,capability_id:str|None=None)->dict[str,Any]:
+        self.assert_broker_run(principal_id,session_id,run_id,broker_run_id=broker_run_id,
+            broker_turn_id=broker_turn_id,capability_id=capability_id)
+        ctx=self.broker_context(principal_id,session_id,broker_run_id,broker_turn_id,capability_id)
         if run_id!=ctx["run_id"] or profile_id!=ctx.get("persona") or ctx.get("profile_mode")!="actor":
             raise GatewayError("forbidden","closeout must target the active actor profile")
         if self.closeout_adapter is None:
@@ -708,6 +716,8 @@ class PostgresAutonomyService:
                     artifact=conn.execute("SELECT body,media_type FROM autonomy_artifacts WHERE project_id=%s AND run_id=%s AND digest=%s",
                         (value.project_id,producer,ref_digest)).fetchone()
                     if not artifact: continue
+                    conn.execute("INSERT INTO autonomy_turn_result_refs(run_id,turn,producer_run_id,digest,output_hash) VALUES(%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
+                        (value.run_id,value.turn,producer,ref_digest,result["output_hash"]))
                     body=bytes(artifact["body"]); total_artifact_bytes+=len(body)
                     if total_artifact_bytes>256_000: raise GatewayError("budget_exhausted","joined artifact context exceeds the bounded continuity limit")
                     try: content=body.decode("utf-8")
