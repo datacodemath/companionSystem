@@ -73,6 +73,9 @@ def test_idempotent_admission_and_changed_payload_conflict(service):
     with connect() as conn:
         assert conn.execute("select count(*) n from autonomy_runs").fetchone()["n"]==1
         assert conn.execute("select count(*) n from autonomy_outbox").fetchone()["n"]==1
+        envelope=conn.execute("select payload from autonomy_outbox where kind='root_run'").fetchone()["payload"]
+        budget=conn.execute("select deadline_at from autonomy_root_budgets where root_run_id=%s",(first["run_id"],)).fetchone()["deadline_at"]
+        assert envelope["deadline_at"]==budget.isoformat()
 
 
 def test_pending_broker_token_carries_exact_run_and_turn_and_is_list_only(service,monkeypatch):
@@ -126,10 +129,14 @@ def test_turn_context_uses_admin_role_mode_and_hides_private_ancestor_checkpoint
         conn.execute("update autonomy_projects set route_policy=route_policy || %s::jsonb where project_id='garden'",
             (json.dumps({"profile_modes":{"trace":"conversation","actor":"actor"}}),))
     root=admit(svc)
+    with connect() as conn:
+        deadline=conn.execute("select deadline_at from autonomy_root_budgets where root_run_id=%s",(root["run_id"],)).fetchone()["deadline_at"].isoformat()
     envelope={"project_id":"garden","task_id":root["task_id"],"run_id":root["run_id"],
-        "root_run_id":root["run_id"],"depth":0,"turn":0,"result_refs":[],"profile_mode":"editor"}
+        "root_run_id":root["run_id"],"deadline_at":deadline,"depth":0,"turn":0,"result_refs":[],"profile_mode":"editor"}
     context=svc.load_turn_context(envelope)
     assert context["profile_mode"]=="conversation"  # task's trusted profile is trace
+    with pytest.raises(GatewayError,match="differs from the accepted root deadline"):
+        svc.load_turn_context({**envelope,"deadline_at":"2027-01-01T00:00:00Z"})
     # Actor profiles use the privileged project policy, not the caller-supplied
     # profile_mode field, and do not inherit project checkpoints.
     with connect() as conn:

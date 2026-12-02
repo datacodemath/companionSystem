@@ -383,12 +383,14 @@ class PostgresAutonomyService:
                          (run_id, task_id, project_id, run_id, version))
             from .autonomy_budgets import RootBudgetGuard
             RootBudgetGuard.register_root(conn,str(run_id))
+            deadline=conn.execute("SELECT deadline_at FROM autonomy_root_budgets WHERE root_run_id=%s",(str(run_id),)).fetchone()["deadline_at"].isoformat()
             response = {"run_id": str(run_id), "task_id": task_id, "project_id": project_id, "state": "accepted"}
             conn.execute("INSERT INTO autonomy_commands(principal_id,operation,request_key,payload_hash,run_id,binding_state,response) VALUES(%s,'submit_task',%s,%s,%s,'accepted',%s)",
                          (principal_id, request_key, digest, run_id, json.dumps(response)))
             conn.execute("INSERT INTO autonomy_outbox(kind,entity_id,payload) VALUES('root_run',%s,%s)",
                          (str(run_id), json.dumps({"project_id":project_id,"task_id":task_id,"run_id":str(run_id),
-                                                  "root_run_id":str(run_id),"parent_run_id":None,"depth":0,"turn":0,"result_refs":[]})))
+                                                  "root_run_id":str(run_id),"parent_run_id":None,"deadline_at":deadline,
+                                                  "depth":0,"turn":0,"result_refs":[]})))
         return response
 
     def spawn_subtask(self, principal_id: str, parent_run_id: str, persona: str, task: TaskInput,
@@ -758,7 +760,7 @@ class PostgresAutonomyService:
         """
         from types import SimpleNamespace
         raw=value if isinstance(value,dict) else vars(value)
-        required={"project_id","task_id","run_id","root_run_id","depth","turn","result_refs"}
+        required={"project_id","task_id","run_id","root_run_id","deadline_at","depth","turn","result_refs"}
         if not required.issubset(raw):
             raise GatewayError("invalid_input","turn context envelope is incomplete")
         turn=SimpleNamespace(**{key:raw[key] for key in required})
@@ -771,6 +773,14 @@ class PostgresAutonomyService:
                 WHERE r.run_id=%s AND r.task_id=%s AND r.project_id=%s AND r.root_run_id=%s""",
                 (turn.run_id,turn.task_id,turn.project_id,turn.root_run_id)).fetchone()
         if not row: raise GatewayError("not_found","turn context budget binding was not found")
+        try:
+            engine_deadline=datetime.fromisoformat(str(turn.deadline_at).replace("Z","+00:00"))
+            engine_deadline=engine_deadline.astimezone(timezone.utc)
+            stored_deadline=row["deadline_at"].astimezone(timezone.utc)
+        except (TypeError,ValueError,AttributeError) as exc:
+            raise GatewayError("invalid_input","engine deadline is not a UTC timestamp") from exc
+        if engine_deadline!=stored_deadline:
+            raise GatewayError("forbidden","engine deadline differs from the accepted root deadline")
         state=row["state"]; closed=row["admission_closed"]
         policy=row["route_policy"] if isinstance(row["route_policy"],dict) else json.loads(row["route_policy"])
         if isinstance(row["canonical_input"],str): original=json.loads(row["canonical_input"])
@@ -796,7 +806,7 @@ class PostgresAutonomyService:
             "hydration_mode":profile_mode,"canonical_task_hydration_mode":task.hydration_mode,
             "authorized_packet":packet,"attempt_id":raw.get("attempt_id"),
             "activity_id":None,"requested_route":requested_route,
-            "root_deadline_at":row["deadline_at"].isoformat(),"remaining_seconds":remaining}
+            "root_deadline_at":stored_deadline.isoformat(),"remaining_seconds":remaining}
 
     def commit_turn(self, value: Any, task: Any, output: Any, receipt_ref: str) -> list[dict]:
         """Executor IntentJournal: checkpoint output and unlock turn-scoped intents atomically."""
@@ -1103,7 +1113,8 @@ class PostgresAutonomyService:
             conn.execute("INSERT INTO autonomy_runs(run_id,task_id,project_id,root_run_id,project_version_read,state,origin,schedule_id,occurrence_at) VALUES(%s,%s,%s,%s,%s,'accepted','schedule',%s,%s)",(run_id,task_id,s["project_id"],run_id,version,schedule_id,occurrence))
             from .autonomy_budgets import RootBudgetGuard
             RootBudgetGuard.register_root(conn,str(run_id))
-            envelope={"project_id":s["project_id"],"task_id":task_id,"run_id":str(run_id),"root_run_id":str(run_id),"parent_run_id":None,"depth":0,"turn":0,"result_refs":[]}
+            deadline=conn.execute("SELECT deadline_at FROM autonomy_root_budgets WHERE root_run_id=%s",(str(run_id),)).fetchone()["deadline_at"].isoformat()
+            envelope={"project_id":s["project_id"],"task_id":task_id,"run_id":str(run_id),"root_run_id":str(run_id),"parent_run_id":None,"deadline_at":deadline,"depth":0,"turn":0,"result_refs":[]}
             conn.execute("INSERT INTO autonomy_outbox(kind,entity_id,payload) VALUES('root_run',%s,%s)",(str(run_id),json.dumps(envelope)))
         return {"run_id":str(run_id),"task_id":task_id,"state":"accepted","replayed":False}
 
