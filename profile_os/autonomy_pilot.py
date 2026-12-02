@@ -7,6 +7,7 @@ explicit schema command; the HTTP process reads through the app role.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,81 @@ from .autonomy_worker_http import WorkerGrant
 
 COORDINATOR_WORKFLOW_NAME = "autonomy-coordinator-v1"
 PILOT_PORT = 30889
+PUBLIC_CATALOG_SHA256="e15bb2cf1f755b64b67d18cc6fd554576e20bf797c4234b4cedbf1a48ed6f607"
+AT_TRACE_PROJECT_NAME="autonomy_at_trace_v1"
+AT_TRACE_PROJECT_PURPOSE=("Exclusive isolated AT-TRACE acceptance project. Trace retains all creative choices; do not pre-expand roles or stages.")
+AT_TRACE_OBJECTIVE={"brief":"Complete one new short two-voice audio-scene commission under the Autonomy V1 acceptance contract.",
+    "objective":"Trace directs the original work; performer, editor and evaluator decisions remain independent and evidence-backed.",
+    "state":"active"}
+
+
+def bootstrap_canonical_project(project_registry:Any,catalog_path:str|Path)->dict[str,Any]:
+    """Create/read the exclusive isolated project through canonical Projects APIs."""
+    catalog_file=Path(catalog_path).resolve(strict=True)
+    body=catalog_file.read_bytes()
+    if hashlib.sha256(body).hexdigest()!=PUBLIC_CATALOG_SHA256:
+        raise RuntimeError("public Companion identity catalog digest changed")
+    catalog=json.loads(body)
+    if catalog.get("source")!="Companions MCP discover_companions" or catalog.get("retrieved_at")!="2026-12-02":
+        raise RuntimeError("Companion identity catalog source or retrieval date is not approved")
+    items=catalog.get("items")
+    required_keys={"id","display_name","signature","lane"}
+    if not isinstance(items,list) or len(items)!=21 or any(not isinstance(item,dict) or set(item)!=required_keys for item in items):
+        raise RuntimeError("public identity catalog has an unexpected shape or membership")
+    identities={item["id"]:item for item in items}
+    if len(identities)!=21 or "trace" not in identities or {"system_notifier","tool_probe"}&set(identities):
+        raise RuntimeError("public catalog has duplicate, missing, or non-companion identities")
+    for item in items:
+        profile_id=item["id"]
+        existing=project_registry.db.execute("SELECT display_name,description,signature,profile_kind FROM profiles WHERE id=?",(profile_id,)).fetchone()
+        if existing:
+            if (existing["display_name"],existing["description"],existing["signature"],existing["profile_kind"])!=(
+                    item["display_name"],item["lane"],item["signature"],"companion"):
+                raise RuntimeError("isolated profile identity differs from approved public catalog")
+        else:
+            # Registry identities deliberately have no canonical prompts or
+            # memory. Real content is fetched by trusted live Companions MCP.
+            project_registry.store.create_profile(profile_id,item["display_name"],"","",
+                description=item["lane"],signature=item["signature"],profile_kind="companion")
+    schema={"fields":{"brief":{"type":"string"},"objective":{"type":"string"},
+        "state":{"type":"string"}}}
+    existing=project_registry.db.execute("SELECT id,purpose,status,schema,created_by_profile_id FROM projects WHERE name=?",(AT_TRACE_PROJECT_NAME,)).fetchone()
+    if not existing:
+        proposed=project_registry.propose_create("trace",AT_TRACE_PROJECT_NAME,AT_TRACE_PROJECT_PURPOSE,schema)
+        project_id=proposed["id"]
+        existing=project_registry.db.execute("SELECT id,purpose,status,schema,created_by_profile_id FROM projects WHERE id=?",(project_id,)).fetchone()
+    else:
+        project_id=existing["id"]
+    persisted_schema=json.loads(existing["schema"])
+    if (existing["purpose"]!=AT_TRACE_PROJECT_PURPOSE or persisted_schema!=schema
+            or existing["created_by_profile_id"]!="trace"):
+        raise RuntimeError("canonical AT-TRACE project name is already assigned to different project content")
+    if existing["status"]=="pending":
+        project_registry.approve_create(project_id)
+    elif existing["status"]!="active":
+        raise RuntimeError("canonical AT-TRACE project is not active")
+    current=project_registry.get(project_id)
+    member_ids={item["profile_id"] for item in current["members"]}
+    if member_ids-set(identities):
+        raise RuntimeError("canonical AT-TRACE project has membership outside the public Companion catalog")
+    for profile_id in sorted(set(identities)-member_ids):
+        project_registry.approve_join(profile_id,project_id)
+    record_rows=project_registry.db.execute("SELECT data FROM project_records WHERE project_id=?",(project_id,)).fetchall()
+    records=[json.loads(row["data"]) for row in record_rows]
+    if not records:
+        project_registry.add_record("trace",project_id,AT_TRACE_OBJECTIVE)
+    elif records.count(AT_TRACE_OBJECTIVE)!=1:
+        raise RuntimeError("canonical AT-TRACE objective is absent or ambiguous")
+    existing=project_registry.db.execute("SELECT id,purpose,status FROM projects WHERE id=?",(project_id,)).fetchone()
+    project=project_registry.get(existing["id"])
+    member_ids={item["profile_id"] for item in project["members"]}
+    record_rows=project_registry.db.execute("SELECT data FROM project_records WHERE project_id=?",(project["id"],)).fetchall()
+    records=[json.loads(row["data"]) for row in record_rows]
+    if (existing["status"]!="active" or existing["purpose"]!=AT_TRACE_PROJECT_PURPOSE
+            or project["schema"]!=schema or member_ids!=set(identities)
+            or records.count(AT_TRACE_OBJECTIVE)!=1):
+        raise RuntimeError("existing canonical AT-TRACE project differs from approved objective or membership")
+    return project
 
 
 class _ResultRef(BaseModel):
@@ -50,19 +126,24 @@ class CoordinatorInput(BaseModel):
 
 class PrivateCloseoutAdapter:
     """Authenticated metadata-only client to the Yoga canonical closeout service."""
-    def __init__(self, token:str, ca_file:str, timeout:float=8.0):
-        self.url="https://127.0.0.1:30990"
+    EXPECTED_URL="https://127.0.0.1:30990"
+
+    def __init__(self, url:str, token:str, ca_file:str, timeout:float=130.0):
+        if url.rstrip("/")!=self.EXPECTED_URL:
+            raise RuntimeError("canonical closeout URL must use the private loopback tunnel")
+        self.url=self.EXPECTED_URL
         self.token=token
         self.context=ssl.create_default_context(cafile=ca_file)
         self.timeout=timeout
 
     @classmethod
     def from_env(cls):
-        token=os.environ.get("AUTONOMY_CLOSEOUT_SERVICE_TOKEN","").strip()
-        ca_file=os.environ.get("AUTONOMY_CLOSEOUT_CA_FILE","").strip()
-        if not token or not ca_file or not Path(ca_file).is_file():
+        url=os.environ.get("AUTONOMY_METADATA_URL","").strip()
+        token=os.environ.get("AUTONOMY_METADATA_TOKEN","").strip()
+        ca_file=os.environ.get("AUTONOMY_METADATA_CA_FILE","").strip()
+        if not url or not token or not ca_file or not Path(ca_file).is_file():
             raise RuntimeError("private canonical closeout service credentials and CA are required")
-        return cls(token,ca_file)
+        return cls(url,token,ca_file)
 
     def _post(self,path:str,payload:dict[str,Any])->dict[str,Any]:
         if path not in {"/v1/closeout/prepare","/v1/closeout/commit"}:
@@ -232,11 +313,25 @@ def seed_disposable_project(service: PostgresAutonomyService, *, project_id: str
     role_modes={"trace":"conversation","rook":"conversation","noctambulo":"conversation",
         "cobre":"editor","rita":"editor","faro":"editor"}
     profile_modes={profile:role_modes.get(profile,"actor") for profile in members}
-    service.seed_project(project_id,environment,canonical["purpose"],
-        {"goal":canonical["purpose"],"canonical_project_name":canonical["name"]},route_policy={
-            "default_model":model,"default_reasoning_effort":reasoning_effort,
-            "allowed_routes":[{"model":model,"reasoning_effort":reasoning_effort}],
-            "profile_modes":profile_modes})
+    checkpoint={"goal":canonical["purpose"],"canonical_project_name":canonical["name"]}
+    policy={"default_model":model,"default_reasoning_effort":reasoning_effort,
+        "allowed_routes":[{"model":model,"reasoning_effort":reasoning_effort}],
+        "profile_modes":profile_modes}
+    with service.connect() as conn:
+        existing=conn.execute("SELECT environment,objective,route_policy FROM autonomy_projects WHERE project_id=%s",(project_id,)).fetchone()
+        version=conn.execute("SELECT objective,checkpoint FROM autonomy_project_versions WHERE project_id=%s AND version=1",(project_id,)).fetchone()
+    if existing:
+        stored_policy=existing["route_policy"] if isinstance(existing,dict) else existing[2]
+        if isinstance(stored_policy,str): stored_policy=json.loads(stored_policy)
+        stored_environment=existing["environment"] if isinstance(existing,dict) else existing[0]
+        stored_objective=existing["objective"] if isinstance(existing,dict) else existing[1]
+        stored_version=version if isinstance(version,dict) else (dict(zip(("objective","checkpoint"),version)) if version else None)
+        stored_checkpoint=stored_version["checkpoint"] if stored_version and isinstance(stored_version["checkpoint"],dict) else (json.loads(stored_version["checkpoint"]) if stored_version else None)
+        if ((stored_environment,stored_objective,stored_policy)!=(environment,canonical["purpose"],policy)
+                or not stored_version or stored_version["objective"]!=canonical["purpose"] or stored_checkpoint!=checkpoint):
+            raise RuntimeError("existing Autonomy project seed differs; refusing to overwrite it")
+    else:
+        service.seed_project(project_id,environment,canonical["purpose"],checkpoint,route_policy=policy)
     service.grant_project(admin_principal,project_id,
         ["submit","spawn","read","metrics","checkpoint","schedule","cancel"],
         members)
@@ -261,14 +356,22 @@ def main(argv: list[str] | None = None) -> None:
             raise RuntimeError("canonical pilot project registry must remain inside the isolated pilot data root")
         profile_store=Store(registry_path)
         project_registry=Projects(profile_store)
+        catalog_path=Path(os.environ.get("AUTONOMY_PILOT_PUBLIC_CATALOG",
+            str(Path(__file__).resolve().parent.parent/"ops/autonomy-pilot/companions-public-catalog-20261202.json")))
+        canonical_project=bootstrap_canonical_project(project_registry,catalog_path)
+        configured_project=os.environ.get("AUTONOMY_PILOT_PROJECT_ID","").strip()
+        if configured_project and configured_project!=canonical_project["id"]:
+            raise RuntimeError("configured project ID does not match the approved isolated canonical project")
         seed_disposable_project(service,
-            project_id=os.environ.get("AUTONOMY_PILOT_PROJECT_ID", ""),
+            project_id=canonical_project["id"],
             environment=os.environ.get("AUTONOMY_PILOT_ENVIRONMENT", ""),
             admin_principal=os.environ.get("AUTONOMY_PILOT_ADMIN_PRINCIPAL", ""),
             observer_principal=os.environ.get("AUTONOMY_PILOT_OBSERVER_PRINCIPAL", ""),
             model=os.environ.get("AUTONOMY_PILOT_MODEL", ""),
             reasoning_effort=os.environ.get("AUTONOMY_PILOT_REASONING_EFFORT", ""),
             project_registry=project_registry)
+        print(json.dumps({"project_id":canonical_project["id"],"canonical_project_name":canonical_project["name"],
+            "members":len(canonical_project["members"]),"environment":"pilot"},sort_keys=True))
         return
     if args.command=="schedule-worker":
         build_schedule_worker_from_env().start()

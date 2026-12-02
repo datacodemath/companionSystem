@@ -122,7 +122,7 @@ AUTONOMY_TOOLS = [
 _ARTIFACT_DETAIL_SCHEMAS={
     "direction":{"type":"object","properties":{"guides":{"type":"object","properties":{
         "proceso_direccion.md":{"const":"4411150eb223a20c3d5b284d19101a1b7e6f8c7d822c9aca07bf8977e34686b2"},
-        "aprendizajes_direccion.md":{"const":"618c8cc84d62855558fe943f868c63aae41f82a7277677cdf8414a9a88ac7fa8"}},
+        "aprendizajes_direccion.md":{"const":"618c8cc84d62855558fe943f868c63aae41f82a7277677cdf8414a9a88ac7fa1"}},
         "required":["proceso_direccion.md","aprendizajes_direccion.md"],"additionalProperties":False},
         "calibration_source_ref":{"type":"string","pattern":"^[0-9a-f]{64}$"},"tension_check":{"type":"string","minLength":1}},
         "required":["guides","calibration_source_ref","tension_check"],"additionalProperties":False},

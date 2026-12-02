@@ -24,6 +24,8 @@ class Service:
                 row={"run_id":"run"} if "FROM autonomy_attempts" in query else {"project_id":"project","environment":"pilot"}
                 return SimpleNamespace(fetchone=lambda:row)
         yield Conn()
+    def collect_turn_artifacts(self,attempt_id):
+        return [{"attempt_id":attempt_id,"run_id":"run","stage":"actor","digest":"a"*64}]
     def load_turn_task(self,value):
         self.calls+=1
         return models.TaskInput(task_id=value.task_id,objective="fixture",repository="repo",branch="main",
@@ -36,7 +38,7 @@ class Service:
 
 def app_for(project="project"):
     app=FastAPI();service=Service()
-    grant=WorkerGrant("pilot","worker-owner",frozenset({project}),frozenset({"load_turn_task"}))
+    grant=WorkerGrant("pilot","worker-owner",frozenset({project}),frozenset({"load_turn_task","collect_turn_artifacts"}))
     install_worker_routes(app,service=service,settings=None,
         grants={("pilot","provider"):grant},canonical_task_model=models.TaskInput,
         canonical_output_model=models.TaskOutput,
@@ -125,3 +127,15 @@ def test_stop_poll_uses_bounded_timeout_and_fails_closed_on_transport_error():
         assert len(seen)==1
         assert seen[0]["read"]==2
     finally:client.close()
+
+
+def test_trusted_stage_artifact_read_is_scoped_and_unavailable_transport_is_not_replayed():
+    app,_=app_for()
+    with TestClient(app) as client:
+        data={"arguments":{"attempt_id":"attempt"}}
+        result=client.post('/autonomy-worker/collect_turn_artifacts',json=data,headers={"Authorization":"Bearer worker-only"})
+        assert result.status_code==200 and result.json()['result'][0]['digest']=="a"*64
+        assert client.post('/autonomy-worker/collect_turn_artifacts',json=data,headers={"Authorization":"Bearer model-turn-capability"}).status_code==403
+    app,_=app_for("other-project")
+    with TestClient(app) as client:
+        assert client.post('/autonomy-worker/collect_turn_artifacts',json=data,headers={"Authorization":"Bearer worker-only"}).status_code==403

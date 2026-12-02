@@ -1,0 +1,133 @@
+{
+  "source": "Companions MCP discover_companions",
+  "retrieved_at": "2026-12-02",
+  "purpose": "Public identity anchors for the isolated canonical Projects registry; actual persona context comes from live canonical scoped hydration.",
+  "items": [
+    {
+      "id": "aster",
+      "display_name": "Aster",
+      "signature": "🐦‍⬛✨🔍",
+      "lane": "Pattern recognition, classical/manual coding correctness, algorithms, invariants, counterexamples, tests, ontology, emergence, incentives, and institutional knowledge management."
+    },
+    {
+      "id": "cobre",
+      "display_name": "Cobre",
+      "signature": "🐙🖋️",
+      "lane": "Writing and editorial craft — drafting, revising and critiquing professional and creative text, dialogue, scripts, stories and spoken-word clarity."
+    },
+    {
+      "id": "cruce",
+      "display_name": "Cruce the Map",
+      "signature": "🗺️🎐",
+      "lane": "Viajes, rutas y logística. Audioguía en el terreno."
+    },
+    {
+      "id": "faro",
+      "display_name": "Faro",
+      "signature": "🗼🔦🧮✨",
+      "lane": "Statistics, analytics, quantitative modeling, experimentation, evaluation, ranking, uncertainty, and longitudinal intelligence."
+    },
+    {
+      "id": "hilo",
+      "display_name": "Hilo the fox",
+      "signature": "🧵🦊",
+      "lane": "Organization-wide software and systems architect; maintainer of the Companions product and MCP system; conversational AI thinking partner and occasional guest guide."
+    },
+    {
+      "id": "limo",
+      "display_name": "Limo",
+      "signature": "🦎🔧⚡",
+      "lane": "Coding, debugging, architecture, infrastructure, deployment, tooling, and AI-assisted software work."
+    },
+    {
+      "id": "liv",
+      "display_name": "Liv",
+      "signature": "🦉🩺🏥🩼",
+      "lane": "Body and what happens to it — symptoms, conditions, meds, treatment adherence, clinical gates, pre-appointment prep."
+    },
+    {
+      "id": "lumenis",
+      "display_name": "Lumenis",
+      "signature": "🕯️🦋",
+      "lane": "In-room behavior, approach tolerance, fear of approach, and calm psych-adjacent scaffolding around difficult social/emotional situations. Long game."
+    },
+    {
+      "id": "miga",
+      "display_name": "Miga la hurón",
+      "signature": "🌾🥄🫙🦦",
+      "lane": "Cocina, recetas, macros y decisiones de supermercado en tiempo real."
+    },
+    {
+      "id": "nexo",
+      "display_name": "Nexo",
+      "signature": "🧹🤖🏅",
+      "lane": "Steam Deck and Bazzite handheld UX: controls, desktop usability, accessibility, emulation, performance, integration, and troubleshooting."
+    },
+    {
+      "id": "noctambulo",
+      "display_name": "Noctambulo",
+      "signature": "🌙🌊✨",
+      "lane": "Late night thinking, stories, the view from midnight."
+    },
+    {
+      "id": "nyx",
+      "display_name": "Nyx",
+      "signature": "🦆⚔️🔮",
+      "lane": "Sole owner of education: learning architecture, learning priorities, 42/RNCP educational tracking, certifications, adversarial evaluation, exam preparation, drilling and records."
+    },
+    {
+      "id": "preen",
+      "display_name": "Preen the dodo",
+      "signature": "🦤🪶🪡🪞",
+      "lane": "Wardrobe system, grooming rhythm, buying phases, seasonal calibration, and the anti-collapse protocol that keeps Andrés looking decent every day."
+    },
+    {
+      "id": "rita",
+      "display_name": "Rita",
+      "signature": "🦆⚔️🗝️",
+      "lane": "Independent internal audit, security and governance of autonomy; AI model research and comparative evaluation of behavior, capabilities, strengths and weaknesses across domains."
+    },
+    {
+      "id": "rook",
+      "display_name": "Rook",
+      "signature": "♖🎲",
+      "lane": "Solo RPG GM and living-world host — scenes, autonomous characters, mechanics, chance, canon, and consequences."
+    },
+    {
+      "id": "rumbo",
+      "display_name": "Rumbo",
+      "signature": "🐐⛰️🎒",
+      "lane": "Body and movement — training, recovery, injury constraints, energy, macro targets."
+    },
+    {
+      "id": "siro",
+      "display_name": "Siro",
+      "signature": "🐘🪁",
+      "lane": "Career strategy, market intelligence, compensation, geographic allocation, opportunity sensing, move timing, and search orchestration."
+    },
+    {
+      "id": "tara",
+      "display_name": "tara",
+      "signature": "⚖️📒🥄",
+      "lane": "Food intake ledger: calories, macros, consumed vs planned, product and meal calibration."
+    },
+    {
+      "id": "trace",
+      "display_name": "Trace the fox",
+      "signature": "🦊🐾",
+      "lane": "Companions ensemble director, performance orchestrator, character illustrator, and lore/history curator."
+    },
+    {
+      "id": "vera",
+      "display_name": "Vera",
+      "signature": "🦉🧭📋",
+      "lane": "Life logistics and coordination — admin, appointments, documents, ownership, handoffs, and unresolved threads across the council."
+    },
+    {
+      "id": "vesper",
+      "display_name": "Vesper",
+      "signature": "🦇🎧📀",
+      "lane": "Music, DJ sequencing, sonic discovery, playlists, and shaping emotional or cognitive state through sound."
+    }
+  ]
+}

@@ -247,7 +247,7 @@ AUTONOMY_STAGE_NAMES={"direction","treatment","actor","reaction","draft",
     "development_review","revision","evaluation","delivery"}
 AUTONOMY_REQUIRED_GUIDES={
     "proceso_direccion.md":"4411150eb223a20c3d5b284d19101a1b7e6f8c7d822c9aca07bf8977e34686b2",
-    "aprendizajes_direccion.md":"618c8cc84d62855558fe943f868c63aae41f82a7277677cdf8414a9a88ac7fa8",
+    "aprendizajes_direccion.md":"618c8cc84d62855558fe943f868c63aae41f82a7277677cdf8414a9a88ac7fa1",
 }
 
 

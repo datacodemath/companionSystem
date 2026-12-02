@@ -11,6 +11,7 @@ import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from pathlib import Path
 
 import psycopg
 from psycopg.rows import dict_row
@@ -26,6 +27,9 @@ _SPEC=importlib.util.spec_from_file_location("autonomy_canonical_io_models",_MOD
 _MODULE=importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(_MODULE)
 CanonicalTaskInput=_MODULE.TaskInput
+
+_GUIDE_SNAPSHOT=json.loads((Path(__file__).parent/"fixtures"/"at_trace_guide_snapshot.json").read_text())
+assert AUTONOMY_REQUIRED_GUIDES==_GUIDE_SNAPSHOT["guides"]
 
 
 @pytest.fixture
@@ -93,15 +97,15 @@ def add_usage_evidence(call,session_id="session",index=0):
 def test_stage_evidence_requires_trusted_role_and_exact_stage_fields():
     base={"observed_profile":"trace","profile_mode":"conversation","hydration_mode":"conversation"}
     digest="a"*64
-    detail={"guides":AUTONOMY_REQUIRED_GUIDES,"calibration_source_ref":digest,
+    detail={"guides":_GUIDE_SNAPSHOT["guides"],"calibration_source_ref":digest,
         "tension_check":"A choice has a cost."}
-    assert _validate_stage_detail("direction",detail,[digest,*AUTONOMY_REQUIRED_GUIDES.values()],
+    assert _validate_stage_detail("direction",detail,[digest,*_GUIDE_SNAPSHOT["guides"].values()],
         attempt=base,digest="b"*64)==detail
     with pytest.raises(GatewayError,match="approved guide"):
         _validate_stage_detail("direction",detail,[digest],attempt=base,digest="b"*64)
     with pytest.raises(GatewayError,match="stage evidence schema"):
         _validate_stage_detail("direction",{**detail,"profile":"trace"},
-            [digest,*AUTONOMY_REQUIRED_GUIDES.values()],attempt=base,digest="b"*64)
+            [digest,*_GUIDE_SNAPSHOT["guides"].values()],attempt=base,digest="b"*64)
     with pytest.raises(GatewayError,match="trusted Trace"):
         _validate_stage_detail("draft",{"assembly_note":"assembled"},[],
             attempt={**base,"observed_profile":"cobre"},digest="b"*64)

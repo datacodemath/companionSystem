@@ -2409,14 +2409,6 @@ def _handle_rpc(
             and verified_caller.queue_authorized
             and verified_caller.queue_route
         )
-
-    # The per-turn endpoint exposes only its exact broker tool allowlist.
-    # Generic MCP resources must never inherit the underlying Companions file
-    # or profile namespace merely because the same HTTP server hosts it.
-    if app.state.autonomy_broker_only and method in {"resources/list", "resources/templates/list"}:
-        return _rpc_result(request_id, {"resources": []} if method=="resources/list" else {"resourceTemplates": []})
-    if app.state.autonomy_broker_only and method in {"resources/read", "resources/subscribe"}:
-        return _rpc_error(request_id, -32003, "turn capabilities cannot access MCP resources")
         allowed_environment_choices = [
             environment
             for environment, route in settings.queue_environment_routes.items()
@@ -2433,6 +2425,14 @@ def _handle_rpc(
                 environment_choices=allowed_environment_choices,
             )},
         )
+
+    # The per-turn endpoint exposes only its exact broker tool allowlist.
+    # Generic MCP resources must never inherit the underlying Companions file
+    # or profile namespace merely because the same HTTP server hosts it.
+    if app.state.autonomy_broker_only and method in {"resources/list", "resources/templates/list"}:
+        return _rpc_result(request_id, {"resources": []} if method=="resources/list" else {"resourceTemplates": []})
+    if app.state.autonomy_broker_only and method in {"resources/read", "resources/subscribe"}:
+        return _rpc_error(request_id, -32003, "turn capabilities cannot access MCP resources")
 
     if method == "tools/call":
         if not isinstance(params, dict):

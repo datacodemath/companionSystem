@@ -25,6 +25,7 @@ PARAMETERS = {
     "bind_child_native": ("child_run_id", "native_run_id", "native_parent_run_id"),
     "start_attempt": ("attempt",),
     "check_attempt_stop": ("attempt_id",),
+    "collect_turn_artifacts": ("attempt_id",),
     "admit_provider_turn": ("run_id", "turn", "attempt_id"),
     "authorize_provider_launch": ("attempt_id",),
     "record_hydration": ("attempt_id",),
@@ -37,7 +38,7 @@ PARAMETERS = {
     "append_attempt_usage": ("attempt", "invocations"),
     "record_native_status": ("run_id", "native_run_id", "state"),
 }
-READS = {"load_turn_task", "load_turn_context", "check_attempt_stop"}
+READS = {"load_turn_task", "load_turn_context", "check_attempt_stop", "collect_turn_artifacts"}
 
 
 @dataclass(frozen=True)
