@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import inspect
 import json
 import re
 from dataclasses import dataclass
@@ -102,8 +103,21 @@ AUTONOMY_TOOLS = [
                                  "artifact_refs": {"type": "array", "items": ID}, "request_key": KEY},
           ["project_id", "expected_version", "checkpoint", "open_questions", "next_action", "state", "artifact_refs", "request_key"],
           "Compare-and-swap a versioned project checkpoint."),
+    _tool("read_reference", {"run_id":ID,"digest":{"type":"string","pattern":"^[0-9a-f]{64}$"}},
+          ["run_id","digest"],"Read a packet reference authorized for the current turn."),
+    _tool("publish_artifact", {"run_id":ID,"stage":{"enum":["direction","treatment","actor","reaction","draft","development_review","revision","evaluation","delivery"]},
+          "body":{"type":"string","minLength":1,"maxLength":2000000},"media_type":{"type":"string","minLength":1,"maxLength":128},
+          "inputs":{"type":"array","items":{"type":"string","pattern":"^[0-9a-f]{64}$"},"uniqueItems":True},"detail":{"type":"object"}},
+          ["run_id","stage","body","media_type","inputs","detail"],"Publish an immutable artifact from the active trusted attempt."),
+    _tool("closeout", {"run_id":ID,"profile_id":ID,"category":{"enum":["conversational","technical"]},
+          "facts":{"type":"string","maxLength":800},"texture":{"type":"string","maxLength":800},
+          "exchange":{"type":"string","maxLength":800},"technical":{"type":"string","maxLength":1200},
+          "notes":{"type":"string","maxLength":700}},["run_id","profile_id","category"],
+          "Write the exact closeout for the current bound companion profile."),
 ]
 AUTONOMY_TOOL_NAMES = frozenset(t["name"] for t in AUTONOMY_TOOLS)
+BROKER_TOOL_NAMES = frozenset({"spawn_subtask","get_run_status","get_result","get_project","checkpoint_project","read_reference","publish_artifact","closeout"})
+BROKER_TOOLS = [tool for tool in AUTONOMY_TOOLS if tool["name"] in BROKER_TOOL_NAMES]
 _VALIDATORS = {t["name"]: Draft202012Validator(t["inputSchema"]) for t in AUTONOMY_TOOLS}
 
 
@@ -125,7 +139,7 @@ class AutonomyService(Protocol):
                     task: TaskInput, request_key: str, expected_version: int | None) -> dict: ...
     def spawn_subtask(self, principal_id: str, parent_run_id: str, persona: str,
                       task: TaskInput, depends_on: list[str], request_key: str,
-                      turn_capability: str | None) -> dict: ...
+                      turn_capability: str | None, caller_session_id: str | None) -> dict: ...
     def get_run_status(self, principal_id: str, run_id: str) -> dict: ...
     def list_runs(self, principal_id: str, **filters: Any) -> dict: ...
     def get_result(self, principal_id: str, run_id: str, digest: str | None) -> dict: ...
@@ -136,6 +150,11 @@ class AutonomyService(Protocol):
     def disable_schedule(self, principal_id: str, schedule_id: str, request_key: str) -> dict: ...
     def get_project(self, principal_id: str, project_id: str, version: int | None = None) -> dict: ...
     def checkpoint_project(self, principal_id: str, **arguments: Any) -> dict: ...
+    def broker_context(self, principal_id:str,session_id:str|None)->dict[str,Any]: ...
+    def assert_broker_run(self,principal_id:str,session_id:str|None,run_id:str,*,result:bool=False)->None: ...
+    def read_reference(self,principal_id:str,run_id:str,digest:str,session_id:str|None)->dict: ...
+    def publish_artifact(self,principal_id:str,run_id:str,stage:str,body:str,media_type:str,inputs:list[str],detail:dict,session_id:str|None)->dict: ...
+    def closeout(self,principal_id:str,run_id:str,profile_id:str,category:str,closeout:dict,session_id:str|None)->dict: ...
 
 
 @dataclass
@@ -143,15 +162,25 @@ class AutonomyMCPGateway:
     service: AutonomyService
     task_input_model: Any = CanonicalTaskInput
     # Capability supplied by trusted per-turn tool broker, never MCP arguments.
-    turn_capability: Callable[[str, str], str | None] = lambda _principal, _parent: None
+    turn_capability: Callable[[str, str, str | None], str | None] = lambda _principal, _parent, _session: None
+    broker_only: bool = False
 
-    def call(self, principal_id: str, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    def call(self, principal_id: str, name: str, arguments: dict[str, Any],
+             caller_session_id: str | None = None, caller_run_id: str | None = None,
+             caller_turn_id: int | None = None,
+             caller_capability_id: str | None = None) -> dict[str, Any]:
         if name not in AUTONOMY_TOOL_NAMES:
             raise GatewayError("invalid_input", "unknown autonomy operation")
         errors = sorted(_VALIDATORS[name].iter_errors(arguments), key=lambda e: list(e.path))
         if errors:
             raise GatewayError("invalid_input", errors[0].message)
         args = dict(arguments)
+        broker_context=None
+        if self.broker_only:
+            if not caller_capability_id:
+                raise GatewayError("expired_capability","exact authenticated turn capability is required")
+            broker_context=self.service.broker_context(principal_id,caller_session_id,caller_run_id,
+                caller_turn_id,caller_capability_id)
         if "task" in args:
             if self.task_input_model is None:
                 raise GatewayError("unavailable", "pinned canonical TaskInput model is not configured")
@@ -169,11 +198,17 @@ class AutonomyMCPGateway:
         if name == "spawn_subtask":
             if not args["task"].parent_id:
                 raise GatewayError("invalid_input", "child TaskInput.parent_id is required")
-            capability = self.turn_capability(principal_id, args["parent_run_id"])
+            if self.broker_only and args["parent_run_id"]!=broker_context["run_id"]:
+                raise GatewayError("forbidden", "spawn parent is outside this turn capability")
+            signature=inspect.signature(self.turn_capability)
+            session_bound=len(signature.parameters)>=3
+            capability = (self.turn_capability(principal_id,args["parent_run_id"],caller_session_id)
+                          if session_bound else self.turn_capability(principal_id,args["parent_run_id"]))
             if capability is None:
                 raise GatewayError("expired_capability", "no active turn capability for this parent")
-            return self.service.spawn_subtask(principal_id, args["parent_run_id"], args["persona"],
-                                              args["task"], args["depends_on"], args["request_key"], capability)
+            return self.service.spawn_subtask(principal_id,args["parent_run_id"],args["persona"],
+                args["task"],args["depends_on"],args["request_key"],capability,
+                **({"caller_session_id":caller_session_id} if session_bound else {}))
         if name == "schedule_task":
             if args["task"].parent_id is not None:
                 raise GatewayError("invalid_input", "scheduled TaskInput.parent_id must be null")
@@ -193,21 +228,46 @@ class AutonomyMCPGateway:
             return self.service.schedule_task(principal_id, args["project_id"], args["persona"],
                                               args["task"], when, args["request_key"])
         if name == "get_run_status":
+            if self.broker_only: self.service.assert_broker_run(principal_id,caller_session_id,args["run_id"],broker_run_id=caller_run_id,broker_turn_id=caller_turn_id)
             return self.service.get_run_status(principal_id, args["run_id"])
         if name == "list_runs":
             self.service.authorize(principal_id, args["project_id"], "read")
             return self.service.list_runs(principal_id, **args)
         if name == "get_result":
+            if self.broker_only: self.service.assert_broker_run(principal_id,caller_session_id,args["run_id"],result=True,digest=args.get("digest"),broker_run_id=caller_run_id,broker_turn_id=caller_turn_id)
             return self.service.get_result(principal_id, args["run_id"], args.get("digest"))
+        if name == "read_reference":
+            return self.service.read_reference(principal_id,args["run_id"],args["digest"],caller_session_id,caller_run_id,caller_turn_id)
+        if name == "publish_artifact":
+            return self.service.publish_artifact(principal_id,args["run_id"],args["stage"],args["body"],
+                args["media_type"],args["inputs"],args["detail"],caller_session_id,caller_run_id,caller_turn_id)
+        if name == "closeout":
+            closeout={k:v for k,v in args.items() if k not in {"run_id","profile_id","category"}}
+            return self.service.closeout(principal_id,args["run_id"],args["profile_id"],args["category"],closeout,caller_session_id,caller_run_id,caller_turn_id)
         if name == "cancel_run":
             return self.service.cancel_run(principal_id,args["run_id"],args["request_key"])
         if name == "disable_schedule":
             return self.service.disable_schedule(principal_id,args["schedule_id"],args["request_key"])
         if name == "get_project":
             self.service.authorize(principal_id,args["project_id"],"read")
+            if self.broker_only and args["project_id"]!=broker_context["project_id"]:
+                raise GatewayError("forbidden", "project is outside this turn capability")
             return self.service.get_project(principal_id,args["project_id"],args.get("version"))
         if name == "checkpoint_project":
             self.service.authorize(principal_id,args["project_id"],"checkpoint")
+            if self.broker_only and args["project_id"]!=broker_context["project_id"]:
+                raise GatewayError("forbidden", "project is outside this turn capability")
             return self.service.checkpoint_project(principal_id,**args)
         self.service.authorize(principal_id, args["project_id"], "metrics")
         return self.service.get_metrics(principal_id, **args)
+
+
+def build_autonomy_gateway(service: AutonomyService, task_input_model: Any = CanonicalTaskInput) -> AutonomyMCPGateway:
+    """Bind MCP child admission to a live turn and authenticated client session."""
+    return AutonomyMCPGateway(service=service,task_input_model=task_input_model,
+        turn_capability=lambda principal,parent,session: service.active_turn_capability(principal,parent,session))
+
+
+def build_turn_broker_gateway(service:AutonomyService,task_input_model:Any=CanonicalTaskInput)->AutonomyMCPGateway:
+    return AutonomyMCPGateway(service=service,task_input_model=task_input_model,broker_only=True,
+        turn_capability=lambda principal,parent,session:service.active_turn_capability(principal,parent,session))

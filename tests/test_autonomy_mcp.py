@@ -68,3 +68,21 @@ def test_spawn_requires_turn_capability_and_parent_task_binding():
     assert result["run_id"]=="r2"
     assert service.calls[-1][0]=="spawn" and service.calls[-1][1][-1]=="scoped"
 
+
+def test_broker_gateway_requires_exact_authenticated_capability_id():
+    class BrokerService(Service):
+        def broker_context(self,principal,session,run,turn,capability):
+            self.calls.append(("broker_context",principal,session,run,turn,capability))
+            return {"run_id":run,"project_id":"garden"}
+        def assert_broker_run(self,*args,**kwargs): self.calls.append(("assert_broker_run",args,kwargs))
+        def get_run_status(self,*args): return {"state":"running"}
+    service=BrokerService()
+    gateway=AutonomyMCPGateway(service,task_input_model=models.TaskInput,broker_only=True)
+    args={"run_id":"run-a"}
+    with pytest.raises(GatewayError,match="exact authenticated turn capability"):
+        gateway.call("principal","get_run_status",args,"session-a","run-a",4)
+    capability_id="a"*64
+    result=gateway.call("principal","get_run_status",args,"session-a","run-a",4,capability_id)
+    assert result=={"state":"running"}
+    assert service.calls[0]==("broker_context","principal","session-a","run-a",4,capability_id)
+

@@ -79,7 +79,8 @@ from .tool_schemas import (
     START_SESSION,
     mcp_items,
 )
-from .autonomy_mcp import AUTONOMY_TOOLS, AUTONOMY_TOOL_NAMES, AutonomyMCPGateway, GatewayError
+from .autonomy_mcp import (AUTONOMY_TOOLS, AUTONOMY_TOOL_NAMES, BROKER_TOOLS,
+                           BROKER_TOOL_NAMES, AutonomyMCPGateway, GatewayError)
 
 AdminVerifyFn = Callable[[str, str], Awaitable[bool]]
 
@@ -1111,14 +1112,17 @@ QUEUE_MCP_TOOL_NAMES = {tool["name"] for tool in QUEUE_MCP_TOOLS}
 def _advertised_tools(
     *, include_queue_tools: bool = False,
     include_autonomy_tools: bool = False,
+    autonomy_only: bool = False,
+    autonomy_broker_only: bool = False,
     environment_choices: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     # ChatGPT's connector setup rejects the full tool list when it cannot
     # validate an output schema.  Keep discovery reliably available by
     # default; operators with a host that supports output schemas can opt in
     # with MCP_OMIT_OUTPUT_SCHEMAS=0.
-    tools = MCP_TOOLS + (QUEUE_MCP_TOOLS if include_queue_tools else [])
-    tools += AUTONOMY_TOOLS if include_autonomy_tools else []
+    tools = list(BROKER_TOOLS) if autonomy_broker_only else (list(AUTONOMY_TOOLS) if autonomy_only else MCP_TOOLS + (QUEUE_MCP_TOOLS if include_queue_tools else []))
+    if include_autonomy_tools and not autonomy_only:
+        tools += AUTONOMY_TOOLS
     if include_queue_tools and environment_choices is not None:
         tools = [dict(tool) for tool in tools]
         for tool in tools:
@@ -1161,6 +1165,9 @@ class AuthenticatedCaller:
     queue_operator: bool = False
     queue_route: str | None = None
     queue_routes: tuple[str, ...] = ()
+    autonomy_run_id: str | None = None
+    autonomy_turn_id: int | None = None
+    autonomy_capability_id: str | None = None
 
 
 def _parse_queue_callers_env(raw: str | None) -> list[QueueCallerBinding]:
@@ -2413,6 +2420,8 @@ def _handle_rpc(
             {"tools": _advertised_tools(
                 include_queue_tools=include_queue,
                 include_autonomy_tools=app.state.autonomy_gateway is not None,
+                autonomy_only=app.state.autonomy_only,
+                autonomy_broker_only=app.state.autonomy_broker_only,
                 environment_choices=allowed_environment_choices,
             )},
         )
@@ -2425,16 +2434,28 @@ def _handle_rpc(
         if (name not in MCP_TOOL_NAMES and name not in QUEUE_MCP_TOOL_NAMES
                 and not (app.state.autonomy_gateway and name in AUTONOMY_TOOL_NAMES)):
             return _rpc_error(request_id, -32602, f"unknown tool {name!r}")
+        if app.state.autonomy_only and name not in AUTONOMY_TOOL_NAMES:
+            return _rpc_error(request_id, -32602, f"unknown tool {name!r}")
+        if app.state.autonomy_broker_only and name not in BROKER_TOOL_NAMES:
+            return _rpc_error(request_id, -32602, f"unknown tool {name!r}")
         if not isinstance(arguments, dict):
             return _rpc_error(request_id, -32602, "tool arguments must be an object")
 
-        if name in AUTONOMY_TOOL_NAMES:
+        # `closeout` exists in both public MCP surfaces. Route it to the
+        # autonomy implementation only in the isolated autonomy endpoints;
+        # ordinary Companions MCP retains its existing two-phase closeout.
+        autonomy_call=(name in AUTONOMY_TOOL_NAMES and app.state.autonomy_gateway is not None
+            and (name not in MCP_TOOL_NAMES or app.state.autonomy_only or app.state.autonomy_broker_only))
+        if autonomy_call:
             gateway: AutonomyMCPGateway | None = app.state.autonomy_gateway
             if gateway is None:
                 return _rpc_error(request_id, -32602, f"unknown tool {name!r}")
             try:
                 return _rpc_result(request_id, _tool_result(
-                    gateway.call(verified_caller.principal_id, name, arguments)))
+                    gateway.call(verified_caller.principal_id, name, arguments,
+                                 verified_caller.session_id,verified_caller.autonomy_run_id,
+                                 verified_caller.autonomy_turn_id,
+                                 verified_caller.autonomy_capability_id)))
             except GatewayError as exc:
                 return _rpc_result(request_id, {
                     "content": [{"type": "text", "text": exc.detail}],
@@ -2585,12 +2606,16 @@ def create_mcp_app(
     queue_store: QueueRelayStore | None = None,
     queue_clock: Callable[[], float] | None = None,
     autonomy_gateway: AutonomyMCPGateway | None = None,
+    autonomy_only: bool = False,
+    autonomy_broker_only: bool = False,
 ) -> FastAPI:
     settings = settings or MCPSettings.from_env()
     _validate_queue_credentials(settings)
     app = FastAPI(title="Profile OS Remote MCP", version=SERVER_VERSION)
     app.state.settings = settings
     app.state.autonomy_gateway = autonomy_gateway
+    app.state.autonomy_only = autonomy_only
+    app.state.autonomy_broker_only = autonomy_broker_only
     app.state.staging_queue = StagingQueue.from_env()
     app.state.oauth = oauth_state or OAuthState(
         state_file=os.environ.get("MCP_OAUTH_STATE_FILE"))
@@ -2966,6 +2991,16 @@ def create_mcp_app(
         if origin_error:
             return origin_error
         auth_error, caller = _authenticate_mcp_caller(settings, request)
+        if auth_error and app.state.autonomy_broker_only and app.state.autonomy_gateway is not None:
+            header=request.headers.get("authorization","")
+            token=header[7:] if header.startswith("Bearer ") else ""
+            identity=app.state.autonomy_gateway.service.authenticate_turn_token(token) if token else None
+            if identity:
+                caller=AuthenticatedCaller(principal_id=identity["principal_id"],
+                    auth_method="turn_capability",session_id=identity["session_id"],
+                    autonomy_run_id=identity["run_id"],autonomy_turn_id=identity["turn"],
+                    autonomy_capability_id=identity["capability_id"])
+                auth_error=None
         if auth_error:
             return auth_error
 
