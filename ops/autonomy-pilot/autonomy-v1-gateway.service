@@ -9,6 +9,7 @@ User=autonomy-v1
 Group=autonomy-v1
 WorkingDirectory=/opt/autonomy/current
 EnvironmentFile=/etc/autonomy-v1/gateway.env
+EnvironmentFile=/var/lib/autonomy-v1/secrets/yoga-metadata-client.env
 ExecStart=/opt/autonomy/venv/bin/python -m profile_os.autonomy_pilot serve
 Restart=on-failure
 RestartSec=3
