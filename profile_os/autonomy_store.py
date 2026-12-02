@@ -394,7 +394,17 @@ class PostgresAutonomyService:
         import psycopg
         dsn=os.environ.get("AUTONOMY_DB_OWNER_URL")
         if not dsn: raise RuntimeError("AUTONOMY_DB_OWNER_URL is required for schema bootstrap")
-        PostgresAutonomyService(lambda:psycopg.connect(dsn)).bootstrap()
+        service=PostgresAutonomyService(lambda:psycopg.connect(dsn))
+        service.bootstrap()
+        # The owner URL is used only for this one-shot migration. Give the
+        # dedicated runtime role access to the resulting schema and to any
+        # tables/sequences added by later owner-run migrations.
+        with service.connect() as conn:
+            conn.execute("GRANT USAGE ON SCHEMA public TO autonomy_app")
+            conn.execute("GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO autonomy_app")
+            conn.execute("GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO autonomy_app")
+            conn.execute("ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL PRIVILEGES ON TABLES TO autonomy_app")
+            conn.execute("ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL PRIVILEGES ON SEQUENCES TO autonomy_app")
 
     def seed_project(self, project_id: str, environment: str, objective: str,
                      initial_checkpoint: dict[str, Any], *, state: str = "active",

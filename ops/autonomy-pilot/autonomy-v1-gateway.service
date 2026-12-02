@@ -8,8 +8,10 @@ Type=simple
 User=autonomy-v1
 Group=autonomy-v1
 WorkingDirectory=/opt/autonomy/current
-EnvironmentFile=/etc/autonomy-v1/gateway.env
+EnvironmentFile=/var/lib/autonomy-v1/secrets/gateway-app.env
 EnvironmentFile=/var/lib/autonomy-v1/secrets/yoga-metadata-client.env
+Environment=AUTONOMY_EXECUTOR_SOURCE=/opt/autonomy/source/task-system
+Environment=AUTONOMY_PILOT_PROFILE_REGISTRY_DIR=/var/lib/autonomy-v1/profile-os
 ExecStart=/opt/autonomy/venv/bin/python -m profile_os.autonomy_pilot serve
 Restart=on-failure
 RestartSec=3

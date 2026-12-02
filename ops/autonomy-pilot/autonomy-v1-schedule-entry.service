@@ -8,7 +8,8 @@ Type=simple
 User=autonomy-v1
 Group=autonomy-v1
 WorkingDirectory=/opt/autonomy/current
-EnvironmentFile=/etc/autonomy-v1/schedule-worker.env
+EnvironmentFile=/var/lib/autonomy-v1/secrets/schedule-worker.env
+Environment=AUTONOMY_EXECUTOR_SOURCE=/opt/autonomy/source/task-system
 ExecStart=/opt/autonomy/venv/bin/python -m profile_os.autonomy_pilot schedule-worker
 Restart=on-failure
 RestartSec=5
