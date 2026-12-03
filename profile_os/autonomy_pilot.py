@@ -32,10 +32,23 @@ AT_TRACE_PROJECT_PURPOSE=("Exclusive isolated AT-TRACE acceptance project. Trace
 AT_TRACE_OBJECTIVE={"brief":"Complete one new short two-voice audio-scene commission under the Autonomy V1 acceptance contract.",
     "objective":"Trace directs the original work; performer, editor and evaluator decisions remain independent and evidence-backed.",
     "state":"active"}
+LEGAL_PROFILE_MODES=frozenset({"conversation","editor","actor","workbench"})
+DEFAULT_ROLE_MODES={"trace":"conversation","rook":"conversation","noctambulo":"conversation",
+    "cobre":"editor","rita":"editor","faro":"editor"}
 
 
-def bootstrap_canonical_project(project_registry:Any,catalog_path:str|Path)->dict[str,Any]:
+def bootstrap_canonical_project(project_registry:Any,catalog_path:str|Path,*,
+        project_name: str | None = None, purpose: str | None = None,
+        creator: str | None = None, trusted_profile_modes: dict[str, str] | None = None) -> dict[str,Any]:
     """Create/read the exclusive isolated project through canonical Projects APIs."""
+    project_name = AT_TRACE_PROJECT_NAME if project_name is None else project_name.strip()
+    purpose = AT_TRACE_PROJECT_PURPOSE if purpose is None else purpose.strip()
+    creator = "trace" if creator is None else creator.strip()
+    if (not project_name.startswith("autonomy_") or not project_name or len(project_name) > 64
+            or any(ch not in "abcdefghijklmnopqrstuvwxyz0123456789_" for ch in project_name)):
+        raise ValueError("isolated pilot project names must use the autonomy_ prefix")
+    if not purpose or not creator:
+        raise ValueError("isolated pilot project purpose and creator are required")
     try: catalog=load_public_companion_catalog(catalog_path)
     except (OSError,ValueError,json.JSONDecodeError) as exc:
         raise RuntimeError("public Companion identity catalog is not approved") from exc
@@ -43,6 +56,15 @@ def bootstrap_canonical_project(project_registry:Any,catalog_path:str|Path)->dic
     identities={item["id"]:item for item in items}
     if len(identities)!=21 or "trace" not in identities or {"system_notifier","tool_probe"}&set(identities):
         raise RuntimeError("public catalog has duplicate, missing, or non-companion identities")
+    if trusted_profile_modes is not None:
+        if not isinstance(trusted_profile_modes, dict):
+            raise ValueError("trusted profile modes must be a mapping")
+        if set(trusted_profile_modes) - set(identities):
+            raise ValueError("trusted profile modes may name approved catalog identities only")
+        if any(mode not in LEGAL_PROFILE_MODES for mode in trusted_profile_modes.values()):
+            raise ValueError("trusted profile modes contain an unsupported invocation mode")
+    if creator not in identities:
+        raise ValueError("project creator must be an approved public Companion identity")
     for item in items:
         profile_id=item["id"]
         existing=project_registry.db.execute("SELECT display_name,description,signature,profile_kind FROM profiles WHERE id=?",(profile_id,)).fetchone()
@@ -57,17 +79,20 @@ def bootstrap_canonical_project(project_registry:Any,catalog_path:str|Path)->dic
                 description=item["lane"],signature=item["signature"],profile_kind="companion")
     schema={"fields":{"brief":{"type":"string"},"objective":{"type":"string"},
         "state":{"type":"string"}}}
-    existing=project_registry.db.execute("SELECT id,purpose,status,schema,created_by_profile_id FROM projects WHERE name=?",(AT_TRACE_PROJECT_NAME,)).fetchone()
+    objective = AT_TRACE_OBJECTIVE if (
+        project_name == AT_TRACE_PROJECT_NAME and purpose == AT_TRACE_PROJECT_PURPOSE and creator == "trace"
+    ) else {"brief": purpose, "objective": purpose, "state": "active"}
+    existing=project_registry.db.execute("SELECT id,purpose,status,schema,created_by_profile_id FROM projects WHERE name=?",(project_name,)).fetchone()
     if not existing:
-        proposed=project_registry.propose_create("trace",AT_TRACE_PROJECT_NAME,AT_TRACE_PROJECT_PURPOSE,schema)
+        proposed=project_registry.propose_create(creator,project_name,purpose,schema)
         project_id=proposed["id"]
         existing=project_registry.db.execute("SELECT id,purpose,status,schema,created_by_profile_id FROM projects WHERE id=?",(project_id,)).fetchone()
     else:
         project_id=existing["id"]
     persisted_schema=json.loads(existing["schema"])
-    if (existing["purpose"]!=AT_TRACE_PROJECT_PURPOSE or persisted_schema!=schema
-            or existing["created_by_profile_id"]!="trace"):
-        raise RuntimeError("canonical AT-TRACE project name is already assigned to different project content")
+    if (existing["purpose"]!=purpose or persisted_schema!=schema
+            or existing["created_by_profile_id"]!=creator):
+        raise RuntimeError("canonical pilot project name is already assigned to different project content")
     if existing["status"]=="pending":
         project_registry.approve_create(project_id)
     elif existing["status"]!="active":
@@ -81,18 +106,21 @@ def bootstrap_canonical_project(project_registry:Any,catalog_path:str|Path)->dic
     record_rows=project_registry.db.execute("SELECT data FROM project_records WHERE project_id=?",(project_id,)).fetchall()
     records=[json.loads(row["data"]) for row in record_rows]
     if not records:
-        project_registry.add_record("trace",project_id,AT_TRACE_OBJECTIVE)
-    elif records.count(AT_TRACE_OBJECTIVE)!=1:
-        raise RuntimeError("canonical AT-TRACE objective is absent or ambiguous")
+        project_registry.add_record(creator,project_id,objective)
+    elif records.count(objective)!=1:
+        raise RuntimeError("canonical pilot objective is absent or ambiguous")
     existing=project_registry.db.execute("SELECT id,purpose,status FROM projects WHERE id=?",(project_id,)).fetchone()
     project=project_registry.get(existing["id"])
     member_ids={item["profile_id"] for item in project["members"]}
     record_rows=project_registry.db.execute("SELECT data FROM project_records WHERE project_id=?",(project["id"],)).fetchall()
     records=[json.loads(row["data"]) for row in record_rows]
-    if (existing["status"]!="active" or existing["purpose"]!=AT_TRACE_PROJECT_PURPOSE
+    if (existing["status"]!="active" or existing["purpose"]!=purpose
             or project["schema"]!=schema or member_ids!=set(identities)
-            or records.count(AT_TRACE_OBJECTIVE)!=1):
-        raise RuntimeError("existing canonical AT-TRACE project differs from approved objective or membership")
+            or records.count(objective)!=1):
+        raise RuntimeError("existing canonical pilot project differs from approved objective or membership")
+    if trusted_profile_modes is not None:
+        if set(trusted_profile_modes) - member_ids:
+            raise ValueError("trusted profile modes may name approved project members only")
     return project
 
 
@@ -287,17 +315,18 @@ def build_schedule_worker_from_env():
 
 def seed_disposable_project(service: PostgresAutonomyService, *, project_id: str,
         environment: str, admin_principal: str, observer_principal: str,
-        model: str, reasoning_effort: str, project_registry: Any) -> None:
+        model: str, reasoning_effort: str, project_registry: Any,
+        trusted_profile_modes: dict[str, str] | None = None) -> None:
     """Seed Autonomy only from an already approved canonical isolated project."""
     if environment != "pilot" or not all((project_id,admin_principal,observer_principal)) or admin_principal==observer_principal:
         raise ValueError("an approved isolated pilot project and distinct principals are required")
     canonical=project_registry.get(project_id)
-    if (canonical.get("status")!="active" or not canonical.get("name","").startswith("autonomy_at_trace_")
-            or "AT-TRACE" not in canonical.get("purpose","").upper()):
-        raise ValueError("Autonomy seed requires the active exclusive canonical AT-TRACE project")
+    if (canonical.get("status")!="active" or not canonical.get("name","").startswith("autonomy_")):
+        raise ValueError("Autonomy seed requires an active isolated pilot project")
     members=[entry["profile_id"] for entry in canonical.get("members",[])]
-    if not members or len(members)!=len(set(members)) or "trace" not in members:
-        raise ValueError("the canonical project must have unique approved membership including Trace")
+    creator=canonical.get("created_by_profile_id")
+    if not members or len(members)!=len(set(members)) or creator not in members:
+        raise ValueError("the canonical project must have unique approved membership including its creator")
     placeholders=",".join("?" for _ in members)
     profile_rows=project_registry.db.execute(
         f"SELECT id,profile_kind FROM profiles WHERE id IN ({placeholders})",members).fetchall()
@@ -306,8 +335,13 @@ def seed_disposable_project(service: PostgresAutonomyService, *, project_id: str
         raise ValueError("canonical membership includes a missing or non-companion profile")
     if any(kind!="companion" for kind in kinds.values()):
         raise ValueError("canonical membership may contain real companions only")
-    role_modes={"trace":"conversation","rook":"conversation","noctambulo":"conversation",
-        "cobre":"editor","rita":"editor","faro":"editor"}
+    role_modes = dict(DEFAULT_ROLE_MODES)
+    if trusted_profile_modes is not None:
+        if not isinstance(trusted_profile_modes, dict) or set(trusted_profile_modes) - set(members):
+            raise ValueError("trusted profile modes may name approved project members only")
+        if any(mode not in LEGAL_PROFILE_MODES for mode in trusted_profile_modes.values()):
+            raise ValueError("trusted profile modes contain an unsupported invocation mode")
+        role_modes.update(trusted_profile_modes)
     profile_modes={profile:role_modes.get(profile,"actor") for profile in members}
     checkpoint={"goal":canonical["purpose"],"canonical_project_name":canonical["name"]}
     policy={"default_model":model,"default_reasoning_effort":reasoning_effort,
@@ -354,8 +388,27 @@ def main(argv: list[str] | None = None) -> None:
         project_registry=Projects(profile_store)
         catalog_path=Path(os.environ.get("AUTONOMY_PILOT_PUBLIC_CATALOG",
             str(Path(__file__).resolve().parent.parent/"ops/autonomy-pilot/companions-public-catalog-20261202.json")))
-        canonical_project=bootstrap_canonical_project(project_registry,catalog_path)
         configured_project=os.environ.get("AUTONOMY_PILOT_PROJECT_ID","").strip()
+        def _json_mapping(name: str) -> dict[str, str] | None:
+            raw=os.environ.get(name, "").strip()
+            if not raw:
+                return None
+            try:
+                value=json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(f"{name} must contain a JSON object") from exc
+            if not isinstance(value, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in value.items()):
+                raise RuntimeError(f"{name} must contain a JSON object of strings")
+            return value
+        project_name=os.environ.get("AUTONOMY_PILOT_PROJECT_NAME", "").strip() or None
+        project_purpose=os.environ.get("AUTONOMY_PILOT_PROJECT_PURPOSE", "").strip() or None
+        project_creator=os.environ.get("AUTONOMY_PILOT_PROJECT_CREATOR", "").strip() or None
+        profile_modes=_json_mapping("AUTONOMY_PILOT_PROFILE_MODES_JSON")
+        if profile_modes is None:
+            profile_modes=_json_mapping("AUTONOMY_PILOT_ROLE_MODES_JSON")
+        canonical_project=bootstrap_canonical_project(project_registry,catalog_path,
+            project_name=project_name,purpose=project_purpose,creator=project_creator,
+            trusted_profile_modes=profile_modes)
         if configured_project and configured_project!=canonical_project["id"]:
             raise RuntimeError("configured project ID does not match the approved isolated canonical project")
         seed_disposable_project(service,
@@ -365,7 +418,7 @@ def main(argv: list[str] | None = None) -> None:
             observer_principal=os.environ.get("AUTONOMY_PILOT_OBSERVER_PRINCIPAL", ""),
             model=os.environ.get("AUTONOMY_PILOT_MODEL", ""),
             reasoning_effort=os.environ.get("AUTONOMY_PILOT_REASONING_EFFORT", ""),
-            project_registry=project_registry)
+            project_registry=project_registry, trusted_profile_modes=profile_modes)
         print(json.dumps({"project_id":canonical_project["id"],"canonical_project_name":canonical_project["name"],
             "members":len(canonical_project["members"]),"environment":"pilot"},sort_keys=True))
         return

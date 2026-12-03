@@ -4,8 +4,11 @@ from pathlib import Path
 import os
 import sys
 import sysconfig
+import pytest
 
-from profile_os.autonomy_pilot import _insert_source_path, bootstrap_canonical_project
+from profile_os.autonomy_pilot import (
+    _insert_source_path, bootstrap_canonical_project, seed_disposable_project,
+)
 from profile_os.projects import Projects
 from profile_os.storage import Store
 
@@ -42,4 +45,73 @@ def test_canonical_isolated_project_uses_public_identity_only_and_exact_approved
         assert (store.profiles_dir/profile_id/"who_you_are.md").read_text()==""
         assert (store.profiles_dir/profile_id/"what_you_do.md").read_text()==""
     assert bootstrap_canonical_project(projects,CATALOG)["id"]==project["id"]
+    store.close()
+
+
+def test_generic_limo_project_is_idempotent_and_conflicts_fail_closed(tmp_path):
+    store=Store(tmp_path/"profile-os")
+    projects=Projects(store)
+    kwargs={"project_name":"autonomy_limo_qualification_v1",
+        "purpose":"Readonly live qualification for Limo workbench.","creator":"limo",
+        "trusted_profile_modes":{"limo":"workbench"}}
+    project=bootstrap_canonical_project(projects,CATALOG,**kwargs)
+    assert project["created_by_profile_id"]=="limo"
+    assert bootstrap_canonical_project(projects,CATALOG,**kwargs)["id"]==project["id"]
+    assert len(projects.query("limo",project["id"]))==1
+    with pytest.raises(RuntimeError,match="already assigned"):
+        bootstrap_canonical_project(projects,CATALOG,**{**kwargs,"purpose":"changed"})
+    with pytest.raises(RuntimeError,match="already assigned"):
+        bootstrap_canonical_project(projects,CATALOG,**{**kwargs,"creator":"hilo"})
+    store.close()
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"creator":"outsider"},
+    {"trusted_profile_modes":{"outsider":"workbench"}},
+    {"trusted_profile_modes":{"limo":"forum"}},
+    {"trusted_profile_modes":{"limo":"secondary"}},
+])
+def test_generic_project_rejects_outsider_or_illegal_trusted_modes(tmp_path, kwargs):
+    store=Store(tmp_path/"profile-os")
+    projects=Projects(store)
+    with pytest.raises(ValueError):
+        bootstrap_canonical_project(projects,CATALOG,
+            project_name="autonomy_limo_rejection_v1",purpose="qualification",**kwargs)
+    assert projects.db.execute("SELECT COUNT(*) FROM projects").fetchone()[0]==0
+    store.close()
+
+
+class _SeedConn:
+    def __enter__(self): return self
+    def __exit__(self,*args): return False
+    class _Result:
+        def fetchone(self): return None
+    def execute(self,*args): return self._Result()
+
+
+class _SeedService:
+    def __init__(self): self.seeded=None; self.grants=[]
+    def connect(self): return _SeedConn()
+    def seed_project(self,*args,**kwargs): self.seeded=(args,kwargs)
+    def grant_project(self,*args): self.grants.append(args)
+
+
+def test_seed_route_override_is_validated_and_applied(tmp_path):
+    store=Store(tmp_path/"profile-os")
+    projects=Projects(store)
+    project=bootstrap_canonical_project(projects,CATALOG,
+        project_name="autonomy_limo_seed_v1",purpose="qualification",creator="limo",
+        trusted_profile_modes={"limo":"workbench"})
+    service=_SeedService()
+    seed_disposable_project(service,project_id=project["id"],environment="pilot",
+        admin_principal="admin",observer_principal="observer",model="model",
+        reasoning_effort="medium",project_registry=projects,
+        trusted_profile_modes={"limo":"workbench"})
+    policy=service.seeded[1]["route_policy"]
+    assert policy["profile_modes"]["limo"]=="workbench"
+    with pytest.raises(ValueError,match="unsupported"):
+        seed_disposable_project(service,project_id=project["id"],environment="pilot",
+            admin_principal="admin",observer_principal="observer",model="model",
+            reasoning_effort="medium",project_registry=projects,
+            trusted_profile_modes={"limo":"forum"})
     store.close()
