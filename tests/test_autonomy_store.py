@@ -287,6 +287,31 @@ def test_status_read_reconciles_native_prestart_failure_and_stops_result_polling
     assert result=={"state":"failed","failure":status["failure"],"receipt_hash":None}
 
 
+def test_status_mcp_http_json_boundary_preserves_projection_and_utc(service):
+    """The real MCP transport must serialize the status projection as JSON."""
+    from profile_os.mcp_server import MCPSettings, create_mcp_app
+    from profile_os.autonomy_mcp import AutonomyMCPGateway
+    svc, connect, _ = service
+    run = admit(svc)
+    svc.grant_project("anonymous", "garden", ["read"], [])
+    app = create_mcp_app(settings=MCPSettings(auth_required=False),
+        autonomy_gateway=AutonomyMCPGateway(service=svc, task_input_model=CanonicalTaskInput),
+        autonomy_only=True)
+    with TestClient(app) as client:
+        response = client.post("/mcp", json={"jsonrpc":"2.0", "id":1,
+            "method":"tools/call", "params":{"name":"get_run_status",
+            "arguments":{"run_id":run["run_id"]}}})
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["result"]["isError"] is False
+    status = payload["result"]["structuredContent"]
+    assert status["run_id"] == run["run_id"]
+    assert status["domain_state"] == "accepted"
+    assert status["engine"]["state"] is None
+    assert status["accepted_at"].endswith("Z")
+    json.dumps(payload)
+
+
 def test_native_running_observation_supplies_start_timestamp_when_engine_omits_it(service):
     svc,connect,_=service
     run=admit(svc)

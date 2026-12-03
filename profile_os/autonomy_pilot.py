@@ -275,6 +275,10 @@ def build_isolated_pilot(*, service: PostgresAutonomyService, hatchet: Any,
         schedule_entry_name=SCHEDULE_ENTRY_WORKFLOW,
         cleanup_verifier=service.verify_subtree_cleanup)
     service.native_adapter=native
+    # Status observation is bounded and read-only; it is deliberately wired
+    # to the same configured Hatchet client used by the isolated pilot.
+    from .autonomy_status import NativeStatusObserver
+    service.status_observer=NativeStatusObserver(hatchet)
     app=create_isolated_gateway_app(service=service,canonical_task_model=canonical_task_model,
         canonical_output_model=canonical_output_model,settings=settings,worker_grants=worker_grants,
         start_outbox_dispatcher=start_outbox_dispatcher)

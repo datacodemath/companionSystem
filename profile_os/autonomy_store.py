@@ -20,6 +20,8 @@ from typing import Any, Callable
 
 from .autonomy_catalog import load_public_companion_catalog
 from .autonomy_mcp import GatewayError, TaskInput
+from .autonomy_checkpoint import CommitTurnOutcome, proposal_hash
+from .autonomy_status import NativeStatusObserver, project_queue
 
 
 SCHEMA = """
@@ -361,7 +363,8 @@ class PostgresAutonomyService:
                  metrics_reader: Any | None = None, canonical_task_model: Any | None = None,
                  canonical_output_model: Any | None = None, closeout_adapter: Any | None = None,
                  broker_route_refresher: Callable[[str],dict[str,Any]|None] | None = None,
-                 fixture_receipts_allowed: bool = False):
+                 fixture_receipts_allowed: bool = False,
+                 status_observer: NativeStatusObserver | None = None):
         self.connect = connection_factory
         self.verify_turn_capability = turn_capability_verifier or self._verify_turn_capability
         self.artifact_limit = artifact_limit
@@ -372,6 +375,7 @@ class PostgresAutonomyService:
         self.closeout_adapter = closeout_adapter
         self.broker_route_refresher=broker_route_refresher
         self.fixture_receipts_allowed=fixture_receipts_allowed
+        self.status_observer=status_observer
 
     @classmethod
     def from_env(cls, *, native_adapter: Any | None = None,
@@ -1348,7 +1352,9 @@ class PostgresAutonomyService:
                         started_at=native.get("started_at"),finished_at=native.get("finished_at"),
                         failure=native.get("failure"))
                     return self.get_run_status(principal_id,run_id)
-        return self._row_dict(d)
+        value = self._status_projection(d)
+        value["queue"] = self._queue_projection(d["project_id"], value)
+        return value
 
     def list_runs(self, principal_id: str, **filters: Any) -> dict:
         project_id = filters["project_id"]
@@ -1365,10 +1371,87 @@ class PostgresAutonomyService:
         if after:
             where.append("(accepted_at,run_id)>(%s,%s)"); values.extend(after)
         with self.connect() as conn:
-            rows = conn.execute("SELECT run_id,task_id,project_id,root_run_id,parent_run_id,native_run_id,native_parent_run_id,state,accepted_at,started_at,finished_at,priority,dispatch_seq,failure,receipt_hash,origin,caller_run_id,spawn_attempt_id FROM autonomy_runs WHERE " + " AND ".join(where) + " ORDER BY accepted_at,run_id LIMIT %s", (*values, limit+1)).fetchall()
-        items = [self._row_dict(row) for row in rows[:limit]]
+            rows = conn.execute("SELECT run_id,task_id,project_id,root_run_id,parent_run_id,native_run_id,native_parent_run_id,state,accepted_at,started_at,finished_at,priority,dispatch_seq,failure,receipt_hash,origin,caller_run_id,spawn_attempt_id,project_version_read FROM autonomy_runs WHERE " + " AND ".join(where) + " ORDER BY accepted_at,run_id LIMIT %s", (*values, limit+1)).fetchall()
+            # Queue rank/counts are always reconciled against the complete,
+            # authorized project snapshot, not merely this page/filter.
+        queue_data = self._queue_snapshot(project_id)
+        ranks = {str(item["run_id"]): item["queue_rank"] for item in queue_data["eligible"]}
+        waiting = {str(item["run_id"]): item["waiting_reason"] for item in queue_data["waiting"]}
+        items = []
+        for row in rows[:limit]:
+            item = self._status_projection(self._row_dict(row), observe_native=True)
+            item["queue_rank"] = ranks.get(str(item["run_id"]))
+            item["waiting_reason"] = waiting.get(str(item["run_id"]))
+            items.append(item)
         nxt = self._encode_cursor(project_id, filters, rows[limit]) if len(rows)>limit else None
-        return {"items": items, "next_cursor": nxt, "as_of": datetime.now(timezone.utc).isoformat()}
+        return {"items": items, "next_cursor": nxt, "as_of": datetime.now(timezone.utc).isoformat(),
+                "queue": queue_data}
+
+    def _status_projection(self, row: dict[str, Any], *, observe_native: bool = True) -> dict[str, Any]:
+        """Return the public status shape without exposing native payload text."""
+        value = self._row_dict(row)
+        native_id = value.get("native_run_id")
+        observation = None
+        native_reason = None
+        if observe_native and native_id and self.status_observer is not None:
+            try:
+                observation = self.status_observer.observe(str(native_id), logical_run_id=str(value["run_id"]))
+            except Exception:
+                native_reason = "native_status_unavailable"
+        elif native_id:
+            native_reason = "native_status_unavailable"
+        engine_state = observation.get("engine_state") if observation else None
+        workers = observation.get("workers", []) if observation else []
+        heartbeat = max((w.get("last_heartbeat_at") for w in workers if w.get("last_heartbeat_at")), default=None)
+        health_values = {w.get("health") for w in workers}
+        health = ("healthy" if "healthy" in health_values else
+                  "stale" if "stale" in health_values else
+                  "offline" if "offline" in health_values else "unknown")
+        result = dict(value)
+        result.update({
+            "domain_state": value.get("state"),
+            "engine_state": engine_state,
+            "engine": {"name": "hatchet", "state": engine_state, "native_run_id": str(native_id) if native_id else None,
+                        "dispatch_event_id": observation.get("dispatch_event_id") if observation else None,
+                        "reason": native_reason},
+            "workers": workers,
+            "last_heartbeat_at": heartbeat,
+            "health": health if native_id else "unknown",
+            "queue_rank": None,
+            "waiting_reason": None,
+            "progress": None,
+            "dependencies": [],
+        })
+        # dispatch_seq is a ledger field and may be null; never infer it from
+        # an SDK event ID.  The observer's STARTED ID is separately exposed.
+        return result
+
+    def _queue_projection(self, project_id: str, current: dict[str, Any]) -> dict[str, Any]:
+        queue = self._queue_snapshot(project_id)
+        current_id = str(current.get("run_id"))
+        current["queue_rank"] = next((x["queue_rank"] for x in queue["eligible"] if str(x["run_id"]) == current_id), None)
+        current["waiting_reason"] = next((x["waiting_reason"] for x in queue["waiting"] if str(x["run_id"]) == current_id), None)
+        return queue
+
+    def _queue_snapshot(self, project_id: str) -> dict[str, Any]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT run_id,state,priority,accepted_at,admission_closed,native_run_id FROM autonomy_runs WHERE project_id=%s ORDER BY accepted_at,run_id", (project_id,)).fetchall()
+        records = [self._row_dict(row) for row in rows]
+        # Native observations are restricted to IDs already present in this
+        # authorized project snapshot; failures degrade to unknown health.
+        for record in records:
+            native_id = record.get("native_run_id")
+            if not native_id or self.status_observer is None:
+                continue
+            try:
+                observed = self.status_observer.observe(str(native_id), logical_run_id=str(record["run_id"]))
+                workers = observed.get("workers", [])
+                record["worker_id"] = workers[0].get("worker_id") if workers else None
+                record["worker_health"] = ("healthy" if any(w.get("health") == "healthy" for w in workers)
+                                            else workers[0].get("health") if workers else "unknown")
+            except Exception:
+                record["worker_health"] = "unknown"
+        return project_queue(records)
 
     def get_result(self, principal_id: str, run_id: str, digest: str | None,
                    session_id:str|None=None,broker_run_id:str|None=None,
@@ -1452,10 +1535,17 @@ class PostgresAutonomyService:
     def checkpoint_project(self, principal_id: str, project_id: str, expected_version: int,
                            checkpoint: dict, open_questions: list[str], next_action: str,
                            state: str, artifact_refs: list[str], request_key: str,
-                           authored_by_run: str | None = None) -> dict:
+                           authored_by_run: str | None = None,
+                           _broker_context: dict[str, Any] | None = None) -> dict:
         self.authorize(principal_id, project_id, "checkpoint")
         if state not in {"active", "complete", "blocked"}:
             raise GatewayError("invalid_input", "invalid project state")
+        if _broker_context is not None:
+            return self._stage_checkpoint_project(
+                principal_id, project_id, expected_version, checkpoint,
+                open_questions, next_action, state, artifact_refs, request_key,
+                _broker_context,
+            )
         with self.connect() as conn:
             locked=conn.execute("SELECT project_id FROM autonomy_projects WHERE project_id=%s AND active FOR UPDATE",(project_id,)).fetchone()
             if not locked: raise GatewayError("not_found","project not found")
@@ -1471,6 +1561,100 @@ class PostgresAutonomyService:
             conn.execute("INSERT INTO autonomy_project_versions(project_id,version,objective,checkpoint,open_questions,next_action,state,artifact_refs,authored_by_run) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                          (project_id,version,objective,json.dumps(checkpoint),json.dumps(open_questions),next_action,state,json.dumps(artifact_refs),authored_by_run))
         return {"project_id": project_id, "version": version}
+
+    def _stage_checkpoint_project(self, principal_id: str, project_id: str,
+                                  expected_version: int, checkpoint: dict,
+                                  open_questions: list[str], next_action: str,
+                                  state: str, artifact_refs: list[str],
+                                  request_key: str,
+                                  context: dict[str, Any]) -> dict[str, Any]:
+        """Journal one worker proposal; publication is reserved for commit_turn."""
+        run_id = str(context.get("run_id") or "")
+        attempt_id = str(context.get("attempt_id") or "")
+        turn = context.get("turn")
+        if not run_id or not attempt_id or type(turn) is not int or turn < 0:
+            raise GatewayError("expired_capability", "checkpoint requires an exact authenticated turn")
+        if str(context.get("project_id")) != project_id:
+            raise GatewayError("forbidden", "checkpoint is outside this turn project")
+        if (type(expected_version) is not int or expected_version < 1
+                or not isinstance(request_key, str)
+                or not (1 <= len(request_key.encode("utf-8")) <= 128)
+                or not isinstance(checkpoint, dict)
+                or not isinstance(open_questions, list)
+                or any(not isinstance(item, str) for item in open_questions)
+                or not isinstance(next_action, str)):
+            raise GatewayError("invalid_input", "checkpoint proposal fields are invalid")
+        if not isinstance(artifact_refs, list) or len(artifact_refs) > 16 or len(artifact_refs) != len(set(artifact_refs)):
+            raise GatewayError("invalid_input", "checkpoint artifact references must be unique and bounded")
+        if any(not isinstance(ref, str) or not re.fullmatch(r"[0-9a-f]{64}", ref) for ref in artifact_refs):
+            raise GatewayError("invalid_input", "checkpoint artifact references must be SHA-256 digests")
+        payload = {"project_id": project_id, "expected_version": expected_version,
+                   "checkpoint": checkpoint, "open_questions": open_questions,
+                   "next_action": next_action, "state": state,
+                   "artifact_refs": artifact_refs, "request_key": request_key,
+                   "run_id": run_id, "turn": turn, "attempt_id": attempt_id}
+        candidate_digest = proposal_hash(payload)
+        with self.connect() as conn:
+            attempt = conn.execute("""SELECT a.attempt_id,a.run_id,a.turn,a.provider_started,
+                    a.effective_route_verified,a.cleanup_state,a.profile_mode,a.observed_profile,
+                    t.persona,r.project_id,r.admission_closed
+                FROM autonomy_attempts a JOIN autonomy_runs r USING(run_id)
+                JOIN autonomy_tasks t ON t.task_id=r.task_id AND t.project_id=r.project_id
+                WHERE a.attempt_id=%s AND a.run_id=%s AND a.turn=%s FOR UPDATE OF a""",
+                (attempt_id, run_id, turn)).fetchone()
+            if not attempt:
+                raise GatewayError("forbidden", "checkpoint attempt is not bound to this turn")
+            a = self._row_dict(attempt)
+            if a["project_id"] != project_id or a["admission_closed"]:
+                raise GatewayError("forbidden", "checkpoint turn is closed or outside this project")
+            if (not a["provider_started"] or not a["effective_route_verified"]
+                    or a["cleanup_state"] != "active"):
+                raise GatewayError("forbidden", "checkpoint requires the active verified provider attempt")
+            prior = conn.execute("""SELECT candidate_id,candidate_hash,status,proposed_version,
+                    published_version,conflict_version FROM autonomy_checkpoint_candidates
+                WHERE run_id=%s AND turn=%s AND attempt_id=%s AND request_key=%s FOR UPDATE""",
+                (run_id, turn, attempt_id, request_key)).fetchone()
+            if prior:
+                p = self._row_dict(prior)
+                if p["candidate_hash"] != candidate_digest:
+                    raise GatewayError("conflict", "request_key was already used with different checkpoint arguments")
+                return {"project_id": project_id, "version": p["proposed_version"],
+                        "proposed_version": p["proposed_version"], "pending": p["status"] == "staged",
+                        "candidate_id": str(p["candidate_id"]), "candidate_digest": p["candidate_hash"],
+                        "status": p["status"], "published_version": p["published_version"],
+                        "conflict_version": p["conflict_version"]}
+            # Every reference must either be produced by this attempt or have
+            # been explicitly delivered/granted to this turn.
+            for ref in artifact_refs:
+                found = conn.execute("""SELECT 1 FROM autonomy_artifacts
+                    WHERE project_id=%s AND run_id=%s AND digest=%s
+                      AND metadata->>'attempt_id'=%s
+                    UNION ALL SELECT 1 FROM autonomy_references
+                    WHERE project_id=%s AND run_id=%s AND digest=%s
+                    UNION ALL SELECT 1 FROM autonomy_turn_result_refs
+                    WHERE run_id=%s AND turn=%s AND digest=%s
+                    LIMIT 1""",
+                    (project_id, run_id, ref, attempt_id, project_id, run_id, ref,
+                     run_id, turn, ref)).fetchone()
+                if not found:
+                    raise GatewayError("forbidden", "checkpoint artifact is not produced or granted to this turn")
+            current = conn.execute("SELECT version FROM autonomy_project_versions WHERE project_id=%s ORDER BY version DESC LIMIT 1",
+                                   (project_id,)).fetchone()
+            if not current:
+                raise GatewayError("not_found", "project version not found")
+            current_version = current["version"] if isinstance(current, dict) else current[0]
+            candidate_id = uuid.uuid4()
+            conn.execute("""INSERT INTO autonomy_checkpoint_candidates
+                (candidate_id,project_id,run_id,turn,attempt_id,expected_version,proposed_version,
+                 checkpoint,open_questions,next_action,state,artifact_refs,request_key,candidate_hash)
+                VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                (candidate_id, project_id, run_id, turn, attempt_id, expected_version,
+                 expected_version + 1, json.dumps(checkpoint), json.dumps(open_questions),
+                 next_action, state, json.dumps(artifact_refs), request_key, candidate_digest))
+        return {"project_id": project_id, "version": expected_version + 1,
+                "proposed_version": expected_version + 1, "current_version": current_version,
+                "pending": True, "candidate_id": str(candidate_id),
+                "candidate_digest": candidate_digest, "status": "staged"}
 
     def get_project(self, principal_id: str, project_id: str, version: int | None = None) -> dict:
         self.authorize(principal_id, project_id, "read")
