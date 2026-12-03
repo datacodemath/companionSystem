@@ -1490,25 +1490,70 @@ class PostgresAutonomyService:
             raise
         native_id=d.get("native_run_id")
         inspect_failure=getattr(self.native_adapter,"inspect_prestart_failure",None)
-        if native_id and d["state"] in {"accepted","queued","uncertain"} and d.get("failure") is None and inspect_failure:
+        if (native_id and d.get("failure") is None and inspect_failure
+                and d["state"] in {"accepted","queued","running","waiting","uncertain"}):
             with self.connect() as conn:
                 attempt=conn.execute("""WITH RECURSIVE tree(run_id) AS (
                         SELECT %s::uuid UNION ALL SELECT child.run_id FROM autonomy_runs child
                         JOIN tree parent ON child.parent_run_id=parent.run_id)
-                    SELECT 1 FROM autonomy_attempts a JOIN tree USING(run_id) LIMIT 1""",(run_id,)).fetchone()
-            if not attempt:
+                    SELECT a.provider_started,a.provider_pid,a.effective_route_verified,
+                        a.cleanup_state,a.receipt_hash,admission.state AS admission_state
+                    FROM autonomy_attempts a JOIN tree USING(run_id)
+                    LEFT JOIN autonomy_turn_admissions admission ON admission.attempt_id=a.attempt_id
+                    ORDER BY a.turn DESC,a.attempt_no DESC LIMIT 1""",(run_id,)).fetchone()
+            # A native FAILED observation is safe to classify as logical
+            # failure only when the latest attempt is provably pre-start.  Any
+            # active/started/unknown attempt is instead fenced as UNCERTAIN;
+            # neither branch fabricates cleanup proof or a receipt.
+            prestart=(not attempt or (
+                not attempt["provider_started"] and attempt["provider_pid"] is None
+                and not attempt["effective_route_verified"]
+                and attempt["cleanup_state"]=="prepared"
+                and attempt["receipt_hash"] is None
+                and attempt["admission_state"] in {None,"admitted"}))
+            should_inspect=(not attempt and d["state"] in {"accepted","queued","uncertain"}) or (
+                attempt and d["state"] in {"running","waiting"})
+            if should_inspect:
                 try:
                     native=inspect_failure(logical_run_id=run_id,native_run_id=str(native_id))
                 except Exception:
                     native=None
                 if native and native.get("state")=="failed":
-                    self.record_native_status(run_id,str(native_id),"failed",
-                        started_at=native.get("started_at"),finished_at=native.get("finished_at"),
-                        failure=native.get("failure"))
+                    state="failed" if prestart else "uncertain"
+                    detail=native.get("failure") if isinstance(native.get("failure"),dict) else {
+                        "phase":"native_execution","code":"native_workflow_failed",
+                        "detail":"The native workflow failed before a verified logical result was stored."}
+                    if state=="uncertain":
+                        detail={**detail,"code":"native_failure_cleanup_unknown",
+                            "detail":"The native workflow failed while provider start/cleanup disposition was not proven; no retry is permitted."}
+                    self._reconcile_native_failure(run_id,str(native_id),state,detail,
+                        finished_at=native.get("finished_at"))
                     return self.get_run_status(principal_id,run_id)
         value = self._status_projection(d)
         value["queue"] = self._queue_projection(d["project_id"], value)
         return value
+
+    def _reconcile_native_failure(self, run_id: str, native_run_id: str,
+                                  state: str, failure: dict[str, Any],
+                                  *, finished_at: Any = None) -> None:
+        """Fence a terminal native failure without inventing attempt evidence."""
+        if state not in {"failed", "uncertain"}:
+            raise GatewayError("invalid_input", "native reconciliation requires a terminal fence")
+        from .autonomy_budgets import RootBudgetGuard
+        with self.connect() as conn:
+            _root,budget,run=RootBudgetGuard.lock_root(conn,run_id)
+            if (run["admission_closed"] or budget["root_admission_closed"]
+                    or run["state"] in {"cancelled","cancelling"}
+                    or budget["root_state"] in {"cancelled","cancelling"}):
+                return
+            cur=conn.execute("""UPDATE autonomy_runs
+                SET state=%s,admission_closed=true,finished_at=COALESCE(%s,finished_at),failure=%s
+                WHERE run_id=%s AND native_run_id=%s
+                  AND state IN ('accepted','queued','running','waiting','uncertain')""",
+                (state,finished_at,json.dumps(failure),run_id,native_run_id))
+            if getattr(cur,"rowcount",1)!=1:
+                raise GatewayError("conflict","native failure binding does not match logical run")
+            conn.execute("UPDATE autonomy_turn_capabilities SET committed_at=COALESCE(committed_at,now()) WHERE run_id=%s AND committed_at IS NULL",(run_id,))
 
     def list_runs(self, principal_id: str, **filters: Any) -> dict:
         project_id = filters["project_id"]

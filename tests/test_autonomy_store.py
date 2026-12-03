@@ -287,6 +287,61 @@ def test_status_read_reconciles_native_prestart_failure_and_stops_result_polling
     assert result=={"state":"failed","failure":status["failure"],"receipt_hash":None}
 
 
+def test_status_read_reconciles_failed_native_with_prepared_attempt_without_receipt(service):
+    svc,connect,_=service
+    run=admit(svc,"native-failed-prepared")
+    with connect() as conn:
+        conn.execute("update autonomy_runs set state='running',native_run_id='native-failed-prepared' where run_id=%s",(run["run_id"],))
+    attempt_id=str(uuid.uuid4())
+    svc.start_attempt({"attempt_id":attempt_id,"run_id":run["run_id"],"turn":0,"attempt_no":1,
+        "observed_profile":"trace","profile_mode":"conversation","hydration_mode":"conversation",
+        "sandbox_id":"native-failed-sandbox","provider_session_id":None,
+        "requested_route":"gpt-5.6-luna/medium","started_at":datetime.now(timezone.utc),
+        "cleanup_state":"prepared","provider_started":False,"effective_route_verified":False})
+    class Native:
+        calls=0
+        def inspect_prestart_failure(self,**binding):
+            self.calls+=1
+            assert binding=={"logical_run_id":run["run_id"],"native_run_id":"native-failed-prepared"}
+            return {"state":"failed","finished_at":datetime.now(timezone.utc),
+                "failure":{"phase":"native_execution","code":"native_workflow_failed","detail":"native failed before provider launch"}}
+    native=Native(); svc.native_adapter=native
+    status=svc.get_run_status("owner",run["run_id"])
+    assert status["state"]=="failed" and status["failure"]["code"]=="native_workflow_failed"
+    assert native.calls==1
+    with connect() as conn:
+        row=conn.execute("select state,admission_closed,receipt_hash from autonomy_runs where run_id=%s",(run["run_id"],)).fetchone()
+        attempt=conn.execute("select cleanup_state,cleanup_verified,receipt_hash from autonomy_attempts where attempt_id=%s",(attempt_id,)).fetchone()
+    assert row=={"state":"failed","admission_closed":True,"receipt_hash":None}
+    assert attempt=={"cleanup_state":"prepared","cleanup_verified":False,"receipt_hash":None}
+    assert svc.get_result("owner",run["run_id"],None)["receipt_hash"] is None
+    assert native.calls==1
+
+
+def test_status_read_fences_native_failure_when_attempt_start_or_cleanup_is_unknown(service):
+    svc,connect,_=service
+    run=admit(svc,"native-failed-unknown")
+    with connect() as conn:
+        conn.execute("update autonomy_runs set state='running',native_run_id='native-failed-unknown' where run_id=%s",(run["run_id"],))
+    attempt_id=str(uuid.uuid4())
+    svc.start_attempt({"attempt_id":attempt_id,"run_id":run["run_id"],"turn":0,"attempt_no":1,
+        "observed_profile":"trace","profile_mode":"conversation","hydration_mode":"conversation",
+        "sandbox_id":"native-unknown-sandbox","provider_session_id":"unknown-session",
+        "requested_route":"gpt-5.6-luna/medium","started_at":datetime.now(timezone.utc),
+        "cleanup_state":"active","provider_started":True,"effective_route_verified":True})
+    class Native:
+        def inspect_prestart_failure(self,**_binding):
+            return {"state":"failed","failure":{"phase":"native_execution","code":"native_workflow_failed","detail":"native failed"}}
+    svc.native_adapter=Native()
+    status=svc.get_run_status("owner",run["run_id"])
+    assert status["state"]=="uncertain" and status["failure"]["code"]=="native_failure_cleanup_unknown"
+    with connect() as conn:
+        row=conn.execute("select state,admission_closed,receipt_hash from autonomy_runs where run_id=%s",(run["run_id"],)).fetchone()
+        attempt=conn.execute("select cleanup_state,provider_started,receipt_hash from autonomy_attempts where attempt_id=%s",(attempt_id,)).fetchone()
+    assert row=={"state":"uncertain","admission_closed":True,"receipt_hash":None}
+    assert attempt=={"cleanup_state":"active","provider_started":True,"receipt_hash":None}
+
+
 def test_status_mcp_http_json_boundary_preserves_projection_and_utc(service):
     """The real MCP transport must serialize the status projection as JSON."""
     from profile_os.mcp_server import MCPSettings, create_mcp_app
