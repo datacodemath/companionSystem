@@ -1209,14 +1209,26 @@ class PostgresAutonomyService:
             root_closed=root_row["admission_closed"] if isinstance(root_row,dict) else root_row[0]
             if closed or root_closed:
                 raise GatewayError("conflict","turn admission was closed before checkpoint commit")
-            if not self.fixture_receipts_allowed:
-                attempt=conn.execute("""SELECT a.attempt_id,a.provider_started,a.effective_route_verified,
+            policy_row=conn.execute("SELECT route_policy FROM autonomy_projects WHERE project_id=%s AND active",(project,)).fetchone()
+            if not policy_row: raise GatewayError("not_found","project route policy not found")
+            route_policy=policy_row["route_policy"] if isinstance(policy_row,dict) else policy_row[0]
+            if isinstance(route_policy,str): route_policy=json.loads(route_policy)
+            trusted_profile_mode=route_policy.get("profile_modes",{}).get(task_persona)
+            if trusted_profile_mode not in {"actor","editor","conversation","workbench"}:
+                raise GatewayError("forbidden","task persona has no approved role mode")
+            attempt=conn.execute("""SELECT a.attempt_id,a.profile_mode,a.provider_started,a.effective_route_verified,
                         a.cleanup_state,a.cleanup_verified,a.cleanup_proof,a.receipt_hash,admission.state AS admission_state
                     FROM autonomy_attempts a LEFT JOIN autonomy_turn_admissions admission
                         ON admission.attempt_id=a.attempt_id
                     WHERE a.run_id=%s AND a.turn=%s
                     ORDER BY a.attempt_no DESC LIMIT 1 FOR UPDATE OF a""",
-                    (value.run_id,value.turn)).fetchone()
+                (value.run_id,value.turn)).fetchone()
+            if attempt and attempt["profile_mode"]!=trusted_profile_mode:
+                raise GatewayError("forbidden","attempt role mode does not match the approved project role")
+            if not attempt and not self.fixture_receipts_allowed:
+                raise GatewayError("indeterminate","turn commit requires a trusted attempt binding")
+            verified_attempt_id=attempt["attempt_id"] if attempt else None
+            if not self.fixture_receipts_allowed:
                 started_clean=(attempt and attempt["provider_started"] and attempt["effective_route_verified"]
                         and attempt["cleanup_state"]=="reaped" and attempt["cleanup_verified"]
                         and attempt["admission_state"]=="complete" and attempt["receipt_hash"]==receipt_ref)
@@ -1242,6 +1254,8 @@ class PostgresAutonomyService:
                 children=old[2] if isinstance(old[2],list) else json.loads(old[2])
                 return children
             child_specs=list(getattr(output,"subtasks",[]) or [])
+            if child_specs and trusted_profile_mode not in {"conversation","workbench"}:
+                raise GatewayError("forbidden","fallback child intents require the trusted conversation or workbench role")
             if value.depth>=4 and child_specs:
                 raise GatewayError("budget_exhausted","delegation depth limit reached")
             # Serialize the root-wide cap across sibling commits and count only
@@ -1269,8 +1283,8 @@ class PostgresAutonomyService:
                 child_run_id=uuid.uuid5(uuid.NAMESPACE_URL,f"autonomy-subtask-run:{value.run_id}:{value.turn}:{index}:{canonical_hash(sub)}")
                 conn.execute("INSERT INTO autonomy_tasks(task_id,project_id,parent_task_id,persona,canonical_input,canonical_input_hash) VALUES(%s,%s,%s,%s,%s,%s)",
                              (child_task_id,value.project_id,task.task_id,task_persona,json.dumps(child_task),canonical_hash(child_task)))
-                conn.execute("INSERT INTO autonomy_runs(run_id,task_id,project_id,root_run_id,parent_run_id,project_version_read,state,origin,caller_run_id,spawn_turn,intent_state) VALUES(%s,%s,%s,%s,%s,%s,'accepted','agent_spawn',%s,%s,'ready')",
-                             (child_run_id,child_task_id,value.project_id,value.root_run_id,value.run_id,project_version,value.run_id,value.turn))
+                conn.execute("INSERT INTO autonomy_runs(run_id,task_id,project_id,root_run_id,parent_run_id,project_version_read,state,origin,caller_run_id,spawn_turn,spawn_attempt_id,intent_state) VALUES(%s,%s,%s,%s,%s,%s,'accepted','agent_spawn',%s,%s,%s,'ready')",
+                             (child_run_id,child_task_id,value.project_id,value.root_run_id,value.run_id,project_version,value.run_id,value.turn,verified_attempt_id))
                 total+=1
             intents=conn.execute("SELECT run_id,task_id FROM autonomy_runs WHERE parent_run_id=%s AND spawn_turn=%s AND intent_state IN ('accepted','ready') ORDER BY accepted_at,run_id FOR UPDATE",(value.run_id,value.turn)).fetchall()
             children=[]

@@ -607,6 +607,41 @@ def test_turn_context_uses_admin_role_mode_and_hides_private_ancestor_checkpoint
     assert "available_personas" not in rendered
 
 
+def test_fallback_child_intents_require_trusted_director_mode_and_record_attempt(service):
+    from types import SimpleNamespace
+    svc,connect,_=service
+    svc.canonical_task_model=CanonicalTaskInput
+    root=admit(svc)
+    with connect() as conn:
+        conn.execute("update autonomy_tasks set persona='aster' where task_id=%s",(root["task_id"],))
+        conn.execute("update autonomy_runs set state='running' where run_id=%s",(root["run_id"],))
+        canonical_task=CanonicalTaskInput.model_validate_json(json.dumps(
+            conn.execute("select canonical_input from autonomy_tasks where task_id=%s",(root["task_id"],)).fetchone()["canonical_input"]))
+    output=_MODULE.TaskOutput(task_id=root["task_id"],status=_MODULE.TaskStatus.PARTIAL,
+        summary="A partial response with a fallback child.",remaining_work="Child evidence is pending.",
+        subtasks=[{"objective":"verify the scene","reason":"independent check","estimated_minutes":5}])
+    actor_attempt=str(uuid.uuid4())
+    svc.start_attempt({"attempt_id":actor_attempt,"run_id":root["run_id"],"turn":0,"attempt_no":1,
+        "observed_profile":"aster","profile_mode":"actor","hydration_mode":"actor",
+        "sandbox_id":"actor-sandbox","requested_route":"gpt-5.6-luna/medium","cleanup_state":"prepared"})
+    envelope=SimpleNamespace(run_id=root["run_id"],root_run_id=root["run_id"],project_id="garden",
+        task_id=root["task_id"],depth=0,turn=0)
+    with pytest.raises(GatewayError,match="trusted conversation or workbench role"):
+        svc.commit_turn(envelope,canonical_task,output,"d"*64)
+    with connect() as conn:
+        assert conn.execute("select count(*) n from autonomy_runs where parent_run_id=%s",(root["run_id"],)).fetchone()["n"]==0
+        conn.execute("update autonomy_tasks set persona='trace' where task_id=%s",(root["task_id"],))
+    director_attempt=str(uuid.uuid4())
+    svc.start_attempt({"attempt_id":director_attempt,"run_id":root["run_id"],"turn":0,"attempt_no":2,
+        "observed_profile":"trace","profile_mode":"conversation","hydration_mode":"conversation",
+        "sandbox_id":"director-sandbox","requested_route":"gpt-5.6-luna/medium","cleanup_state":"prepared"})
+    children=svc.commit_turn(envelope,canonical_task,output,"e"*64)
+    assert len(children)==1
+    with connect() as conn:
+        row=conn.execute("select spawn_attempt_id from autonomy_runs where run_id=%s",(children[0]["run_id"],)).fetchone()
+    assert str(row["spawn_attempt_id"])==director_attempt
+
+
 def test_broker_result_read_requires_exact_reference_digest_for_this_turn(service):
     svc,connect,_=service
     run=admit(svc)
