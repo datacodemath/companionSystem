@@ -1,0 +1,61 @@
+from datetime import datetime, timedelta, timezone
+from enum import Enum
+from types import SimpleNamespace
+
+import pytest
+
+from profile_os.autonomy_status import NativeStatusObserver, project_queue
+
+
+class E(Enum):
+    STARTED = "STARTED"
+    QUEUED = "QUEUED"
+
+
+def _sdk(status="ACTIVE", heartbeat=None):
+    event = SimpleNamespace(id=12, taskId="task", workerId="worker-1",
+                            timestamp=datetime(2026, 12, 3, 10, 0, tzinfo=timezone.utc),
+                            eventType=E.STARTED, message="secret", errorMessage="secret")
+    run = SimpleNamespace(status=SimpleNamespace(value="RUNNING"),
+                          input={"input": {"run_id": "logical-1", "payload": "private"}, "parents": []})
+    details = SimpleNamespace(run=run, taskEvents=[event])
+    worker = SimpleNamespace(status=SimpleNamespace(value=status), lastHeartbeatAt=heartbeat)
+    return SimpleNamespace(runs=SimpleNamespace(get=lambda _: details),
+                           workers=SimpleNamespace(get=lambda _: worker))
+
+
+def test_native_observation_is_event_ordered_and_redacts_payload_text():
+    now = datetime(2026, 12, 3, 10, 0, tzinfo=timezone.utc)
+    observed = NativeStatusObserver(_sdk(heartbeat=now), clock=lambda: now).observe(
+        "native-1", logical_run_id="logical-1")
+    assert observed["native_run_id"] == "native-1"
+    assert observed["dispatch_event_id"] == 12
+    assert observed["workers"][0]["health"] == "healthy"
+    assert "secret" not in repr(observed)
+    assert "private" not in repr(observed)
+
+
+def test_worker_health_stale_offline_and_unknown():
+    now = datetime(2026, 12, 3, 10, 0, tzinfo=timezone.utc)
+    assert NativeStatusObserver(_sdk(heartbeat=now - timedelta(seconds=31)), clock=lambda: now).observe("n")["workers"][0]["health"] == "stale"
+    assert NativeStatusObserver(_sdk("INACTIVE", now), clock=lambda: now).observe("n")["workers"][0]["health"] == "offline"
+    assert NativeStatusObserver(_sdk("ACTIVE", None), clock=lambda: now).observe("n")["workers"][0]["health"] == "unknown"
+
+
+def test_identity_mismatch_is_rejected():
+    with pytest.raises(ValueError, match="identity mismatch"):
+        NativeStatusObserver(_sdk()).observe("n", logical_run_id="other")
+
+
+def test_queue_filters_waiting_reasons_fifo_and_counts_reconcile():
+    result = project_queue([
+        {"run_id": "late", "priority": 1, "created_at": "2026-01-02"},
+        {"run_id": "early", "priority": 1, "created_at": "2026-01-01"},
+        {"run_id": "blocked", "prereq_satisfied": False},
+        {"run_id": "host", "host_slot_available": False},
+        {"run_id": "worker", "worker_id": "w", "worker_health": "unknown"},
+        {"run_id": "done", "state": "succeeded"},
+    ])
+    assert [r["run_id"] for r in result["eligible"]] == ["early", "late"]
+    assert {r["waiting_reason"] for r in result["waiting"]} == {"failed_prereq", "hostslot", "nativeworkerunknown"}
+    assert result["counts"] == {"total": 6, "eligible": 2, "waiting": 3}
