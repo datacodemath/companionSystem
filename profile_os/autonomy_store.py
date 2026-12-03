@@ -1320,7 +1320,10 @@ class PostgresAutonomyService:
         inspect_failure=getattr(self.native_adapter,"inspect_prestart_failure",None)
         if native_id and d["state"] in {"accepted","queued","uncertain"} and d.get("failure") is None and inspect_failure:
             with self.connect() as conn:
-                attempt=conn.execute("SELECT 1 FROM autonomy_attempts WHERE run_id=%s LIMIT 1",(run_id,)).fetchone()
+                attempt=conn.execute("""WITH RECURSIVE tree(run_id) AS (
+                        SELECT %s::uuid UNION ALL SELECT child.run_id FROM autonomy_runs child
+                        JOIN tree parent ON child.parent_run_id=parent.run_id)
+                    SELECT 1 FROM autonomy_attempts a JOIN tree USING(run_id) LIMIT 1""",(run_id,)).fetchone()
             if not attempt:
                 try:
                     native=inspect_failure(logical_run_id=run_id,native_run_id=str(native_id))
