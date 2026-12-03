@@ -39,34 +39,38 @@ def _unwrap_native_input(value: Any) -> dict[str, Any]:
     return value
 
 
-def inspect_schedule_fire(value: ScheduleEntryInput, context: Any, runs: Any) -> datetime:
-    """Extract an occurrence only from a matching SDK trigger and fetched run.
+def _utc_timestamp(value: Any, message: str) -> datetime:
+    if not isinstance(value, str):
+        raise GatewayError("invalid_input", message)
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise GatewayError("invalid_input", message) from exc
+    if parsed.tzinfo is None or parsed.utcoffset() != timezone.utc.utcoffset(parsed):
+        raise GatewayError("invalid_input", message)
+    return parsed.astimezone(timezone.utc)
 
-    Hatchet 1.46's actual scheduled-fire fields must be qualified on the pilot
-    tenant. Until the SDK supplies this exact timestamp shape, this function
-    fails closed; it never substitutes worker start or local wall-clock time.
+
+def inspect_schedule_fire(value: ScheduleEntryInput, context: Any, runs: Any,
+                          service: Any = None) -> datetime:
+    """Extract an occurrence only from an exact, engine-proven run readback.
+
+    SDK 1.46 does not expose ``trigger_data`` or ``triggered_by`` on V1Run.
+    Once schedules use the persisted engine ``trigger_at`` binding; cron uses
+    Hatchet's reserved nominal timestamp in run metadata.
     """
     try:
         run_id = context.workflow_run_id
-        trigger_data = context.trigger_data
         additional = context.additional_metadata
     except Exception as exc:
         raise GatewayError("invalid_input", "native schedule context is incomplete") from exc
     if not isinstance(run_id, str) or not run_id:
         raise GatewayError("invalid_input", "native schedule run identity is missing")
-    if not isinstance(trigger_data, dict) or set(trigger_data) != {"scheduled_at"}:
-        raise GatewayError("invalid_input", "native scheduled fire timestamp is unavailable")
-    if not isinstance(additional, dict) or additional.get("autonomy_schedule_id") != str(value.schedule_id):
+    if (not isinstance(additional, dict)
+            or additional.get("autonomy_schedule_id") != str(value.schedule_id)
+            or not isinstance(additional.get("autonomy_command_id"), str)
+            or not additional.get("autonomy_command_id")):
         raise GatewayError("forbidden", "native schedule metadata does not match the typed input")
-    scheduled_at = trigger_data["scheduled_at"]
-    if not isinstance(scheduled_at, str):
-        raise GatewayError("invalid_input", "native scheduled fire timestamp has an invalid type")
-    try:
-        occurrence = datetime.fromisoformat(scheduled_at.replace("Z", "+00:00"))
-    except ValueError as exc:
-        raise GatewayError("invalid_input", "native scheduled fire timestamp is invalid") from exc
-    if occurrence.tzinfo is None or occurrence.utcoffset() != timezone.utc.utcoffset(occurrence):
-        raise GatewayError("invalid_input", "native scheduled fire timestamp must be UTC")
 
     details = runs.get(run_id)
     run = getattr(details, "run", None)
@@ -76,14 +80,49 @@ def inspect_schedule_fire(value: ScheduleEntryInput, context: Any, runs: Any) ->
     fetched_id = getattr(run_meta, "id", None)
     if fetched_id != run_id or _unwrap_native_input(getattr(run,"input",None)) != {"schedule_id": str(value.schedule_id)}:
         raise GatewayError("forbidden", "native fire history does not match its scheduled input")
-    if getattr(run, "additional_metadata", None) != additional:
+    run_additional = getattr(run, "additional_metadata", None)
+    if not isinstance(run_additional, dict):
+        raise GatewayError("forbidden", "native fire history metadata is missing")
+    if any(run_additional.get(key) != val for key, val in additional.items()):
         raise GatewayError("forbidden", "native fire history metadata differs from the active context")
-    triggered_by = getattr(run, "triggered_by", None)
-    if (triggered_by is None or getattr(triggered_by, "parent_workflow_run_id", None)
-            or not (getattr(triggered_by, "cron_parent_id", None)
-                    or getattr(triggered_by, "event_id", None))):
-        raise GatewayError("forbidden", "Hatchet run was not triggered by a native schedule")
-    return occurrence.astimezone(timezone.utc)
+
+    # The service is the source of the immutable, engine-confirmed binding.
+    service = service or getattr(context, "autonomy_service", None)
+    if service is None:
+        service = getattr(context, "service", None)
+    if service is None or not hasattr(service, "schedule_fire_binding"):
+        raise GatewayError("unavailable", "confirmed native schedule binding is unavailable")
+    binding = service.schedule_fire_binding(str(value.schedule_id))
+    if not isinstance(binding, dict) or not binding.get("enabled"):
+        raise GatewayError("forbidden", "schedule is not enabled")
+    native_trigger_id = binding.get("native_trigger_id")
+    when_spec = binding.get("when_spec")
+    if not isinstance(native_trigger_id, str) or not isinstance(when_spec, dict):
+        raise GatewayError("indeterminate", "native schedule binding is incomplete")
+
+    if native_trigger_id.startswith("once:") and set(when_spec) == {"at"}:
+        occurrence = _utc_timestamp(binding.get("next_fire_at"), "confirmed native trigger time is invalid")
+    elif native_trigger_id.startswith("cron:") and set(when_spec) == {"cron", "timezone"} and when_spec.get("timezone") == "UTC":
+        cron = when_spec.get("cron")
+        reserved = {"hatchet__cron_expression": cron,
+                    "hatchet__cron_name": "autonomy-" + str(value.schedule_id)}
+        if any(run_additional.get(key) != expected for key, expected in reserved.items()):
+            raise GatewayError("forbidden", "native cron metadata does not match the confirmed schedule")
+        occurrence = _utc_timestamp(run_additional.get("hatchet__cron_scheduled_at"),
+                                    "native cron scheduled timestamp is invalid")
+    else:
+        raise GatewayError("forbidden", "native fire does not match the confirmed schedule binding")
+
+    created_at = getattr(run, "created_at", None)
+    if created_at is None:
+        raise GatewayError("forbidden", "native run creation proof is missing")
+    if isinstance(created_at, datetime):
+        created = created_at.astimezone(timezone.utc) if created_at.tzinfo else None
+    else:
+        created = _utc_timestamp(created_at, "native run creation timestamp is invalid")
+    if created is None or created < occurrence:
+        raise GatewayError("forbidden", "native run predates its confirmed engine fire")
+    return occurrence
 
 
 def build_schedule_entry_worker(hatchet: Any, service: Any, *,
@@ -94,7 +133,7 @@ def build_schedule_entry_worker(hatchet: Any, service: Any, *,
     @workflow.task(name="admit-scheduled-occurrence", input_validator=ScheduleEntryInput, retries=0,
                    execution_timeout=timedelta(seconds=30))
     def admit_occurrence(value: ScheduleEntryInput, context: Any) -> dict[str, Any]:
-        occurrence = inspect_schedule_fire(value, context, hatchet.runs)
+        occurrence = inspect_schedule_fire(value, context, hatchet.runs, service)
         return service.admit_scheduled_occurrence(str(value.schedule_id), occurrence)
 
     worker = hatchet.worker(name="autonomy-schedule-control", slots=1, durable_slots=0,
@@ -172,7 +211,15 @@ class PinnedHatchetAdapter:
                 raise GatewayError("invalid_input", "schedule must be in the future")
             ref = self.hatchet.scheduled.create(workflow_name=self.schedule_entry_name,
                 trigger_at=at, input=engine_input, additional_metadata=metadata)
-            return {"native_trigger_id": "once:" + str(ref.metadata.id), "next_fire_at": at.isoformat()}
+            confirmed = getattr(ref, "trigger_at", None)
+            if confirmed is None:
+                raise GatewayError("indeterminate", "engine did not return confirmed trigger time")
+            if isinstance(confirmed, str):
+                confirmed = _utc_timestamp(confirmed, "engine returned invalid trigger time")
+            if not isinstance(confirmed, datetime) or confirmed.tzinfo is None:
+                raise GatewayError("indeterminate", "engine returned invalid trigger time")
+            return {"native_trigger_id": "once:" + str(ref.metadata.id),
+                    "next_fire_at": confirmed.astimezone(timezone.utc).isoformat()}
         if set(when) == {"cron", "timezone"} and when["timezone"] == "UTC":
             cron = when["cron"]
             if not isinstance(cron, str) or len(cron.split()) != 5:

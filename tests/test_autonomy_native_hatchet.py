@@ -24,7 +24,8 @@ def adapter():
     class Triggers:
         def create(self, **kwargs):
             calls.append(kwargs)
-            return SimpleNamespace(metadata=SimpleNamespace(id="engine-trigger"))
+            return SimpleNamespace(metadata=SimpleNamespace(id="engine-trigger"),
+                                   trigger_at=kwargs["trigger_at"].replace(microsecond=0))
         def get(self, identifier):
             return SimpleNamespace(additional_metadata={"autonomy_schedule_id": schedule})
         def delete(self, identifier):
@@ -142,21 +143,22 @@ def test_schedule_entry_uses_only_exact_native_fire_record():
     fired_at="2030-01-02T03:04:05Z"
     run=SimpleNamespace(metadata=SimpleNamespace(id=native_run),
         input={"input":{"schedule_id":schedule},"parents":{},"triggers":{"filter_payload":None}},additional_metadata=additional,
-        triggered_by=SimpleNamespace(parent_workflow_run_id=None,cron_parent_id="native-cron",event_id=None))
+        created_at="2030-01-02T03:04:05Z")
     class Runs:
         def __init__(self):self.requested=[]
         def get(self,run_id):
             self.requested.append(run_id)
             return SimpleNamespace(run=run)
     runs=Runs()
-    context=SimpleNamespace(workflow_run_id=native_run,
-        trigger_data={"scheduled_at":fired_at},additional_metadata=additional)
-    occurrence=inspect_schedule_fire(ScheduleEntryInput(schedule_id=schedule),context,runs)
+    context=SimpleNamespace(workflow_run_id=native_run,additional_metadata=additional)
+    service=SimpleNamespace(schedule_fire_binding=lambda schedule_id:
+        {"native_trigger_id":"once:engine-trigger","next_fire_at":fired_at,
+         "when_spec":{"at":fired_at},"enabled":True})
+    occurrence=inspect_schedule_fire(ScheduleEntryInput(schedule_id=schedule),context,runs,service)
     assert occurrence.isoformat()=="2030-01-02T03:04:05+00:00"
     assert runs.requested==[native_run]
-    with pytest.raises(GatewayError,match="timestamp is unavailable"):
-        inspect_schedule_fire(ScheduleEntryInput(schedule_id=schedule),
-            SimpleNamespace(**{**vars(context),"trigger_data":{}}),runs)
+    with pytest.raises(GatewayError,match="confirmed native schedule binding"):
+        inspect_schedule_fire(ScheduleEntryInput(schedule_id=schedule),context,runs)
     with pytest.raises(GatewayError,match="fire history"):
         inspect_schedule_fire(ScheduleEntryInput(schedule_id=schedule),
             SimpleNamespace(**{**vars(context),"workflow_run_id":"different-run"}),runs)
