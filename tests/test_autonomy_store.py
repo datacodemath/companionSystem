@@ -965,6 +965,11 @@ def test_load_turn_context_resolves_exact_child_receipt_and_artifact_refs(servic
     with connect() as conn:
         refs=conn.execute("select digest from autonomy_turn_result_refs where run_id=%s and turn=1 order by digest",(root["run_id"],)).fetchall()
     assert {row["digest"] for row in refs}=={receipt_digest,artifact_digest}
+    dependencies = svc.get_run_status("owner", root["run_id"])["dependencies"]
+    assert {(d["producer_run_id"], d["result_hash"], d["consumed_turn"]) for d in dependencies} == {
+        (child_run, receipt_digest, 1), (child_run, artifact_digest, 1)}
+    svc.load_turn_task(turn)  # hydration replay cannot duplicate dependency accounting
+    assert len(svc.get_run_status("owner", root["run_id"])["dependencies"]) == 2
 
 
 def test_native_schedule_occurrence_admits_one_stable_root(service):

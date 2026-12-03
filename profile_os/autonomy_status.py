@@ -81,6 +81,8 @@ class WorkerHealth:
     status: str | None
     last_heartbeat_at: str | None
     health: str
+    heartbeat_age_seconds: float | None = None
+    heartbeat_threshold_seconds: float | None = None
 
 
 class NativeStatusObserver:
@@ -143,6 +145,8 @@ class NativeStatusObserver:
                 continue
             status = _enum(_value(worker, "status"))
             heartbeat = _value(worker, "last_heartbeat_at", "lastHeartbeatAt")
+            heartbeat_dt = _when(heartbeat)
+            age = max(0.0, (self.clock() - heartbeat_dt).total_seconds()) if heartbeat_dt else None
             if status is not None and str(status).upper() == "INACTIVE":
                 health = "offline"
             elif str(status).upper() != "ACTIVE":
@@ -156,7 +160,8 @@ class NativeStatusObserver:
                 else:
                     age = (self.clock() - heartbeat_dt).total_seconds()
                     health = "stale" if age > self.heartbeat_threshold_seconds else "healthy"
-            workers.append(WorkerHealth(worker_id, status, _iso(heartbeat), health).__dict__)
+            workers.append(WorkerHealth(worker_id, status, _iso(heartbeat), health,
+                                        age, self.heartbeat_threshold_seconds).__dict__)
 
         started = next((e for e in events if e["event_type"] == "STARTED"), None)
         return {
@@ -173,14 +178,17 @@ class NativeStatusObserver:
 def project_queue(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     """Project eligibility/FIFO/counts from already-authorized DB rows."""
     records = [dict(row) for row in rows]
-    eligible, waiting = [], []
+    eligible, waiting, running, cancelling = [], [], [], []
     by_state: dict[str, int] = {}
-    terminal = {"succeeded", "completed", "failed", "cancelled", "canceled", "timed_out", "timeout"}
+    terminal = {"succeeded", "completed", "partial", "blocked", "uncertain", "failed", "cancelled", "canceled", "timed_out", "timeout"}
     eligible_states = {"accepted", "queued", "ready", "waiting"}
     for row in records:
         state = str(row.get("state", "queued"))
         by_state[state] = by_state.get(state, 0) + 1
         if state in terminal:
+            continue
+        if state in {"running", "cancelling"}:
+            (running if state == "running" else cancelling).append({"run_id": row.get("run_id")})
             continue
         reason = None
         deadline = _when(row.get("deadline_at"))
@@ -207,8 +215,9 @@ def project_queue(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
                                 _iso(r.get("accepted_at")) or "",
                                 str(r.get("run_id", ""))))
     ranked = [{"run_id": r.get("run_id"), "queue_rank": i + 1} for i, r in enumerate(eligible)]
-    return {"eligible": ranked, "waiting": waiting,
+    return {"eligible": ranked, "waiting": waiting, "running": running, "cancelling": cancelling,
             "counts": {"total": len(records), "eligible": len(eligible), "waiting": len(waiting),
+                       "running": len(running), "cancelling": len(cancelling),
                        "by_state": by_state}}
 
 

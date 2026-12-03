@@ -1104,6 +1104,8 @@ class PostgresAutonomyService:
                     raise GatewayError("dependency_failed","joined result is not a successful canonical TaskOutput")
                 conn.execute("INSERT INTO autonomy_turn_result_refs(run_id,turn,producer_run_id,digest,output_hash) VALUES(%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
                     (value.run_id,value.turn,producer,digest,result["output_hash"]))
+                conn.execute("INSERT INTO autonomy_dependencies(consumer_run_id,producer_run_id,result_hash,consumed_turn) VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING",
+                    (value.run_id,producer,digest,value.turn))
                 refs.append({"run_id":producer,"digest":digest,"task_id":result["task_id"],"persona":result["persona"],"output":typed_data})
                 evidence=[]
                 for entry in typed_data.get("evidence",[]):
@@ -1114,6 +1116,8 @@ class PostgresAutonomyService:
                     if not artifact: continue
                     conn.execute("INSERT INTO autonomy_turn_result_refs(run_id,turn,producer_run_id,digest,output_hash) VALUES(%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
                         (value.run_id,value.turn,producer,ref_digest,result["output_hash"]))
+                    conn.execute("INSERT INTO autonomy_dependencies(consumer_run_id,producer_run_id,result_hash,consumed_turn) VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING",
+                        (value.run_id,producer,ref_digest,value.turn))
                     body=bytes(artifact["body"]); total_artifact_bytes+=len(body)
                     if total_artifact_bytes>256_000: raise GatewayError("budget_exhausted","joined artifact context exceeds the bounded continuity limit")
                     try: content=body.decode("utf-8")
@@ -1720,15 +1724,28 @@ class PostgresAutonomyService:
                         "reason": native_reason},
             "workers": workers,
             "last_heartbeat_at": heartbeat,
+            "heartbeat_age_seconds": next((w.get("heartbeat_age_seconds") for w in workers if w.get("last_heartbeat_at") == heartbeat), None),
+            "heartbeat_threshold_seconds": next((w.get("heartbeat_threshold_seconds") for w in workers if w.get("last_heartbeat_at") == heartbeat), None),
             "health": health if native_id else "unknown",
             "queue_rank": None,
             "waiting_reason": None,
             "progress": None,
-            "dependencies": [],
+            "dependencies": self._dependency_projection(str(value["run_id"])),
         })
         # dispatch_seq is a ledger field and may be null; never infer it from
         # an SDK event ID.  The observer's STARTED ID is separately exposed.
         return result
+
+    def _dependency_projection(self, run_id: str) -> list[dict[str, Any]]:
+        """Expose verified immutable results consumed by an authorized run."""
+        with self.connect() as conn:
+            rows = conn.execute("""SELECT d.producer_run_id,d.result_hash,d.consumed_turn,
+                    producer.state,producer.failure
+                FROM autonomy_dependencies d JOIN autonomy_runs consumer ON consumer.run_id=d.consumer_run_id
+                JOIN autonomy_runs producer ON producer.run_id=d.producer_run_id
+                    AND producer.project_id=consumer.project_id
+                WHERE d.consumer_run_id=%s ORDER BY d.consumed_turn,d.producer_run_id,d.result_hash""", (run_id,)).fetchall()
+        return [{**self._row_dict(row), "producer_run_id": str(row["producer_run_id"])} for row in rows]
 
     def _queue_projection(self, project_id: str, current: dict[str, Any]) -> dict[str, Any]:
         queue = self._queue_snapshot(project_id)

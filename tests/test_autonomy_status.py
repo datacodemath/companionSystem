@@ -65,6 +65,7 @@ def test_queue_filters_waiting_reasons_fifo_and_counts_reconcile():
     assert [r["run_id"] for r in result["eligible"]] == ["early", "late"]
     assert {r["waiting_reason"] for r in result["waiting"]} == {"failed_prereq", "hostslot", "nativeworkerunknown"}
     assert result["counts"] == {"total": 6, "eligible": 2, "waiting": 3,
+                                 "running": 0, "cancelling": 0,
                                  "by_state": {"accepted": 2, "queued": 3, "succeeded": 1}}
 
 
@@ -87,3 +88,23 @@ def test_empty_workflow_events_use_exact_scoped_native_task_event_endpoint(monke
     details.tasks *= 9
     with pytest.raises(ValueError,match="bounded"):
         read_scoped_task_events(client,details)
+
+
+def test_terminal_history_and_running_are_disjoint_from_waiting_queue():
+    states = ['blocked', 'partial', 'uncertain', 'failed', 'succeeded', 'cancelled', 'running', 'cancelling', 'queued']
+    result = project_queue([{'run_id': state, 'state': state} for state in states])
+    assert result['waiting'] == []
+    assert result['eligible'] == [{'run_id': 'queued', 'queue_rank': 1}]
+    assert result['running'] == [{'run_id': 'running'}]
+    assert result['cancelling'] == [{'run_id': 'cancelling'}]
+    assert sum(result['counts'][key] for key in ['eligible', 'waiting', 'running', 'cancelling']) == 3
+    assert result['counts']['total'] == len(states)
+
+
+def test_observed_heartbeat_age_exposes_policy_and_retains_unknown():
+    now = datetime(2026, 12, 3, 10, 0, tzinfo=timezone.utc)
+    observed = NativeStatusObserver(_sdk(heartbeat=now - timedelta(seconds=31)), clock=lambda: now).observe('native-1')
+    assert observed['workers'][0]['heartbeat_age_seconds'] == 31
+    assert observed['workers'][0]['heartbeat_threshold_seconds'] == 30
+    unknown = NativeStatusObserver(_sdk(heartbeat=None), clock=lambda: now).observe('native-1')
+    assert unknown['workers'][0]['heartbeat_age_seconds'] is None
