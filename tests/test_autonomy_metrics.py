@@ -67,6 +67,8 @@ def test_receipt_monotonic_duration_normalization_and_missing_evidence():
         "source": "receipt monotonic duration_seconds"}
     assert receipt_duration_metric(None, provider_started=False) == {
         "value": None, "unavailable": True, "reason": "not_started"}
+    assert receipt_duration_metric(1.0, provider_started=False) == {
+        "value": None, "unavailable": True, "reason": "not_started"}
     assert receipt_duration_metric(None, provider_started=True) == {
         "value": None, "unavailable": True, "reason": "incomplete"}
     assert receipt_duration_metric(-1) == {

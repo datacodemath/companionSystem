@@ -16,9 +16,10 @@ REASONS = frozenset({"provider_omitted", "shared_window", "reset_crossed",
 
 def receipt_duration_metric(duration_seconds: Any, *, provider_started: bool | None = None) -> dict:
     """Normalize executor receipt monotonic duration to the public millisecond metric."""
+    if provider_started is False:
+        return {"value": None, "unavailable": True, "reason": "not_started"}
     if duration_seconds is None:
-        reason = "not_started" if provider_started is False else "incomplete"
-        return {"value": None, "unavailable": True, "reason": reason}
+        return {"value": None, "unavailable": True, "reason": "incomplete"}
     try:
         seconds = Decimal(str(duration_seconds))
     except (InvalidOperation, ValueError):
