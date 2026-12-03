@@ -24,6 +24,7 @@ MANDATORY_TOOLS = {"submit_task", "spawn_subtask", "get_run_status", "list_runs"
                    "get_result", "schedule_task", "get_metrics"}
 RESTART_UNITS = {"autonomy-q1-fixture-coordinator.service"}
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
 TERMINAL = {"succeeded", "partial", "blocked", "failed", "uncertain", "cancelled"}
 
 
@@ -32,6 +33,7 @@ class DropFirstSubmitAck(httpx.BaseTransport):
     def __init__(self, verify: str | bool):
         self.inner = httpx.HTTPTransport(verify=verify, trust_env=False)
         self.dropped = False
+        self.dropped_run_id = None
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         response = self.inner.handle_request(request)
@@ -43,9 +45,22 @@ class DropFirstSubmitAck(httpx.BaseTransport):
         except (ValueError, AttributeError):
             is_submit = False
         if is_submit and not self.dropped:
-            self.dropped = True
-            response.close()
-            raise httpx.ReadError("Q1 fixture deliberately discarded submit ACK", request=request)
+            try:
+                document = json.loads(body)
+                result = document.get("result", {})
+                ref = result.get("structuredContent", {})
+                arguments = packet["params"]["arguments"]
+                valid = (response.status_code == 200 and "error" not in document
+                    and not result.get("isError") and isinstance(ref.get("run_id"), str)
+                    and bool(ref["run_id"]) and ref.get("project_id") == arguments.get("project_id")
+                    and ref.get("task_id") == arguments.get("task", {}).get("task_id"))
+            except (ValueError, KeyError, TypeError, AttributeError):
+                valid = False
+            if valid:
+                self.dropped_run_id = ref["run_id"]
+                self.dropped = True
+                response.close()
+                raise httpx.ReadError("Q1 fixture deliberately discarded submit ACK", request=request)
         headers = response.headers
         status = response.status_code
         extensions = response.extensions
@@ -149,9 +164,11 @@ def _call_restart_hook(unit: str) -> None:
         raise RuntimeError("restart unit must be one of the fixed Q1 fixture services")
     # The only operation is a restart of a new, dedicated fixture unit. No
     # command path, arguments, or shell text is accepted from the environment.
-    completed = subprocess.run(["systemctl", "restart", unit], stdin=subprocess.DEVNULL,
+    completed = subprocess.run(["systemctl", "--user", "restart", unit], stdin=subprocess.DEVNULL,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                               timeout=30, check=False, env={"PATH": "/usr/bin:/bin"})
+                               timeout=65, check=False, env={"PATH": "/usr/bin:/bin",
+                                   "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}",
+                                   "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{os.getuid()}/bus"})
     if completed.returncode != 0:
         raise RuntimeError("fixed Q1 fixture worker restart hook failed")
 
@@ -190,7 +207,7 @@ def _wait_evicted_c(observer: httpx.Client, project_id: str, root_id: str,
                                  and a_result.get("turn") == 0)
                     b_waiting = (b_result.get("task_output", {}).get("status") == "partial"
                                  and b_result.get("turn") == 0)
-                    if native_match and a_state in active and b_state in active and c_running and a_waiting and b_waiting:
+                    if native_match and a_state == "waiting" and b_state == "waiting" and c_running and a_waiting and b_waiting:
                         return {"A_run_id": root_id, "B_run_id": child_b["run_id"],
                             "C_run_id": child_c["run_id"],
                             "A_native_run_id": root["native_run_id"],
@@ -316,11 +333,32 @@ def _submit_with_lost_ack(client: httpx.Client, project_id: str, persona: str,
         raise RuntimeError("first Q1 submit did not lose its deliberately discarded ACK")
     if not transport.dropped:
         raise RuntimeError("ACK-loss transport did not observe the root submission")
-    return _content(_tool(client, "submit_task", {"project_id": project_id, "persona": persona,
+    replay = _content(_tool(client, "submit_task", {"project_id": project_id, "persona": persona,
         "request_key": key, "task": task}))
+    if replay.get("run_id") != transport.dropped_run_id:
+        raise RuntimeError("replayed admission differs from the successfully discarded ACK")
+    return replay
 
 
-def _verify_tree(observer: httpx.Client, project_id: str, root_id: str) -> dict:
+def _project_run_ids(client: httpx.Client, project_id: str) -> set[str]:
+    seen=set();cursor=None
+    for _ in range(10):
+        arguments={"project_id":project_id,"limit":100}
+        if cursor:arguments["cursor"]=cursor
+        page=_content(_tool(client,"list_runs",arguments))
+        rows=page.get("items")
+        if not isinstance(rows,list):raise RuntimeError("invalid Q1 project snapshot")
+        for row in rows:
+            rid=row.get("run_id")
+            if not isinstance(rid,str) or not rid or rid in seen:
+                raise RuntimeError("duplicate or missing run in Q1 project snapshot")
+            seen.add(rid)
+        cursor=page.get("next_cursor")
+        if cursor is None:return seen
+    raise RuntimeError("Q1 project exceeds bounded snapshot limit")
+
+
+def _verify_tree(observer: httpx.Client, project_id: str, root_id: str, *, baseline_run_ids: set[str]) -> dict:
     listing = _content(_tool(observer, "list_runs", {"project_id": project_id,
         "root_run_id": root_id, "limit": 20}))
     rows = listing.get("items")
@@ -358,6 +396,8 @@ def _verify_tree(observer: httpx.Client, project_id: str, root_id: str) -> dict:
         raise RuntimeError("native Hatchet A→B→C parent bindings do not match logical lineage")
     if any(row.get("domain_state") != "succeeded" for row in rows):
         raise RuntimeError("one or more Q1 tree nodes did not finish successfully")
+    if _project_run_ids(observer, project_id) - baseline_run_ids != set(by_id):
+        raise RuntimeError("Q1 admission created an unexpected or duplicate root outside its tree")
     return {"root": root, "B": child_b, "C": child_c}
 
 
@@ -397,6 +437,9 @@ def _verify_receipts(observer: httpx.Client, project_id: str, nodes: dict[str, d
         if set(turns) != expected_turns[label] or len(turns) != len(set(turns)):
             raise RuntimeError(f"{label} has duplicate or missing executed-turn claims")
         per_run[label] = {turn: (receipt, digest) for turn, receipt, digest in parsed}
+        final_digest = per_run[label][max(per_run[label])][1]
+        if not HEX64.fullmatch(nodes[label].get("receipt_hash") or "") or nodes[label]["receipt_hash"] != final_digest:
+            raise RuntimeError(f"{label} status does not identify its verified final-turn receipt")
     intervals.sort(key=lambda item: item[0])
     if any(current[0] < prior[1] for prior, current in zip(intervals, intervals[1:])):
         raise RuntimeError("fixture provider subprocess intervals overlap")
@@ -432,6 +475,7 @@ def _unknown_disposition(observer: httpx.Client, project_id: str, operator: http
     key = "q1-unknown-" + str(uuid.uuid4())
     intent_path = Path(_env("AUTONOMY_Q1_EVIDENCE_FILE")).with_name(
         Path(_env("AUTONOMY_Q1_EVIDENCE_FILE")).name + ".unknown.json")
+    baseline_run_ids = _project_run_ids(observer, project_id)
     unknown_intent = {"schema": "q1-fixture-unknown-admission-v1", "project_id": project_id,
         "persona": persona, "request_key": key, "task": task,
         "state": "prepared", "run_id": None,
@@ -460,6 +504,11 @@ def _unknown_disposition(observer: httpx.Client, project_id: str, operator: http
     failure = status.get("failure") or {}
     if failure.get("code") != "native_failure_cleanup_unknown":
         raise RuntimeError("gateway did not report the unknown post-launch cleanup disposition")
+    replay = _content(_tool(operator,"submit_task",{"project_id":project_id,"persona":persona,"task":task,"request_key":key}))
+    if replay.get("run_id") != run_id or len(_metrics_for(observer,project_id,run_id)) != 1:
+        raise RuntimeError("unknown post-launch replay created another run or attempt")
+    if _project_run_ids(observer,project_id) - baseline_run_ids != {run_id}:
+        raise RuntimeError("unknown post-launch admission created an orphan or duplicate root")
     export_path = Path(_env("AUTONOMY_Q1_UNKNOWN_CLAIM_EXPORT_FILE"))
     _verify_claim_rows(export_path, project_id=project_id, root_id=run_id,
         expected={run_id: {0: ("launched", None)}})
@@ -509,6 +558,8 @@ def main() -> int:
         tools = _rpc(operator, "tools/list").get("tools", [])
         if not MANDATORY_TOOLS <= {tool.get("name") for tool in tools}:
             raise RuntimeError("isolated endpoint tools/list lacks a mandatory Q1 commissioning tool")
+        baseline_run_ids = _project_run_ids(operator, project_id)
+        journal["baseline_run_ids"] = sorted(baseline_run_ids)
         journal["state"] = "submitting"
         _atomic_json(evidence_path, journal)
         root_response = _submit_with_lost_ack(operator, project_id, persona, task, request_key)
@@ -536,7 +587,7 @@ def main() -> int:
                                        time.monotonic() + 150)
         _call_restart_hook(restart_unit)
         _wait_state(observer, root_id, {"succeeded"}, time.monotonic() + 180)
-        nodes = _verify_tree(observer, project_id, root_id)
+        nodes = _verify_tree(observer, project_id, root_id, baseline_run_ids=baseline_run_ids)
         receipt_proof = _verify_receipts(observer, project_id, nodes)
         root_result = _content(_tool(observer, "get_result", {"run_id": root_id}))
         if root_result.get("receipt_hash") != nodes["root"].get("receipt_hash"):
@@ -546,6 +597,9 @@ def main() -> int:
                 "persona": persona, "request_key": request_key, "task": task}))
             if replay.get("run_id") != root_id:
                 raise RuntimeError("completed same-key replay returned a different logical root")
+            replay_result = _content(_tool(observer, "get_result", {"run_id": root_id}))
+            if replay_result.get("receipt_hash") != root_result["receipt_hash"] or len(_metrics_for(observer, project_id, root_id)) != 2:
+                raise RuntimeError("completed replay changed receipt or executed another root turn")
             unknown = _unknown_disposition(observer, project_id, operator,
                 persona, repository, branch, revision)
 

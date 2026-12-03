@@ -21,7 +21,7 @@ class _ReplyTransport:
 
     def handle_request(self, request):
         self.calls += 1
-        return httpx.Response(200, content=b'{"jsonrpc":"2.0","result":{"ok":true}}',
+        return httpx.Response(200, content=b'{"jsonrpc":"2.0","result":{"structuredContent":{"run_id":"run-1","project_id":"project-1","task_id":"task-1"}}}',
                               request=request)
 
     def close(self):
@@ -35,7 +35,7 @@ def test_ack_loss_discards_first_completed_submit_response_then_allows_replay():
     request = httpx.Request("POST", "https://127.0.0.1/mcp", headers={
         "content-type": "application/json"}, content=json.dumps({
         "jsonrpc": "2.0", "id": "first", "method": "tools/call",
-        "params": {"name": "submit_task", "arguments": {"request_key": "stable"}},
+        "params": {"name": "submit_task", "arguments": {"request_key": "stable", "project_id":"project-1", "task":{"task_id":"task-1"}}},
     }).encode())
 
     with pytest.raises(httpx.ReadError, match="deliberately discarded"):
@@ -45,7 +45,8 @@ def test_ack_loss_discards_first_completed_submit_response_then_allows_replay():
     assert transport.dropped is True
     assert inner.calls == 2
     assert replay_response.status_code == 200
-    assert replay_response.json()["result"]["ok"] is True
+    assert transport.dropped_run_id == "run-1"
+    assert replay_response.json()["result"]["structuredContent"]["run_id"] == "run-1"
 
 
 def test_claim_export_requires_exact_isolated_root_and_one_row_per_turn(tmp_path):
@@ -76,3 +77,25 @@ def test_rpc_posts_exact_mcp_endpoint_without_directory_redirect():
     with httpx.Client(base_url='https://example.invalid/mcp',transport=httpx.MockTransport(respond)) as client:
         assert driver._rpc(client,'tools/list')=={'tools':[]}
     assert observed==['/mcp']
+
+
+def test_ack_loss_does_not_discard_failed_submission():
+    class FailureTransport(_ReplyTransport):
+        def handle_request(self,request):
+            return httpx.Response(200,json={'result':{'isError':True,'structuredContent':{'error':{'code':'forbidden'}}}},request=request)
+    transport=driver.DropFirstSubmitAck(True);transport.inner=FailureTransport()
+    request=httpx.Request('POST','https://example.invalid/mcp',json={'method':'tools/call','params':{'name':'submit_task','arguments':{'project_id':'p','task':{'task_id':'t'}}}})
+    response=transport.handle_request(request)
+    assert response.json()['result']['isError'] is True
+    assert transport.dropped is False and transport.dropped_run_id is None
+
+
+def test_restart_uses_only_user_manager_and_fixed_coordinator(monkeypatch):
+    observed=[]
+    def run(args,**kwargs):
+        observed.append((args,kwargs));return type('Result',(),{'returncode':0})()
+    monkeypatch.setattr(driver.subprocess,'run',run)
+    driver._call_restart_hook('autonomy-q1-fixture-coordinator.service')
+    assert observed[0][0]==['systemctl','--user','restart','autonomy-q1-fixture-coordinator.service']
+    assert observed[0][1]['timeout'] >= 60
+    with pytest.raises(RuntimeError):driver._call_restart_hook('task-system-worker.service')
