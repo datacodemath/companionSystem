@@ -1,22 +1,18 @@
 from datetime import datetime, timedelta, timezone
-from enum import Enum
 from types import SimpleNamespace
 
 import pytest
+from hatchet_sdk.clients.rest.models.v1_task_event_type import V1TaskEventType
 
 from profile_os.autonomy_status import NativeStatusObserver, project_queue
-
-
-class E(Enum):
-    STARTED = "STARTED"
-    QUEUED = "QUEUED"
 
 
 def _sdk(status="ACTIVE", heartbeat=None):
     event = SimpleNamespace(id=12, taskId="task", workerId="worker-1",
                             timestamp=datetime(2026, 12, 3, 10, 0, tzinfo=timezone.utc),
-                            eventType=E.STARTED, message="secret", errorMessage="secret")
+                            eventType=V1TaskEventType.STARTED, message="secret", errorMessage="secret")
     run = SimpleNamespace(status=SimpleNamespace(value="RUNNING"),
+                          metadata=SimpleNamespace(id="native-1"),
                           input={"input": {"run_id": "logical-1", "payload": "private"}, "parents": []})
     details = SimpleNamespace(run=run, taskEvents=[event])
     worker = SimpleNamespace(status=SimpleNamespace(value=status), lastHeartbeatAt=heartbeat)
@@ -37,20 +33,30 @@ def test_native_observation_is_event_ordered_and_redacts_payload_text():
 
 def test_worker_health_stale_offline_and_unknown():
     now = datetime(2026, 12, 3, 10, 0, tzinfo=timezone.utc)
-    assert NativeStatusObserver(_sdk(heartbeat=now - timedelta(seconds=31)), clock=lambda: now).observe("n")["workers"][0]["health"] == "stale"
-    assert NativeStatusObserver(_sdk("INACTIVE", now), clock=lambda: now).observe("n")["workers"][0]["health"] == "offline"
-    assert NativeStatusObserver(_sdk("ACTIVE", None), clock=lambda: now).observe("n")["workers"][0]["health"] == "unknown"
+    assert NativeStatusObserver(_sdk(heartbeat=now - timedelta(seconds=31)), clock=lambda: now).observe("native-1")["workers"][0]["health"] == "stale"
+    assert NativeStatusObserver(_sdk("INACTIVE", now), clock=lambda: now).observe("native-1")["workers"][0]["health"] == "offline"
+    assert NativeStatusObserver(_sdk("ACTIVE", None), clock=lambda: now).observe("native-1")["workers"][0]["health"] == "unknown"
+
+
+def test_unknown_status_and_corrupt_heartbeat_are_unknown():
+    now = datetime(2026, 12, 3, 10, 0, tzinfo=timezone.utc)
+    assert NativeStatusObserver(_sdk("PAUSED", now), clock=lambda: now).observe("native-1")["workers"][0]["health"] == "unknown"
+    assert NativeStatusObserver(_sdk("ACTIVE", "not-a-timestamp"), clock=lambda: now).observe("native-1")["workers"][0]["health"] == "unknown"
 
 
 def test_identity_mismatch_is_rejected():
     with pytest.raises(ValueError, match="identity mismatch"):
-        NativeStatusObserver(_sdk()).observe("n", logical_run_id="other")
+        NativeStatusObserver(_sdk()).observe("native-1", logical_run_id="other")
+    broken = _sdk()
+    broken.runs.get = lambda _: SimpleNamespace(run=SimpleNamespace(metadata=SimpleNamespace(id="native-1"), input={"input": {}}), taskEvents=[])
+    with pytest.raises(ValueError, match="binding unknown"):
+        NativeStatusObserver(broken).observe("native-1", logical_run_id="logical-1")
 
 
 def test_queue_filters_waiting_reasons_fifo_and_counts_reconcile():
     result = project_queue([
-        {"run_id": "late", "priority": 1, "created_at": "2026-01-02"},
-        {"run_id": "early", "priority": 1, "created_at": "2026-01-01"},
+        {"run_id": "late", "state": "accepted", "priority": 1, "accepted_at": "2026-01-02"},
+        {"run_id": "early", "state": "accepted", "priority": 1, "accepted_at": "2026-01-01"},
         {"run_id": "blocked", "prereq_satisfied": False},
         {"run_id": "host", "host_slot_available": False},
         {"run_id": "worker", "worker_id": "w", "worker_health": "unknown"},
@@ -58,4 +64,5 @@ def test_queue_filters_waiting_reasons_fifo_and_counts_reconcile():
     ])
     assert [r["run_id"] for r in result["eligible"]] == ["early", "late"]
     assert {r["waiting_reason"] for r in result["waiting"]} == {"failed_prereq", "hostslot", "nativeworkerunknown"}
-    assert result["counts"] == {"total": 6, "eligible": 2, "waiting": 3}
+    assert result["counts"] == {"total": 6, "eligible": 2, "waiting": 3,
+                                 "by_state": {"accepted": 2, "queued": 3, "succeeded": 1}}

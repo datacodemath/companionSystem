@@ -30,6 +30,19 @@ def _iso(value: Any) -> str | None:
     return str(value)
 
 
+def _when(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        result = value
+    elif isinstance(value, str):
+        try:
+            result = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    else:
+        return None
+    return result.replace(tzinfo=timezone.utc) if result.tzinfo is None else result.astimezone(timezone.utc)
+
+
 def _enum(value: Any) -> str | None:
     return getattr(value, "value", value) if value is not None else None
 
@@ -58,18 +71,25 @@ class NativeStatusObserver:
         run = _value(details, "run")
         if run is None:
             raise ValueError("Hatchet response did not contain a workflow run")
+        metadata = _value(run, "metadata")
+        observed_native_id = _value(metadata, "id")
+        if observed_native_id is None or str(observed_native_id) != str(native_run_id):
+            raise ValueError("native run identity mismatch")
 
         # Hatchet V1 wraps the submitted envelope as {input, parents, triggers}.
         wrapped = _value(run, "input", default={}) or {}
         inner = _value(wrapped, "input", default=wrapped) or {}
         if logical_run_id is not None:
-            found = _value(inner, "run_id", "logical_run_id", "root_run_id")
-            if found is not None and str(found) != str(logical_run_id):
+            found = _value(inner, "run_id", "logical_run_id")
+            if found is None:
+                raise ValueError("native/logical run binding unknown")
+            if str(found) != str(logical_run_id):
                 raise ValueError("native/logical run identity mismatch")
 
         events = []
         worker_ids: set[str] = set()
-        for event in (_value(details, "task_events", "taskEvents", default=[]) or []):
+        raw_events = list(_value(details, "task_events", "taskEvents", default=[]) or [])
+        for event in raw_events:
             worker_id = _value(event, "worker_id", "workerId")
             if worker_id:
                 worker_ids.add(str(worker_id))
@@ -82,8 +102,12 @@ class NativeStatusObserver:
             })
         events.sort(key=lambda e: (e["timestamp"] or "", e["id"] if e["id"] is not None else -1))
 
+        # A long run can contain thousands of historical worker IDs.  Worker
+        # health is bounded to the last eight event observations.
+        recent_worker_ids = {str(_value(event, "worker_id", "workerId"))
+                             for event in raw_events[-8:] if _value(event, "worker_id", "workerId")}
         workers = []
-        for worker_id in sorted(worker_ids):
+        for worker_id in sorted(recent_worker_ids):
             try:
                 worker = self.hatchet.workers.get(worker_id)
             except Exception:
@@ -93,16 +117,17 @@ class NativeStatusObserver:
             heartbeat = _value(worker, "last_heartbeat_at", "lastHeartbeatAt")
             if status is not None and str(status).upper() == "INACTIVE":
                 health = "offline"
+            elif str(status).upper() != "ACTIVE":
+                health = "unknown"
             elif heartbeat is None:
                 health = "unknown"
             else:
-                heartbeat_dt = heartbeat
-                if isinstance(heartbeat_dt, str):
-                    heartbeat_dt = datetime.fromisoformat(heartbeat_dt.replace("Z", "+00:00"))
-                if heartbeat_dt.tzinfo is None:
-                    heartbeat_dt = heartbeat_dt.replace(tzinfo=timezone.utc)
-                age = (self.clock() - heartbeat_dt.astimezone(timezone.utc)).total_seconds()
-                health = "stale" if age > self.heartbeat_threshold_seconds else "healthy"
+                heartbeat_dt = _when(heartbeat)
+                if heartbeat_dt is None:
+                    health = "unknown"
+                else:
+                    age = (self.clock() - heartbeat_dt).total_seconds()
+                    health = "stale" if age > self.heartbeat_threshold_seconds else "healthy"
             workers.append(WorkerHealth(worker_id, status, _iso(heartbeat), health).__dict__)
 
         started = next((e for e in events if e["event_type"] == "STARTED"), None)
@@ -121,26 +146,42 @@ def project_queue(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     """Project eligibility/FIFO/counts from already-authorized DB rows."""
     records = [dict(row) for row in rows]
     eligible, waiting = [], []
+    by_state: dict[str, int] = {}
+    terminal = {"succeeded", "completed", "failed", "cancelled", "canceled", "timed_out", "timeout"}
+    eligible_states = {"accepted", "queued", "ready", "waiting"}
     for row in records:
-        if row.get("state", "queued") not in {"queued", "waiting", "ready"}:
+        state = str(row.get("state", "queued"))
+        by_state[state] = by_state.get(state, 0) + 1
+        if state in terminal:
             continue
         reason = None
-        if row.get("prereq_satisfied") is False:
+        deadline = _when(row.get("deadline_at"))
+        now = _when(row.get("now")) or datetime.now(timezone.utc)
+        if row.get("admission_closed"):
+            reason = "admission_closed"
+        elif deadline is not None and deadline < now:
+            reason = "deadline"
+        elif row.get("prereq_satisfied") is False or row.get("prereq_state") == "failed":
             reason = "failed_prereq"
+        elif row.get("prereq_state") in {"pending", "waiting"}:
+            reason = "pending_prereq"
         elif row.get("children_pending"):
             reason = "children"
         elif row.get("host_slot_available") is False:
             reason = "hostslot"
         elif row.get("worker_id") and row.get("worker_health") in {"offline", "unknown", None}:
             reason = "nativeworkerunknown"
-        if reason:
-            waiting.append({"run_id": row.get("run_id"), "waiting_reason": reason})
+        if reason or state not in eligible_states:
+            waiting.append({"run_id": row.get("run_id"), "waiting_reason": reason or "unknown"})
         else:
             eligible.append(row)
-    eligible.sort(key=lambda r: (-int(r.get("priority", 0)), r.get("created_at", ""), str(r.get("run_id", ""))))
+    eligible.sort(key=lambda r: (-int(r.get("priority", 0)),
+                                _iso(r.get("accepted_at")) or "",
+                                str(r.get("run_id", ""))))
     ranked = [{"run_id": r.get("run_id"), "queue_rank": i + 1} for i, r in enumerate(eligible)]
     return {"eligible": ranked, "waiting": waiting,
-            "counts": {"total": len(records), "eligible": len(eligible), "waiting": len(waiting)}}
+            "counts": {"total": len(records), "eligible": len(eligible), "waiting": len(waiting),
+                       "by_state": by_state}}
 
 
 __all__ = ["NativeStatusObserver", "WorkerHealth", "project_queue"]
