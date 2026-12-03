@@ -70,11 +70,34 @@ def test_schedule_filters_private_template_and_native_delete_checks_binding():
                              idempotency_key="spoof")
 
 
-def test_cancel_ack_cannot_assert_descendant_cleanup():
+def test_cancel_ack_cannot_assert_descendant_cleanup(monkeypatch,tmp_path):
     api, calls, _ = adapter()
-    result = api.cancel_subtree(run_id=str(uuid4()), native_run_id="native-root", idempotency_key="c")
+    import grpc
+    from hatchet_sdk.contracts.v1 import workflows_pb2_grpc
+    native_run=str(uuid4()); ca=tmp_path/"hatchet-ca.pem"
+    ca.write_bytes(b"fixture CA")
+    calls=[]
+    class Stub:
+        def __init__(self,channel): calls.append(("stub",channel))
+        def CancelTasks(self,request,*,metadata,timeout):
+            calls.append(("cancel",list(request.external_ids),metadata,timeout))
+            return SimpleNamespace(cancelled_tasks=[native_run])
+    class Channel:
+        def close(self): calls.append(("closed",))
+    channel=Channel()
+    monkeypatch.setattr(grpc,"secure_channel",lambda target,credentials,options:(
+        calls.append(("channel",target,options)) or channel))
+    monkeypatch.setattr(workflows_pb2_grpc,"AdminServiceStub",Stub)
+    api.hatchet._client=SimpleNamespace(config=SimpleNamespace(token="fixture-scoped-token",
+        host_port="127.0.0.1:27077",tls_config=SimpleNamespace(strategy="tls",
+            root_ca_file=str(ca),server_name="127.0.0.1")))
+    cleanup=[]
+    api.cleanup_verifier=lambda run_id:cleanup.append(run_id) or False
+    result = api.cancel_subtree(run_id=str(uuid4()), native_run_id=native_run, idempotency_key="c")
     assert result == {"applied": True, "cleanup_proven": False}
-    assert calls == [("cancel", "native-root")]
+    assert calls[0]==("channel","127.0.0.1:27077",(("grpc.ssl_target_name_override","127.0.0.1"),))
+    assert calls[2]==("cancel",[native_run],(("authorization","Bearer fixture-scoped-token"),),12)
+    assert calls[-1]==("closed",) and cleanup
 
 
 def test_native_failure_reconciliation_requires_exact_logical_binding_and_hides_engine_diagnostic():

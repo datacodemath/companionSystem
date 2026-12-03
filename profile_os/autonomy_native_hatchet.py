@@ -7,6 +7,7 @@ here. Feature qualification is required before activating live admission.
 """
 from datetime import datetime, timedelta, timezone
 from importlib.metadata import version
+from pathlib import Path
 from typing import Any, Callable
 from uuid import UUID
 
@@ -185,7 +186,33 @@ class PinnedHatchetAdapter:
         UUID(run_id)
         if not native_run_id:
             return {"applied": False, "cleanup_proven": False}
-        self.hatchet.runs.cancel(native_run_id)
+        # Hatchet's REST proxy returned 500 for the authorized cancellation
+        # operation on this tenant. Use the generated SDK admin RPC with the
+        # same validated control token and CA settings already held by Hatchet.
+        try:
+            import grpc
+            from hatchet_sdk.contracts.v1 import workflows_pb2, workflows_pb2_grpc
+            config=self.hatchet._client.config
+            tls=config.tls_config
+            if (not config.token or config.host_port!="127.0.0.1:27077"
+                    or tls.strategy!="tls" or not tls.root_ca_file
+                    or tls.server_name!="127.0.0.1"):
+                raise GatewayError("unavailable","private Hatchet gRPC control binding is incomplete")
+            credentials=grpc.ssl_channel_credentials(root_certificates=Path(tls.root_ca_file).read_bytes())
+            channel=grpc.secure_channel(config.host_port,credentials,
+                options=(("grpc.ssl_target_name_override",tls.server_name),))
+            try:
+                stub=workflows_pb2_grpc.AdminServiceStub(channel)
+                response=stub.CancelTasks(workflows_pb2.CancelTasksRequest(external_ids=[native_run_id]),
+                    metadata=(("authorization","Bearer "+config.token),),timeout=12)
+                cancelled=list(response.cancelled_tasks)
+            finally:
+                channel.close()
+        except GatewayError:
+            raise
+        except Exception as exc:
+            raise GatewayError("indeterminate","native cancellation acknowledgement is unavailable") from exc
+        applied=cancelled==[native_run_id]
         # Cancellation ACK is not proof that descendants exited or lock freed.
-        clean = bool(self.cleanup_verifier(run_id)) if self.cleanup_verifier else False
-        return {"applied": True, "cleanup_proven": clean}
+        clean = bool(self.cleanup_verifier(run_id)) if applied and self.cleanup_verifier else False
+        return {"applied": applied, "cleanup_proven": clean}
