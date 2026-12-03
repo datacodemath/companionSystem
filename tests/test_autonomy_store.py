@@ -71,9 +71,10 @@ def service():
             "capability_id":"cap-1","turn_id":1} if (principal,parent,cap)==("owner","parent","valid") else None)
     svc.bootstrap(); svc.bootstrap()
     route={"default_model":"gpt-5.6-luna","default_reasoning_effort":"medium",
-           "allowed_routes":[{"model":"gpt-5.6-luna","reasoning_effort":"medium"}]}
+           "allowed_routes":[{"model":"gpt-5.6-luna","reasoning_effort":"medium"}],
+           "profile_modes":{"trace":"conversation","aster":"actor"}}
     svc.seed_project("garden","isolated","Write a scene",{"goal":"write"},route_policy=route)
-    svc.grant_project("owner","garden",["submit","spawn","read","metrics","checkpoint","schedule","cancel"],["trace","actor","editor"])
+    svc.grant_project("owner","garden",["submit","spawn","read","metrics","checkpoint","schedule","cancel"],["trace","actor","editor","aster"])
     try:
         yield svc, connect, schema
     finally:
@@ -268,22 +269,135 @@ def test_idempotent_admission_and_changed_payload_conflict(service):
         assert envelope["deadline_at"]==budget.isoformat()
 
 
+def test_status_read_reconciles_native_prestart_failure_and_stops_result_polling(service):
+    svc,connect,_=service
+    run=admit(svc)
+    with connect() as conn:
+        conn.execute("update autonomy_runs set native_run_id='native-failed' where run_id=%s",(run["run_id"],))
+    class Native:
+        def inspect_prestart_failure(self,**binding):
+            assert binding=={"logical_run_id":run["run_id"],"native_run_id":"native-failed"}
+            return {"state":"failed","failure":{"phase":"native_execution",
+                "code":"native_workflow_failed","detail":"The native workflow failed before a verified logical result was stored."}}
+    svc.native_adapter=Native()
+    status=svc.get_run_status("owner",run["run_id"])
+    assert status["state"]=="failed" and status["failure"]["code"]=="native_workflow_failed"
+    result=svc.get_result("owner",run["run_id"],None)
+    assert result=={"state":"failed","failure":status["failure"],"receipt_hash":None}
+
+
 def test_start_attempt_accepts_worker_route_object_as_canonical_text(service):
+    from fastapi import FastAPI
+    from types import SimpleNamespace
+    from profile_os.autonomy_worker_http import WorkerGrant,install_worker_routes
     svc,connect,_=service
     run=admit(svc)
     aid=str(uuid.uuid4())
     requested={"model":"gpt-5.6-luna","reasoning_effort":"medium"}
-    svc.start_attempt({"attempt_id":aid,"run_id":run["run_id"],"turn":0,"attempt_no":1,
+    attempt={"attempt_id":aid,"run_id":run["run_id"],"turn":0,"attempt_no":1,
         "observed_profile":"trace","profile_mode":"conversation","hydration_mode":"conversation",
         "sandbox_id":"worker-shaped-sandbox","requested_route":requested,
-        "effective_route":requested,"started_at":datetime.now(timezone.utc),
-        "cleanup_state":"prepared","provider_started":False})
+        "effective_route":requested,"started_at":datetime.now(timezone.utc).isoformat(),
+        "cleanup_state":"prepared","provider_started":False}
+    app=FastAPI()
+    install_worker_routes(app,service=svc,settings=SimpleNamespace(),
+        grants={("pilot","agent"):WorkerGrant("isolated","fixture-worker",frozenset({"garden"}),
+            frozenset({"start_attempt"}))},canonical_task_model=CanonicalTaskInput,
+        canonical_output_model=_MODULE.TaskOutput,
+        binding_matcher=lambda _settings,_token:SimpleNamespace(route="pilot",worker_id="agent"))
+    with TestClient(app) as client:
+        response=client.post("/autonomy-worker/start_attempt",headers={"Authorization":"Bearer fixture-only"},
+            json={"arguments":{"attempt":attempt}})
+    assert response.status_code==200,response.json()
     with connect() as conn:
         row=conn.execute("select requested_route,effective_route from autonomy_attempts where attempt_id=%s",(aid,)).fetchone()
     assert row=={"requested_route":"gpt-5.6-luna/medium","effective_route":"gpt-5.6-luna/medium"}
     with pytest.raises(GatewayError,match="worker route binding"):
         svc.start_attempt({"attempt_id":str(uuid.uuid4()),"run_id":run["run_id"],"turn":1,"attempt_no":1,
             "requested_route":{"model":"gpt-5.6-luna","reasoning_effort":"medium","provider":"forged"}})
+
+
+@pytest.mark.parametrize("provider_exit_code,expected_admission,expected_cleanup",
+    [(0,"complete","reaped"),(125,"unknown","cleanup_unverified")])
+def test_finish_provider_attempt_requires_pid_bound_supervisor_reap_proof(
+        service,provider_exit_code,expected_admission,expected_cleanup):
+    svc,connect,_=service
+    run=admit(svc)
+    with connect() as conn:
+        conn.execute("update autonomy_runs set state='running' where run_id=%s",(run["run_id"],))
+    aid=str(uuid.uuid4()); pid=4812; session="cleanup-proof-session"
+    route={"model":"gpt-5.6-luna","reasoning_effort":"medium"}
+    svc.start_attempt({"attempt_id":aid,"run_id":run["run_id"],"turn":0,"attempt_no":1,
+        "observed_profile":"trace","profile_mode":"conversation","hydration_mode":"conversation",
+        "sandbox_id":"cleanup-proof-sandbox","requested_route":route,
+        "started_at":datetime.now(timezone.utc),"cleanup_state":"prepared","provider_started":False})
+    svc.admit_provider_turn(run["run_id"],0,aid)
+    svc.authorize_provider_launch(aid)
+    svc.record_provider_pid(aid,pid,supervised=True)
+    svc.record_effective_route(aid,session_id=session,model=route["model"],
+        reasoning_effort=route["reasoning_effort"],proof={"runtime_routes":[route]})
+    receipt={"contract_version":"1.0","execution_id":str(uuid.uuid4()),"input_sha256":"a"*64,
+        "status":"completed","session_id":session,"result":"done","structured_result":None,
+        "task_outcome":"done","result_validation":{"status":"not_requested","schema_sha256":None,"errors":[]},
+        "result_is_partial":False,"error":None,
+        "execution_metadata":{"receipt_state":"terminal","receipt_persisted":True,
+            "provider_started":True,"provider_process_supervised":True,"provider_process_id":pid,
+            "provider_exit_code":provider_exit_code,"termination_confirmed":True},
+        "requested_session_id":session,"observed_session_id":session}
+    raw=json.dumps(receipt,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()
+    digest=hashlib.sha256(raw).hexdigest()
+    svc.finish_provider_attempt(aid,disposition="complete",receipt_hash=digest,
+        receipt_body_b64=base64.b64encode(raw).decode(),finished_at=datetime.now(timezone.utc),
+        cleanup_state="reaped",domain_status="done")
+    with connect() as conn:
+        attempt=conn.execute("select cleanup_state,cleanup_verified from autonomy_attempts where attempt_id=%s",(aid,)).fetchone()
+        admission=conn.execute("select state from autonomy_turn_admissions where attempt_id=%s",(aid,)).fetchone()
+    assert attempt["cleanup_state"]==expected_cleanup
+    assert attempt["cleanup_verified"]==(expected_cleanup=="reaped")
+    assert admission["state"]==expected_admission
+    with connect() as conn:
+        conn.execute("update autonomy_runs set state='cancelling',admission_closed=true where run_id=%s",(run["run_id"],))
+    assert svc.verify_subtree_cleanup(run["run_id"])==(expected_cleanup=="reaped")
+    stored=svc.get_result("owner",run["run_id"],digest)
+    assert base64.b64decode(stored["body_b64"])==raw and stored["attempt_id"]==aid
+
+
+def test_verified_prestart_failure_can_commit_only_a_blocked_turn(service):
+    from types import SimpleNamespace
+    svc,connect,_=service
+    live=PostgresAutonomyService(connect,canonical_task_model=CanonicalTaskInput,
+        canonical_output_model=_MODULE.TaskOutput,fixture_receipts_allowed=False)
+    run=admit(svc)
+    with connect() as conn:
+        conn.execute("update autonomy_runs set state='running' where run_id=%s",(run["run_id"],))
+    aid=str(uuid.uuid4())
+    live.start_attempt({"attempt_id":aid,"run_id":run["run_id"],"turn":0,"attempt_no":1,
+        "observed_profile":"trace","profile_mode":"conversation","hydration_mode":"conversation",
+        "sandbox_id":"prestart-sandbox","requested_route":{"model":"gpt-5.6-luna","reasoning_effort":"medium"},
+        "cleanup_state":"prepared","provider_started":False})
+    live.admit_provider_turn(run["run_id"],0,aid)
+    live.authorize_provider_launch(aid)
+    receipt={"contract_version":"1.0","execution_id":str(uuid.uuid4()),"input_sha256":"a"*64,
+        "status":"blocked","session_id":None,"result":"Provider setup was blocked before launch.",
+        "structured_result":None,"task_outcome":"blocked","result_validation":{"status":"not_requested","schema_sha256":None,"errors":[]},
+        "result_is_partial":False,"error":None,
+        "execution_metadata":{"receipt_state":"terminal","receipt_persisted":True,"provider_started":False},
+        "requested_session_id":None,"observed_session_id":None}
+    raw=json.dumps(receipt,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()
+    digest=hashlib.sha256(raw).hexdigest()
+    live.finish_provider_attempt(aid,disposition="not_started_failed",receipt_hash=digest,
+        receipt_body_b64=base64.b64encode(raw).decode(),finished_at=datetime.now(timezone.utc),
+        cleanup_state="clean",domain_status="blocked",failure_code="provider_preflight_blocked")
+    with connect() as conn:
+        task=CanonicalTaskInput.model_validate_json(json.dumps(
+            conn.execute("select canonical_input from autonomy_tasks where task_id=%s",(run["task_id"],)).fetchone()["canonical_input"]))
+    output={"task_id":task.task_id,"status":"blocked","summary":"Provider setup was blocked before launch.",
+        "blocker":"The approved provider setup was unavailable before a process started."}
+    envelope=SimpleNamespace(run_id=run["run_id"],root_run_id=run["run_id"],project_id="garden",
+        task_id=task.task_id,depth=0,turn=0)
+    assert live.commit_turn(envelope,task,output,digest)==[]
+    stored=live.get_result("owner",run["run_id"],None)
+    assert stored["task_output"]["status"]=="blocked" and stored["receipt_hash"]==digest
 
 
 
@@ -448,7 +562,7 @@ def test_turn_context_uses_admin_role_mode_and_hides_private_ancestor_checkpoint
     svc,connect,_=service
     with connect() as conn:
         conn.execute("update autonomy_projects set route_policy=route_policy || %s::jsonb where project_id='garden'",
-            (json.dumps({"profile_modes":{"trace":"conversation","actor":"actor"}}),))
+            (json.dumps({"profile_modes":{"trace":"conversation","aster":"actor"}}),))
     root=admit(svc)
     with connect() as conn:
         deadline=conn.execute("select deadline_at from autonomy_root_budgets where root_run_id=%s",(root["run_id"],)).fetchone()["deadline_at"].isoformat()
@@ -456,18 +570,23 @@ def test_turn_context_uses_admin_role_mode_and_hides_private_ancestor_checkpoint
         "root_run_id":root["run_id"],"deadline_at":deadline,"depth":0,"turn":0,"result_refs":[],"profile_mode":"editor"}
     context=svc.load_turn_context(envelope)
     assert context["profile_mode"]=="conversation"  # task's trusted profile is trace
+    roster=context["authorized_packet"]["available_personas"]
+    assert {item["profile_id"] for item in roster}=={"trace","aster"}
+    assert {item["profile_mode"] for item in roster}=={"conversation","actor"}
+    assert all(item["display_name"] and item["lane"] for item in roster)
     with pytest.raises(GatewayError,match="differs from the accepted root deadline"):
         svc.load_turn_context({**envelope,"deadline_at":"2027-01-01T00:00:00Z"})
     # Actor profiles use the privileged project policy, not the caller-supplied
     # profile_mode field, and do not inherit project checkpoints.
     with connect() as conn:
-        conn.execute("update autonomy_tasks set persona='actor' where task_id=%s",(root["task_id"],))
+        conn.execute("update autonomy_tasks set persona='aster' where task_id=%s",(root["task_id"],))
     actor_context=svc.load_turn_context(envelope)
     assert actor_context["profile_mode"]=="actor"
     assert actor_context["canonical_task_hydration_mode"] in {"conversation","workbench"}
     rendered=actor_context["authorized_packet"]
     assert rendered["project_checkpoint"] is None and rendered["previous_partial_turn"] is None
     assert rendered["joined_results"]==[]
+    assert "available_personas" not in rendered
 
 
 def test_broker_result_read_requires_exact_reference_digest_for_this_turn(service):

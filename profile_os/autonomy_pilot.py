@@ -7,7 +7,6 @@ explicit schema command; the HTTP process reads through the app role.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -23,11 +22,11 @@ from .autonomy_native_hatchet import PinnedHatchetAdapter, SCHEDULE_ENTRY_WORKFL
 from .autonomy_runtime import create_isolated_gateway_app
 from .autonomy_store import PostgresAutonomyService
 from .autonomy_worker_http import WorkerGrant
+from .autonomy_catalog import PUBLIC_CATALOG_SHA256, load_public_companion_catalog
 
 
 COORDINATOR_WORKFLOW_NAME = "autonomy-coordinator-v1"
 PILOT_PORT = 30889
-PUBLIC_CATALOG_SHA256="e15bb2cf1f755b64b67d18cc6fd554576e20bf797c4234b4cedbf1a48ed6f607"
 AT_TRACE_PROJECT_NAME="autonomy_at_trace_v1"
 AT_TRACE_PROJECT_PURPOSE=("Exclusive isolated AT-TRACE acceptance project. Trace retains all creative choices; do not pre-expand roles or stages.")
 AT_TRACE_OBJECTIVE={"brief":"Complete one new short two-voice audio-scene commission under the Autonomy V1 acceptance contract.",
@@ -37,17 +36,10 @@ AT_TRACE_OBJECTIVE={"brief":"Complete one new short two-voice audio-scene commis
 
 def bootstrap_canonical_project(project_registry:Any,catalog_path:str|Path)->dict[str,Any]:
     """Create/read the exclusive isolated project through canonical Projects APIs."""
-    catalog_file=Path(catalog_path).resolve(strict=True)
-    body=catalog_file.read_bytes()
-    if hashlib.sha256(body).hexdigest()!=PUBLIC_CATALOG_SHA256:
-        raise RuntimeError("public Companion identity catalog digest changed")
-    catalog=json.loads(body)
-    if catalog.get("source")!="Companions MCP discover_companions" or catalog.get("retrieved_at")!="2026-12-02":
-        raise RuntimeError("Companion identity catalog source or retrieval date is not approved")
+    try: catalog=load_public_companion_catalog(catalog_path)
+    except (OSError,ValueError,json.JSONDecodeError) as exc:
+        raise RuntimeError("public Companion identity catalog is not approved") from exc
     items=catalog.get("items")
-    required_keys={"id","display_name","signature","lane"}
-    if not isinstance(items,list) or len(items)!=21 or any(not isinstance(item,dict) or set(item)!=required_keys for item in items):
-        raise RuntimeError("public identity catalog has an unexpected shape or membership")
     identities={item["id"]:item for item in items}
     if len(identities)!=21 or "trace" not in identities or {"system_notifier","tool_probe"}&set(identities):
         raise RuntimeError("public catalog has duplicate, missing, or non-companion identities")
@@ -252,7 +244,8 @@ def build_isolated_pilot(*, service: PostgresAutonomyService, hatchet: Any,
     """Construct the isolated app using one service for all three HTTP surfaces."""
     coordinator=hatchet.workflow(name=COORDINATOR_WORKFLOW_NAME,input_validator=CoordinatorInput)
     native=PinnedHatchetAdapter(hatchet,coordinator,CoordinatorInput,
-        schedule_entry_name=SCHEDULE_ENTRY_WORKFLOW)
+        schedule_entry_name=SCHEDULE_ENTRY_WORKFLOW,
+        cleanup_verifier=service.verify_subtree_cleanup)
     service.native_adapter=native
     app=create_isolated_gateway_app(service=service,canonical_task_model=canonical_task_model,
         canonical_output_model=canonical_output_model,settings=settings,worker_grants=worker_grants,

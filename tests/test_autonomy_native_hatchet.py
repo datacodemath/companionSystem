@@ -77,6 +77,24 @@ def test_cancel_ack_cannot_assert_descendant_cleanup():
     assert calls == [("cancel", "native-root")]
 
 
+def test_native_failure_reconciliation_requires_exact_logical_binding_and_hides_engine_diagnostic():
+    logical=str(uuid4()); native_id="native-failed"
+    native=SimpleNamespace(metadata=SimpleNamespace(id=native_id),
+        input={"run_id":logical,"root_run_id":logical},status=SimpleNamespace(value="FAILED"),
+        started_at=None,finished_at=None,error_message="sensitive engine diagnostic")
+    class Runs:
+        def get(self,run_id): return SimpleNamespace(run=native)
+    api,_,_=adapter(); api.hatchet.runs=Runs()
+    failure=api.inspect_prestart_failure(logical_run_id=logical,native_run_id=native_id)
+    assert failure["state"]=="failed"
+    assert failure["failure"]=={"phase":"native_execution","code":"native_workflow_failed",
+        "detail":"The native workflow failed before a verified logical result was stored."}
+    assert "sensitive engine diagnostic" not in repr(failure)
+    native.input={"run_id":str(uuid4()),"root_run_id":str(uuid4())}
+    with pytest.raises(GatewayError,match="stored logical root binding"):
+        api.inspect_prestart_failure(logical_run_id=logical,native_run_id=native_id)
+
+
 def test_schedule_entry_uses_only_exact_native_fire_record():
     schedule=str(uuid4()); native_run="native-scheduled-run"
     additional={"autonomy_schedule_id":schedule,"autonomy_command_id":"create-command"}

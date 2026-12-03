@@ -117,6 +117,27 @@ class PinnedHatchetAdapter:
             raise GatewayError("indeterminate", "engine did not return native run identity")
         return {"native_run_id": str(native_id)}
 
+    def inspect_prestart_failure(self, *, logical_run_id: str, native_run_id: str) -> dict[str, Any] | None:
+        """Return sanitized terminal failure only for an exact, pre-attempt root binding."""
+        UUID(logical_run_id)
+        if not native_run_id:
+            return None
+        details=self.hatchet.runs.get(native_run_id)
+        native=getattr(details,"run",None)
+        meta=getattr(native,"metadata",None)
+        if (native is None or getattr(meta,"id",None)!=native_run_id
+                or not isinstance(getattr(native,"input",None),dict)
+                or native.input.get("run_id")!=logical_run_id
+                or native.input.get("root_run_id")!=logical_run_id):
+            raise GatewayError("conflict","native run does not match the stored logical root binding")
+        status=getattr(getattr(native,"status",None),"value",getattr(native,"status",None))
+        if status!="FAILED":
+            return None
+        return {"state":"failed","started_at":getattr(native,"started_at",None),
+            "finished_at":getattr(native,"finished_at",None),
+            "failure":{"phase":"native_execution","code":"native_workflow_failed",
+                "detail":"The native workflow failed before a verified logical result was stored."}}
+
     def create_schedule(self, *, schedule_id: str, payload: dict, idempotency_key: str) -> dict:
         UUID(schedule_id)
         when = payload.get("when")

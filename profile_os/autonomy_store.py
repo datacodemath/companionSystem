@@ -18,6 +18,7 @@ import uuid
 from datetime import datetime, timezone, timedelta
 from typing import Any, Callable
 
+from .autonomy_catalog import load_public_companion_catalog
 from .autonomy_mcp import GatewayError, TaskInput
 
 
@@ -127,8 +128,15 @@ CREATE TABLE IF NOT EXISTS autonomy_attempts (
  domain_status text, failure_code text, failure_detail text, receipt_hash char(64),
  provider_started boolean NOT NULL DEFAULT false, provider_kind text,
  effective_route_verified boolean NOT NULL DEFAULT false, profile_mode text, hydration_proof jsonb,
+ cleanup_verified boolean NOT NULL DEFAULT false, cleanup_proof jsonb,
  provider_pid integer,
  UNIQUE(run_id,turn,attempt_no)
+);
+CREATE TABLE IF NOT EXISTS autonomy_attempt_receipts (
+ attempt_id uuid PRIMARY KEY REFERENCES autonomy_attempts(attempt_id),
+ run_id uuid NOT NULL REFERENCES autonomy_runs(run_id), receipt_hash char(64) NOT NULL,
+ body bytea NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
+ CHECK(octet_length(body) <= 2000000)
 );
 CREATE TABLE IF NOT EXISTS autonomy_usage (
  invocation_id text PRIMARY KEY, attempt_id uuid NOT NULL REFERENCES autonomy_attempts(attempt_id),
@@ -174,6 +182,8 @@ ALTER TABLE autonomy_attempts ADD COLUMN IF NOT EXISTS profile_mode text;
 ALTER TABLE autonomy_attempts ADD COLUMN IF NOT EXISTS hydration_proof jsonb;
 ALTER TABLE autonomy_attempts ADD COLUMN IF NOT EXISTS provider_pid integer;
 ALTER TABLE autonomy_attempts ADD COLUMN IF NOT EXISTS canonical_hydration_mode text;
+ALTER TABLE autonomy_attempts ADD COLUMN IF NOT EXISTS cleanup_verified boolean NOT NULL DEFAULT false;
+ALTER TABLE autonomy_attempts ADD COLUMN IF NOT EXISTS cleanup_proof jsonb;
 CREATE TABLE IF NOT EXISTS autonomy_closeouts (
  run_id uuid NOT NULL REFERENCES autonomy_runs(run_id), profile_id text NOT NULL,
  closeout_id text NOT NULL UNIQUE, receipt jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
@@ -1134,6 +1144,23 @@ class PostgresAutonomyService:
                 try: packet=json.loads(item.split("\n",1)[1])
                 except (ValueError,IndexError):
                     raise GatewayError("unavailable","trusted turn packet could not be rendered")
+        if profile_mode in {"conversation","workbench"}:
+            try: catalog=load_public_companion_catalog()
+            except (OSError,ValueError,json.JSONDecodeError) as exc:
+                raise GatewayError("unavailable","approved public Companion catalog is unavailable") from exc
+            identities={item["id"]:item for item in catalog["items"]}
+            profile_modes=policy.get("profile_modes")
+            if not isinstance(profile_modes,dict) or not profile_modes:
+                raise GatewayError("forbidden","project policy has no approved persona roster")
+            available=[]
+            for profile in sorted(profile_modes):
+                mode=profile_modes[profile]
+                identity=identities.get(profile)
+                if mode not in {"actor","editor","conversation","workbench"} or identity is None:
+                    raise GatewayError("forbidden","project policy contains a non-catalog persona")
+                available.append({"profile_id":profile,"display_name":identity["display_name"],
+                    "lane":identity["lane"],"profile_mode":mode})
+            packet["available_personas"]=available
         return {"admitted":admitted,"task":task.model_dump(mode="json"),"persona":profile_id,
             "profile_id":profile_id,"profile_mode":profile_mode,
             "hydration_mode":profile_mode,"canonical_task_hydration_mode":task.hydration_mode,
@@ -1182,6 +1209,31 @@ class PostgresAutonomyService:
             root_closed=root_row["admission_closed"] if isinstance(root_row,dict) else root_row[0]
             if closed or root_closed:
                 raise GatewayError("conflict","turn admission was closed before checkpoint commit")
+            if not self.fixture_receipts_allowed:
+                attempt=conn.execute("""SELECT a.attempt_id,a.provider_started,a.effective_route_verified,
+                        a.cleanup_state,a.cleanup_verified,a.cleanup_proof,a.receipt_hash,admission.state AS admission_state
+                    FROM autonomy_attempts a LEFT JOIN autonomy_turn_admissions admission
+                        ON admission.attempt_id=a.attempt_id
+                    WHERE a.run_id=%s AND a.turn=%s
+                    ORDER BY a.attempt_no DESC LIMIT 1 FOR UPDATE OF a""",
+                    (value.run_id,value.turn)).fetchone()
+                started_clean=(attempt and attempt["provider_started"] and attempt["effective_route_verified"]
+                        and attempt["cleanup_state"]=="reaped" and attempt["cleanup_verified"]
+                        and attempt["admission_state"]=="complete" and attempt["receipt_hash"]==receipt_ref)
+                proof=attempt["cleanup_proof"] if attempt else None
+                if isinstance(proof,str):
+                    try: proof=json.loads(proof)
+                    except ValueError: proof=None
+                prestart_blocked=(attempt and not attempt["provider_started"]
+                    and not attempt["effective_route_verified"] and attempt["cleanup_state"]=="clean"
+                    and attempt["cleanup_verified"] and attempt["admission_state"]=="not_started_failed"
+                    and attempt["receipt_hash"]==receipt_ref and isinstance(proof,dict)
+                    and proof.get("provider_started") is False and proof.get("provider_pid") is None
+                    and proof.get("terminal_status") in {"blocked","failed"}
+                    and output.status.value in {"blocked","failed"}
+                    and not output.evidence and not (output.subtasks or []))
+                if not (started_clean or prestart_blocked):
+                    raise GatewayError("indeterminate","turn commit requires this attempt's verified terminal receipt and process cleanup")
             previous=conn.execute("SELECT output_hash,receipt_ref,children FROM autonomy_turns WHERE run_id=%s AND turn=%s FOR UPDATE",(value.run_id,value.turn)).fetchone()
             if previous:
                 old=(previous["output_hash"],previous["receipt_ref"],previous["children"]) if isinstance(previous,dict) else previous
@@ -1264,6 +1316,21 @@ class PostgresAutonomyService:
                 names = [c.name for c in conn.execute("SELECT * FROM autonomy_runs LIMIT 0").description]
                 d = dict(zip(names, row))
         self.authorize(principal_id, d["project_id"], "read")
+        native_id=d.get("native_run_id")
+        inspect_failure=getattr(self.native_adapter,"inspect_prestart_failure",None)
+        if native_id and d["state"] in {"accepted","queued","uncertain"} and d.get("failure") is None and inspect_failure:
+            with self.connect() as conn:
+                attempt=conn.execute("SELECT 1 FROM autonomy_attempts WHERE run_id=%s LIMIT 1",(run_id,)).fetchone()
+            if not attempt:
+                try:
+                    native=inspect_failure(logical_run_id=run_id,native_run_id=str(native_id))
+                except Exception:
+                    native=None
+                if native and native.get("state")=="failed":
+                    self.record_native_status(run_id,str(native_id),"failed",
+                        started_at=native.get("started_at"),finished_at=native.get("finished_at"),
+                        failure=native.get("failure"))
+                    return self.get_run_status(principal_id,run_id)
         return {k: (str(v) if k.endswith("_id") and v is not None else v) for k,v in d.items()}
 
     def list_runs(self, principal_id: str, **filters: Any) -> dict:
@@ -1296,10 +1363,10 @@ class PostgresAutonomyService:
                 self.assert_broker_run(principal_id,session_id,run_id,result=True,digest=digest,
                     broker_run_id=broker_run_id,broker_turn_id=broker_turn_id,capability_id=capability_id)
         with self.connect() as conn:
-            row = conn.execute("SELECT project_id,state FROM autonomy_runs WHERE run_id=%s", (run_id,)).fetchone()
+            row = conn.execute("SELECT project_id,state,failure,receipt_hash FROM autonomy_runs WHERE run_id=%s", (run_id,)).fetchone()
             if not row:
                 raise GatewayError("not_found", "run not found")
-            project_id, state = (row["project_id"], row["state"]) if isinstance(row, dict) else row
+            project_id, state, run_failure, run_receipt_hash = (row["project_id"],row["state"],row["failure"],row["receipt_hash"]) if isinstance(row, dict) else row
             self.authorize(principal_id, project_id, "read")
             if digest:
                 artifact = conn.execute("SELECT media_type,body FROM autonomy_artifacts WHERE project_id=%s AND digest=%s AND run_id=%s", (project_id,digest,run_id)).fetchone()
@@ -1309,7 +1376,17 @@ class PostgresAutonomyService:
                         self._record_broker_artifact_read(broker,digest,run_id)
                     return {"digest": digest, "body_b64": base64.b64encode(body).decode(), "media_type": media}
                 turn=conn.execute("SELECT task_output,receipt_ref,turn FROM autonomy_turns WHERE run_id=%s AND receipt_ref=%s ORDER BY turn DESC LIMIT 1",(run_id,digest)).fetchone()
-                if not turn: raise GatewayError("not_found", "receipt or artifact digest not found")
+                if not turn:
+                    receipt=conn.execute("SELECT attempt_id,body FROM autonomy_attempt_receipts WHERE run_id=%s AND receipt_hash=%s",
+                        (run_id,digest)).fetchone()
+                    if not receipt: raise GatewayError("not_found", "receipt or artifact digest not found")
+                    body=receipt["body"] if isinstance(receipt,dict) else receipt[1]
+                    attempt_id=receipt["attempt_id"] if isinstance(receipt,dict) else receipt[0]
+                    raw=bytes(body)
+                    if hashlib.sha256(raw).hexdigest()!=digest:
+                        raise GatewayError("unavailable","stored attempt receipt failed its digest check")
+                    return {"digest":digest,"attempt_id":str(attempt_id),"receipt_hash":digest,
+                        "body_b64":base64.b64encode(raw).decode(),"media_type":"application/json"}
                 value=self._row_dict(turn); output=value["task_output"] if isinstance(value["task_output"],dict) else json.loads(value["task_output"])
                 return {"digest":digest,"task_output":output,"receipt_hash":value["receipt_ref"],"turn":value["turn"]}
             result = conn.execute("SELECT task_output,receipt_hash,receipt FROM autonomy_results WHERE run_id=%s", (run_id,)).fetchone()
@@ -1320,6 +1397,9 @@ class PostgresAutonomyService:
         if turn:
             value=self._row_dict(turn); output=value["task_output"] if isinstance(value["task_output"],dict) else json.loads(value["task_output"])
             return {"task_output":output,"artifacts":self._artifacts(run_id),"evidence":self._artifact_evidence(run_id),"receipt_hash":value["receipt_ref"],"turn":value["turn"]}
+        if state in {"failed","blocked","uncertain"}:
+            failure=run_failure if isinstance(run_failure,dict) or run_failure is None else json.loads(run_failure)
+            return {"state":state,"failure":failure,"receipt_hash":str(run_receipt_hash) if run_receipt_hash else None}
         if state=="cancelled":
             raise GatewayError("indeterminate","cancelled run is missing its verified cleanup result")
         return {"state": state, "retry_after_ms": 5000}
@@ -1593,6 +1673,69 @@ class PostgresAutonomyService:
                 "deadline_at":row["deadline_at"].isoformat(),
                 "remaining_seconds":max(0,row["remaining_seconds"])}
 
+    def verify_subtree_cleanup(self,run_id:str)->bool:
+        """Prove all known provider processes in a closed logical subtree are reaped."""
+        with self.connect() as conn:
+            conn.execute("SET LOCAL statement_timeout = '2s'")
+            root=conn.execute("SELECT run_id,state,admission_closed,root_run_id FROM autonomy_runs WHERE run_id=%s",(run_id,)).fetchone()
+            if not root or str(root["run_id"])!=str(root["root_run_id"]) or not root["admission_closed"]:
+                return False
+            if root["state"] not in {"cancelling","cancelled"}:
+                return False
+            open_run=conn.execute("""WITH RECURSIVE tree(run_id) AS (
+                    SELECT %s::uuid UNION ALL SELECT child.run_id FROM autonomy_runs child
+                    JOIN tree parent ON child.parent_run_id=parent.run_id)
+                SELECT 1 FROM autonomy_runs run JOIN tree USING(run_id)
+                WHERE run.admission_closed=false LIMIT 1""",(run_id,)).fetchone()
+            if open_run: return False
+            live_capability=conn.execute("""WITH RECURSIVE tree(run_id) AS (
+                    SELECT %s::uuid UNION ALL SELECT child.run_id FROM autonomy_runs child
+                    JOIN tree parent ON child.parent_run_id=parent.run_id)
+                SELECT 1 FROM autonomy_turn_capabilities cap JOIN tree USING(run_id)
+                WHERE cap.committed_at IS NULL LIMIT 1""",(run_id,)).fetchone()
+            if live_capability: return False
+            attempts=conn.execute("""WITH RECURSIVE tree(run_id) AS (
+                    SELECT %s::uuid UNION ALL SELECT child.run_id FROM autonomy_runs child
+                    JOIN tree parent ON child.parent_run_id=parent.run_id)
+                SELECT attempt.provider_started,attempt.provider_pid,attempt.cleanup_state,
+                    attempt.cleanup_verified,attempt.cleanup_proof,attempt.receipt_hash,
+                    admission.state AS admission_state,admission.provider_observed
+                FROM autonomy_attempts attempt JOIN tree USING(run_id)
+                LEFT JOIN autonomy_turn_admissions admission ON admission.attempt_id=attempt.attempt_id""",(run_id,)).fetchall()
+            for attempt in attempts:
+                state=attempt["admission_state"]
+                if attempt["provider_started"]:
+                    proof=attempt["cleanup_proof"]
+                    if isinstance(proof,str):
+                        try: proof=json.loads(proof)
+                        except ValueError: return False
+                    if (state!="complete" or not attempt["provider_observed"]
+                            or attempt["cleanup_state"]!="reaped" or not attempt["cleanup_verified"]
+                            or type(attempt["provider_pid"]) is not int or attempt["provider_pid"]<=0
+                            or not isinstance(proof,dict)
+                            or proof.get("provider_pid")!=attempt["provider_pid"]
+                            or proof.get("receipt_hash")!=attempt["receipt_hash"]
+                            or proof.get("provider_process_supervised") is not True):
+                        return False
+                else:
+                    if attempt["provider_pid"] is not None or state in {"launched","unknown"}:
+                        return False
+                    if state=="not_started_failed":
+                        proof=attempt["cleanup_proof"]
+                        if isinstance(proof,str):
+                            try: proof=json.loads(proof)
+                            except ValueError: return False
+                        if (attempt["provider_observed"] or not attempt["cleanup_verified"]
+                                or attempt["cleanup_state"]!="clean" or not isinstance(proof,dict)
+                                or proof.get("provider_started") is not False
+                                or proof.get("receipt_hash")!=attempt["receipt_hash"]):
+                            return False
+                    elif state not in {None,"admitted"}:
+                        return False
+                    elif state=="admitted" and attempt["provider_observed"]:
+                        return False
+        return True
+
     def admit_provider_turn(self,run_id:str,turn:int,attempt_id:str)->dict[str,Any]:
         """Atomically claim a root-budgeted turn before provider preparation."""
         from .autonomy_budgets import RootBudgetGuard
@@ -1675,6 +1818,7 @@ class PostgresAutonomyService:
         terminal_verified=False
         verified_not_started=False
         receipt=None
+        raw=None
         if receipt_body_b64 is not None:
             try: raw=base64.b64decode(receipt_body_b64,validate=True)
             except Exception as exc: raise GatewayError("invalid_input","canonical receipt body is not valid base64") from exc
@@ -1700,7 +1844,7 @@ class PostgresAutonomyService:
             admission=conn.execute("SELECT run_id FROM autonomy_turn_admissions WHERE attempt_id=%s",(attempt_id,)).fetchone()
             if not admission: raise GatewayError("not_found","attempt budget admission not found")
             RootBudgetGuard.lock_root(conn,str(admission["run_id"]))
-            attempt=conn.execute("SELECT provider_started,provider_pid,provider_session_id FROM autonomy_attempts WHERE attempt_id=%s",(attempt_id,)).fetchone()
+            attempt=conn.execute("SELECT provider_started,provider_pid,provider_session_id,effective_route_verified FROM autonomy_attempts WHERE attempt_id=%s FOR UPDATE",(attempt_id,)).fetchone()
             if not attempt: raise GatewayError("not_found","attempt not found")
             if receipt is not None and receipt.get("session_id") is not None and receipt.get("session_id")!=attempt["provider_session_id"]:
                 raise GatewayError("conflict","receipt session does not match observed provider session")
@@ -1710,10 +1854,61 @@ class PostgresAutonomyService:
                     and attempt["provider_started"] is False and attempt["provider_pid"] is None
                     and attempt["provider_session_id"] is None)
                 if not verified_not_started: raise GatewayError("indeterminate","provider start cannot be ruled out from trusted receipt evidence")
+            cleanup_verified=False
+            cleanup_proof=None
+            if verified_not_started:
+                cleanup_verified=True
+                cleanup_state="clean"
+                cleanup_proof={"provider_started":False,"provider_pid":None,"receipt_hash":receipt_hash,
+                    "terminal_status":receipt.get("status") if receipt else None}
+            elif attempt["provider_started"]:
+                metadata=receipt.get("execution_metadata",{}) if receipt else {}
+                pid=metadata.get("provider_process_id")
+                exit_code=metadata.get("provider_exit_code")
+                cleanup_verified=(
+                    receipt is not None and terminal_verified
+                    and metadata.get("provider_started") is True
+                    and metadata.get("provider_process_supervised") is True
+                    and type(pid) is int and pid>0 and pid==attempt["provider_pid"]
+                    and type(exit_code) is int and exit_code>=0 and exit_code!=125
+                    and metadata.get("termination_confirmed") is not False
+                    and attempt["effective_route_verified"] is True
+                    and attempt["provider_session_id"] is not None
+                    and receipt.get("session_id")==attempt["provider_session_id"])
+                if cleanup_verified:
+                    cleanup_state="reaped"
+                    cleanup_proof={"provider_started":True,"provider_pid":pid,
+                        "provider_process_supervised":True,"provider_exit_code":exit_code,
+                        "termination_confirmed":metadata.get("termination_confirmed"),
+                        "receipt_hash":receipt_hash}
+                else:
+                    cleanup_state="cleanup_unverified"
+                    # Preserve the terminal receipt, but keep the root budget
+                    # admission unknown so no turn/output can be committed.
+                    if disposition=="complete": disposition="unknown"
+            elif disposition!="not_started_failed":
+                cleanup_state="unknown"
             RootBudgetGuard.finish(conn,attempt_id,disposition=disposition,receipt_hash=receipt_hash,
                 terminal_receipt_verified=terminal_verified,verified_not_started=verified_not_started)
-            conn.execute("UPDATE autonomy_attempts SET finished_at=%s,cleanup_state=%s,receipt_hash=%s,domain_status=%s,failure_code=%s,failure_detail=%s WHERE attempt_id=%s",
-                (finished_at,cleanup_state,receipt_hash,domain_status,failure_code,failure_detail,attempt_id))
+            if raw is not None:
+                existing=conn.execute("SELECT receipt_hash,body FROM autonomy_attempt_receipts WHERE attempt_id=%s FOR UPDATE",(attempt_id,)).fetchone()
+                if existing:
+                    old_hash=existing["receipt_hash"] if isinstance(existing,dict) else existing[0]
+                    old_body=existing["body"] if isinstance(existing,dict) else existing[1]
+                    if old_hash!=receipt_hash or bytes(old_body)!=raw:
+                        raise GatewayError("conflict","attempt receipt bytes are immutable")
+                else:
+                    binding=conn.execute("SELECT run_id FROM autonomy_attempts WHERE attempt_id=%s",(attempt_id,)).fetchone()
+                    conn.execute("INSERT INTO autonomy_attempt_receipts(attempt_id,run_id,receipt_hash,body) VALUES(%s,%s,%s,%s)",
+                        (attempt_id,binding["run_id"],receipt_hash,raw))
+            conn.execute("UPDATE autonomy_attempts SET finished_at=%s,cleanup_state=%s,cleanup_verified=%s,cleanup_proof=%s,receipt_hash=%s,domain_status=%s,failure_code=%s,failure_detail=%s WHERE attempt_id=%s",
+                (finished_at,cleanup_state,cleanup_verified,json.dumps(cleanup_proof) if cleanup_proof else None,
+                 receipt_hash,domain_status,failure_code,failure_detail,attempt_id))
+            if disposition=="unknown":
+                conn.execute("UPDATE autonomy_runs SET state='uncertain',failure=%s WHERE run_id=(SELECT run_id FROM autonomy_attempts WHERE attempt_id=%s)",
+                    (json.dumps({"phase":"provider_cleanup","code":"cleanup_unverified",
+                        "detail":"terminal receipt was retained but provider process reaping was not verified",
+                        "attempt_id":attempt_id,"receipt_hash":receipt_hash}),attempt_id))
 
     def finish_attempt(self, attempt_id: str, *, finished_at: Any, cleanup_state: str,
                        receipt_hash: str | None, domain_status: str | None,
