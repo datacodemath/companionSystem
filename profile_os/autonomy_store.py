@@ -1334,7 +1334,7 @@ class PostgresAutonomyService:
                         started_at=native.get("started_at"),finished_at=native.get("finished_at"),
                         failure=native.get("failure"))
                     return self.get_run_status(principal_id,run_id)
-        return {k: (str(v) if k.endswith("_id") and v is not None else v) for k,v in d.items()}
+        return self._row_dict(d)
 
     def list_runs(self, principal_id: str, **filters: Any) -> dict:
         project_id = filters["project_id"]

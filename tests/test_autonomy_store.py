@@ -281,6 +281,7 @@ def test_status_read_reconciles_native_prestart_failure_and_stops_result_polling
                 "code":"native_workflow_failed","detail":"The native workflow failed before a verified logical result was stored."}}
     svc.native_adapter=Native()
     status=svc.get_run_status("owner",run["run_id"])
+    json.dumps(status)  # Actual MCP text/content serialization must preserve UTC wire values.
     assert status["state"]=="failed" and status["failure"]["code"]=="native_workflow_failed"
     result=svc.get_result("owner",run["run_id"],None)
     assert result=={"state":"failed","failure":status["failure"],"receipt_hash":None}
