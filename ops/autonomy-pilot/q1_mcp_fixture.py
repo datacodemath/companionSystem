@@ -178,6 +178,7 @@ def _wait_evicted_c(observer: httpx.Client, project_id: str, root_id: str,
                     native_match = (root.get("native_run_id") is not None
                         and child_b.get("native_parent_run_id") == root.get("native_run_id")
                         and child_b.get("native_run_id") is not None
+                        and child_c.get("native_run_id") is not None
                         and child_c.get("native_parent_run_id") == child_b.get("native_run_id"))
                     c_attempts = _metrics_for(observer, project_id, child_c["run_id"])
                     c_running = any(a.get("provider_started") is True
@@ -190,7 +191,8 @@ def _wait_evicted_c(observer: httpx.Client, project_id: str, root_id: str,
                     b_waiting = (b_result.get("task_output", {}).get("status") == "partial"
                                  and b_result.get("turn") == 0)
                     if native_match and a_state in active and b_state in active and c_running and a_waiting and b_waiting:
-                        return {"B_run_id": child_b["run_id"], "C_run_id": child_c["run_id"],
+                        return {"A_run_id": root_id, "B_run_id": child_b["run_id"],
+                            "C_run_id": child_c["run_id"],
                             "A_native_run_id": root["native_run_id"],
                             "B_native_run_id": child_b["native_run_id"],
                             "C_native_parent_run_id": child_c["native_parent_run_id"],
