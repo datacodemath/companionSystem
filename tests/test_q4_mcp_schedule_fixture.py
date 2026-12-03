@@ -917,6 +917,15 @@ def test_q4_real_postgres_schedule_and_actual_fixture_factory_lifecycle_without_
             self.disabled.append((schedule_id, native_trigger_id, idempotency_key))
             return {"schedule_id": schedule_id, "enabled": False}
 
+        def verify_root_native_identity(self, *, logical_run_id: str, native_run_id: str) -> dict:
+            return {
+                "native_run_id": native_run_id,
+                "run_id": logical_run_id,
+                "root_run_id": logical_run_id,
+                "project_id": "garden-q4",
+                "task_id": f"schedule-{logical_run_id}",
+            }
+
     adapter = StubNativeAdapter()
     # Strongest integration check: fixture_receipts_allowed=False (NO bypass!).
     svc = PostgresAutonomyService(

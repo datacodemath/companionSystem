@@ -64,7 +64,8 @@
    python3 /home/agent/work/autonomy-v1-foundation/repo/ops/autonomy-v1/run_gateway_tests.py \
      --q4-handoff tests/test_q4_mcp_schedule_fixture.py
    ```
-   - Observed limitation: Inside this session's network-isolated sandbox, `psycopg` cannot reach host loopback `127.0.0.1:25432` (`Connection refused`). Per session policy, sandbox was preserved without requesting bypass. The integrator should run this exact command outside the network-isolated sandbox to execute the 9th test (`test_q4_real_postgres_schedule_and_actual_fixture_factory_lifecycle_without_bypass`) against the disposable local PostgreSQL 17.7 instance.
+   - Observed limitation: Inside this session's network-isolated sandbox, `psycopg` cannot reach host loopback `127.0.0.1:25432` (`Connection refused`). Per session policy, sandbox was preserved without requesting bypass.
+   - Repair note: Root's initial outside-sandbox run hit `GatewayError("unavailable", "native root identity verifier is not configured")` at `svc.bind_root_native(run_id, native_coord_id)` because `StubNativeAdapter` lacked `verify_root_native_identity`. Added `verify_root_native_identity` to `StubNativeAdapter` in `tests/test_q4_mcp_schedule_fixture.py` without modifying core or bypassing root/receipt checks. Root should rerun the exact command above outside the sandbox to verify all 9 tests pass.
 
 ## Remaining Canonical Execution Steps (Integrator-Owned)
 
