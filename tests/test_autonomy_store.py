@@ -268,6 +268,25 @@ def test_idempotent_admission_and_changed_payload_conflict(service):
         assert envelope["deadline_at"]==budget.isoformat()
 
 
+def test_start_attempt_accepts_worker_route_object_as_canonical_text(service):
+    svc,connect,_=service
+    run=admit(svc)
+    aid=str(uuid.uuid4())
+    requested={"model":"gpt-5.6-luna","reasoning_effort":"medium"}
+    svc.start_attempt({"attempt_id":aid,"run_id":run["run_id"],"turn":0,"attempt_no":1,
+        "observed_profile":"trace","profile_mode":"conversation","hydration_mode":"conversation",
+        "sandbox_id":"worker-shaped-sandbox","requested_route":requested,
+        "effective_route":requested,"started_at":datetime.now(timezone.utc),
+        "cleanup_state":"prepared","provider_started":False})
+    with connect() as conn:
+        row=conn.execute("select requested_route,effective_route from autonomy_attempts where attempt_id=%s",(aid,)).fetchone()
+    assert row=={"requested_route":"gpt-5.6-luna/medium","effective_route":"gpt-5.6-luna/medium"}
+    with pytest.raises(GatewayError,match="worker route binding"):
+        svc.start_attempt({"attempt_id":str(uuid.uuid4()),"run_id":run["run_id"],"turn":1,"attempt_no":1,
+            "requested_route":{"model":"gpt-5.6-luna","reasoning_effort":"medium","provider":"forged"}})
+
+
+
 def test_pending_broker_token_carries_exact_run_and_turn_and_is_list_only(service,monkeypatch):
     svc,connect,_=service
     root=admit(svc)

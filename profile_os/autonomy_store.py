@@ -1547,9 +1547,20 @@ class PostgresAutonomyService:
 
     def start_attempt(self, attempt: dict) -> None:
         """Idempotently record trusted worker attempt metadata before provider start."""
+        def route_text(value: Any) -> str | None:
+            if value is None or isinstance(value, str):
+                return value
+            if isinstance(value, dict) and set(value) == {"model", "reasoning_effort"}:
+                model, effort = value["model"], value["reasoning_effort"]
+                if isinstance(model, str) and model and isinstance(effort, str) and effort:
+                    return f"{model}/{effort}"
+            raise GatewayError("invalid_input", "worker route binding is invalid")
+
+        requested_route = route_text(attempt.get("requested_route"))
+        effective_route = route_text(attempt.get("effective_route"))
         with self.connect() as conn:
             conn.execute("INSERT INTO autonomy_attempts(attempt_id,run_id,turn,attempt_no,native_activity_id,observed_profile,hydration_mode,canonical_hydration_mode,sandbox_id,provider_session_id,requested_route,effective_route,started_at,cleanup_state,provider_started,provider_kind,effective_route_verified,profile_mode,hydration_proof) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(run_id,turn,attempt_no) DO NOTHING",
-                (attempt["attempt_id"],attempt["run_id"],attempt["turn"],attempt["attempt_no"],attempt.get("native_activity_id"),attempt.get("observed_profile"),attempt.get("hydration_mode"),attempt.get("canonical_hydration_mode"),attempt.get("sandbox_id"),attempt.get("provider_session_id"),attempt.get("requested_route"),attempt.get("effective_route"),attempt.get("started_at"),attempt.get("cleanup_state","prepared"),attempt.get("provider_started",False),attempt.get("provider_kind"),attempt.get("effective_route_verified",False),attempt.get("profile_mode"),json.dumps(attempt.get("hydration_proof"))))
+                (attempt["attempt_id"],attempt["run_id"],attempt["turn"],attempt["attempt_no"],attempt.get("native_activity_id"),attempt.get("observed_profile"),attempt.get("hydration_mode"),attempt.get("canonical_hydration_mode"),attempt.get("sandbox_id"),attempt.get("provider_session_id"),requested_route,effective_route,attempt.get("started_at"),attempt.get("cleanup_state","prepared"),attempt.get("provider_started",False),attempt.get("provider_kind"),attempt.get("effective_route_verified",False),attempt.get("profile_mode"),json.dumps(attempt.get("hydration_proof"))))
             old=conn.execute("SELECT attempt_id,native_activity_id FROM autonomy_attempts WHERE run_id=%s AND turn=%s AND attempt_no=%s",
                 (attempt["run_id"],attempt["turn"],attempt["attempt_no"])).fetchone()
             if not old or str(old["attempt_id"])!=str(attempt["attempt_id"]) or old["native_activity_id"]!=attempt.get("native_activity_id"):
@@ -1641,7 +1652,7 @@ class PostgresAutonomyService:
             binding=conn.execute("SELECT run_id FROM autonomy_attempts WHERE attempt_id=%s",(attempt_id,)).fetchone()
             if not binding: raise GatewayError("not_found","attempt not found")
             RootBudgetGuard.lock_root(conn,str(binding["run_id"]))
-            row=conn.execute("SELECT a.run_id,a.requested_route,t.canonical_input,r.project_id,p.route_policy FROM autonomy_attempts a JOIN autonomy_runs r USING(run_id) JOIN autonomy_tasks t ON t.task_id=r.task_id AND t.project_id=r.project_id JOIN autonomy_projects p USING(project_id) WHERE a.attempt_id=%s FOR UPDATE OF a",(attempt_id,)).fetchone()
+            row=conn.execute("SELECT a.run_id,a.requested_route,t.canonical_input,r.project_id,p.route_policy FROM autonomy_attempts a JOIN autonomy_runs r USING(run_id) JOIN autonomy_tasks t ON t.task_id=r.task_id AND t.project_id=r.project_id JOIN autonomy_projects p ON p.project_id=r.project_id WHERE a.attempt_id=%s FOR UPDATE OF a",(attempt_id,)).fetchone()
             if not row: raise GatewayError("not_found","attempt not found")
             data=self._row_dict(row); task=data["canonical_input"] if isinstance(data["canonical_input"],dict) else json.loads(data["canonical_input"])
             policy=data["route_policy"] if isinstance(data["route_policy"],dict) else json.loads(data["route_policy"])
