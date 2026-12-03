@@ -114,7 +114,7 @@ def test_cancel_ack_cannot_assert_descendant_cleanup(monkeypatch,tmp_path,activi
 def test_native_failure_reconciliation_requires_exact_logical_binding_and_hides_engine_diagnostic():
     logical=str(uuid4()); native_id="native-failed"
     native=SimpleNamespace(metadata=SimpleNamespace(id=native_id),
-        input={"input":{"run_id":logical,"root_run_id":logical},"parents":[],
+        input={"input":{"run_id":logical,"root_run_id":logical},"parents":{},
             "triggers":{"filter_payload":None}},status=SimpleNamespace(value="FAILED"),
         started_at=None,finished_at=None,error_message="sensitive engine diagnostic")
     class Runs:
@@ -125,6 +125,10 @@ def test_native_failure_reconciliation_requires_exact_logical_binding_and_hides_
     assert failure["failure"]=={"phase":"native_execution","code":"native_workflow_failed",
         "detail":"The native workflow failed before a verified logical result was stored."}
     assert "sensitive engine diagnostic" not in repr(failure)
+    native.input={"input":{"run_id":logical,"root_run_id":logical},"parents":[],
+        "triggers":{"filter_payload":None}}
+    with pytest.raises(GatewayError,match="stored logical root binding"):
+        api.inspect_prestart_failure(logical_run_id=logical,native_run_id=native_id)
     native.input={"run_id":logical,"root_run_id":logical}  # legacy fixture input remains accepted
     assert api.inspect_prestart_failure(logical_run_id=logical,native_run_id=native_id)["state"]=="failed"
     native.input={"run_id":str(uuid4()),"root_run_id":str(uuid4())}
@@ -137,7 +141,7 @@ def test_schedule_entry_uses_only_exact_native_fire_record():
     additional={"autonomy_schedule_id":schedule,"autonomy_command_id":"create-command"}
     fired_at="2030-01-02T03:04:05Z"
     run=SimpleNamespace(metadata=SimpleNamespace(id=native_run),
-        input={"input":{"schedule_id":schedule},"parents":[],"triggers":{"filter_payload":None}},additional_metadata=additional,
+        input={"input":{"schedule_id":schedule},"parents":{},"triggers":{"filter_payload":None}},additional_metadata=additional,
         triggered_by=SimpleNamespace(parent_workflow_run_id=None,cron_parent_id="native-cron",event_id=None))
     class Runs:
         def __init__(self):self.requested=[]

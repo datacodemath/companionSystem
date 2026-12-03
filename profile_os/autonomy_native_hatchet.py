@@ -30,7 +30,9 @@ def _unwrap_native_input(value: Any) -> dict[str, Any]:
     if not isinstance(value,dict):
         raise GatewayError("invalid_input","native workflow input is not an object")
     if set(value)=={"input","parents","triggers"}:
-        if (not isinstance(value["input"],dict) or not isinstance(value["parents"],list)
+        # SDK 1.46 RunDetails exposes parents as an object/map, not a list.
+        # Keep this exact shape check aligned with the real REST readback.
+        if (not isinstance(value["input"],dict) or not isinstance(value["parents"],dict)
                 or not isinstance(value["triggers"],dict)):
             raise GatewayError("invalid_input","native workflow input wrapper is malformed")
         return value["input"]
