@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
+from datetime import datetime, timezone
 
 import httpx
 import pytest
@@ -99,3 +100,73 @@ def test_restart_uses_only_user_manager_and_fixed_coordinator(monkeypatch):
     assert observed[0][0]==['systemctl','--user','restart','autonomy-q1-fixture-coordinator.service']
     assert observed[0][1]['timeout'] >= 60
     with pytest.raises(RuntimeError):driver._call_restart_hook('task-system-worker.service')
+
+
+def test_root_task_id_optional_environment_contract_is_canonical_uuid():
+    fixed = "12345678-1234-4234-8234-123456789abc"
+    assert driver._canonical_task_id(fixed) == fixed
+    assert len(driver._canonical_task_id(None)) == 36
+    for invalid in ("", "not-a-uuid", fixed.upper(), "{" + fixed + "}"):
+        if invalid == "":
+            continue  # Empty/unset environment value intentionally selects uuid4.
+        with pytest.raises(RuntimeError, match="canonical"):
+            driver._canonical_task_id(invalid)
+
+
+def test_inflight_worker_snapshot_requires_exact_slots_and_two_evictions(tmp_path):
+    root = "root-run"
+    baseline = {"workers": [
+        {"name": "autonomy-coordinator", "evicted_durable_task_count": 4},
+        {"name": "autonomy-agent", "evicted_durable_task_count": 0}]}
+    workers = [
+        {"name": "autonomy-agent", "status": "ACTIVE",
+         "slot_config": {"default": {"available": 1, "limit": 1},
+                         "durable": {"available": 0, "limit": 0}},
+         "evicted_durable_task_count": 0},
+        {"name": "autonomy-coordinator", "status": "ACTIVE",
+         "slot_config": {"default": {"available": 0, "limit": 1},
+                         "durable": {"available": 1, "limit": 1}},
+         "evicted_durable_task_count": 6},
+    ]
+    path = tmp_path / "snapshot.json"
+    path.write_text(json.dumps({"schema": "q1_worker_slot_observation_v1",
+        "source": "hatchet_sdk.workers.list", "phase": "inflight",
+        "project_id": "p", "root_run_id": root, "request_id": "req",
+        "captured_at": datetime.now(timezone.utc).isoformat(), "workers": workers}))
+    proof = driver._verify_slot_snapshot(path, project_id="p", root_id=root,
+        request_id="req", baseline=baseline)
+    assert proof["coordinator_durable_eviction_delta"] == 2
+    workers[1]["slot_config"]["durable"]["limit"] = 2
+    path.write_text(json.dumps({"schema": "q1_worker_slot_observation_v1",
+        "source": "hatchet_sdk.workers.list", "phase": "inflight",
+        "project_id": "p", "root_run_id": root, "request_id": "req",
+        "captured_at": datetime.now(timezone.utc).isoformat(), "workers": workers}))
+    with pytest.raises(RuntimeError, match="slot limits"):
+        driver._verify_slot_snapshot(path, project_id="p", root_id=root,
+            request_id="req", baseline=baseline)
+
+
+def test_baseline_must_prove_exact_active_worker_slots_before_commissioning(tmp_path):
+    rows = [
+        {"name": "autonomy-coordinator", "status": "ACTIVE",
+         "slot_config": {"default": {"available": 1, "limit": 1},
+                         "durable": {"available": 1, "limit": 1}},
+         "evicted_durable_task_count": 0},
+        {"name": "autonomy-agent", "status": "ACTIVE",
+         "slot_config": {"default": {"available": 1, "limit": 1},
+                         "durable": {"available": 0, "limit": 0}},
+         "evicted_durable_task_count": 0},
+    ]
+    path = tmp_path / "baseline.json"
+    path.write_text(json.dumps({"schema": "q1_worker_slot_observation_v1",
+        "source": "hatchet_sdk.workers.list", "phase": "baseline",
+        "captured_at": datetime.now(timezone.utc).isoformat(),
+        "project_id": "p", "workers": rows}))
+    assert driver._read_worker_baseline(path, project_id="p")["workers"] == rows
+    rows.pop()
+    path.write_text(json.dumps({"schema": "q1_worker_slot_observation_v1",
+        "source": "hatchet_sdk.workers.list", "phase": "baseline",
+        "captured_at": datetime.now(timezone.utc).isoformat(),
+        "project_id": "p", "workers": rows}))
+    with pytest.raises(RuntimeError, match="exactly the fixed"):
+        driver._read_worker_baseline(path, project_id="p")

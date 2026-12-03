@@ -173,6 +173,167 @@ def _call_restart_hook(unit: str) -> None:
         raise RuntimeError("fixed Q1 fixture worker restart hook failed")
 
 
+def _canonical_task_id(value: str | None) -> str:
+    if value is None or not value.strip():
+        return str(uuid.uuid4())
+    try:
+        parsed = uuid.UUID(value)
+    except (ValueError, AttributeError) as exc:
+        raise RuntimeError("AUTONOMY_Q1_ROOT_TASK_ID must be a canonical UUID") from exc
+    if str(parsed) != value:
+        raise RuntimeError("AUTONOMY_Q1_ROOT_TASK_ID must be a canonical lowercase UUID")
+    return value
+
+
+def _slot_snapshot_path(evidence_path: Path, phase: str) -> Path:
+    suffix = {"baseline": "worker-slots.baseline.json",
+              "inflight": "worker-slots.inflight.json"}.get(phase)
+    if suffix is None:
+        raise RuntimeError("unsupported worker snapshot phase")
+    return evidence_path.parent / suffix
+
+
+def _read_worker_baseline(path: Path, *, project_id: str) -> dict:
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError("Q1 active-worker baseline is unavailable") from exc
+    if (not isinstance(document, dict)
+            or document.get("schema") != "q1_worker_slot_observation_v1"
+            or document.get("source") != "hatchet_sdk.workers.list"
+            or document.get("phase") != "baseline"
+            or document.get("project_id") != project_id):
+        raise RuntimeError("Q1 active-worker baseline does not match the isolated project")
+    try:
+        captured = datetime.fromisoformat(document["captured_at"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError("Q1 worker baseline timestamp is invalid") from exc
+    age = (datetime.now(timezone.utc) - captured.astimezone(timezone.utc)).total_seconds() if captured.tzinfo else None
+    if age is None or not -5 <= age <= 300:
+        raise RuntimeError("Q1 active-worker baseline is stale")
+    workers = document.get("workers")
+    if not isinstance(workers, list) or len(workers) != 2:
+        raise RuntimeError("Q1 baseline lacks exactly the fixed coordinator and agent")
+    by_name = {row.get("name"): row for row in workers if isinstance(row, dict)}
+    expected = {"autonomy-coordinator": (1, 1), "autonomy-agent": (1, 0)}
+    if set(by_name) != set(expected):
+        raise RuntimeError("Q1 baseline has unexpected active worker names")
+    for name, (default_limit, durable_limit) in expected.items():
+        row = by_name[name]
+        pools = row.get("slot_config", {})
+        if (row.get("status") != "ACTIVE"
+                or type(pools.get("default", {}).get("limit")) is not int
+                or pools["default"]["limit"] != default_limit
+                or type(pools.get("durable", {}).get("limit")) is not int
+                or pools["durable"]["limit"] != durable_limit
+                or type(row.get("evicted_durable_task_count")) is not int
+                or row["evicted_durable_task_count"] < 0):
+            raise RuntimeError("Q1 baseline worker configuration or eviction counter is incomplete")
+        for pool in ("default", "durable"):
+            capacity = pools[pool]
+            if (type(capacity.get("available")) is not int
+                    or not 0 <= capacity["available"] <= capacity["limit"]):
+                raise RuntimeError("Q1 baseline worker slot availability is invalid")
+    return document
+
+
+def _wait_worker_baseline(evidence_path: Path, *, project_id: str,
+                          timeout_seconds: int = 120) -> dict:
+    path = _slot_snapshot_path(evidence_path, "baseline")
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        if path.is_file() and not path.is_symlink():
+            try:
+                return _read_worker_baseline(path, project_id=project_id)
+            except (OSError, json.JSONDecodeError):
+                pass
+        time.sleep(0.25)
+    raise TimeoutError("read-only active-worker baseline did not arrive before commissioning")
+
+
+def _verify_slot_snapshot(path: Path, *, project_id: str, root_id: str,
+                          request_id: str, baseline: dict) -> dict:
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError("Q1 worker slot snapshot is unavailable or malformed") from exc
+    if (not isinstance(document, dict)
+            or document.get("schema") != "q1_worker_slot_observation_v1"
+            or document.get("source") != "hatchet_sdk.workers.list"
+            or document.get("phase") != "inflight"
+            or document.get("project_id") != project_id
+            or document.get("root_run_id") != root_id
+            or document.get("request_id") != request_id):
+        raise RuntimeError("Q1 in-flight worker snapshot does not match the exact root request")
+    try:
+        captured = datetime.fromisoformat(document["captured_at"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError("Q1 worker snapshot timestamp is invalid") from exc
+    age = (datetime.now(timezone.utc) - captured.astimezone(timezone.utc)).total_seconds() if captured.tzinfo else None
+    if age is None or not -5 <= age <= 25:
+        raise RuntimeError("Q1 in-flight worker snapshot is stale")
+    workers = document.get("workers")
+    if not isinstance(workers, list) or len(workers) != 2:
+        raise RuntimeError("Q1 worker snapshot lacks exactly the fixed coordinator and agent")
+    by_name = {row.get("name"): row for row in workers if isinstance(row, dict)}
+    expected = {"autonomy-coordinator": (1, 1), "autonomy-agent": (1, 0)}
+    if set(by_name) != set(expected):
+        raise RuntimeError("Q1 worker snapshot has unexpected active worker names")
+    prior = {row.get("name"): row for row in baseline.get("workers", [])
+             if isinstance(row, dict)}
+    for name, (default_limit, durable_limit) in expected.items():
+        row = by_name[name]
+        pools = row.get("slot_config", {})
+        if (row.get("status") != "ACTIVE"
+                or type(pools.get("default", {}).get("limit")) is not int
+                or pools["default"]["limit"] != default_limit
+                or type(pools.get("durable", {}).get("limit")) is not int
+                or pools["durable"]["limit"] != durable_limit):
+            raise RuntimeError("Q1 active worker slot limits differ from the qualified configuration")
+        for pool in ("default", "durable"):
+            capacity = pools[pool]
+            if (type(capacity.get("available")) is not int
+                    or not 0 <= capacity["available"] <= capacity["limit"]):
+                raise RuntimeError("Q1 active worker slot availability is invalid")
+        count = row.get("evicted_durable_task_count")
+        old_count = prior.get(name, {}).get("evicted_durable_task_count")
+        if type(count) is not int or count < 0 or (old_count is not None and count < old_count):
+            raise RuntimeError("Q1 worker durable eviction count is missing or regressed")
+    # Coordinator eviction count must advance while the durable A and B
+    # continuations wait behind C's ordinary fixture execution.
+    c_evictions = by_name["autonomy-coordinator"]["evicted_durable_task_count"]
+    baseline_evictions = prior.get("autonomy-coordinator", {}).get("evicted_durable_task_count")
+    if baseline_evictions is None or c_evictions < baseline_evictions + 2:
+        raise RuntimeError("Q1 did not observe both durable parent waits as coordinator evictions")
+    return {"captured_at": document["captured_at"],
+            "workers": workers,
+            "coordinator_durable_eviction_delta": c_evictions - baseline_evictions}
+
+
+def _request_and_wait_slot_snapshot(evidence_path: Path, *, project_id: str,
+                                    root_id: str, logical_runs: dict,
+                                    timeout_seconds: int = 35) -> dict:
+    baseline_path = _slot_snapshot_path(evidence_path, "baseline")
+    baseline = _read_worker_baseline(baseline_path, project_id=project_id)
+    request_id = str(uuid.uuid4())
+    request_path = evidence_path.parent / "worker-slots.request.json"
+    snapshot_path = _slot_snapshot_path(evidence_path, "inflight")
+    if request_path.exists() or snapshot_path.exists():
+        raise RuntimeError("Q1 worker observation paths must be fresh")
+    _atomic_json(request_path, {"schema": "q1_worker_slot_request_v1",
+        "request_id": request_id, "project_id": project_id, "root_run_id": root_id,
+        "requested_at": datetime.now(timezone.utc).isoformat(),
+        "logical_runs": logical_runs,
+        "reason": "observe A/B durable waits while fixture C is active"}, exclusive=True)
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        if snapshot_path.is_file() and not snapshot_path.is_symlink():
+            return _verify_slot_snapshot(snapshot_path, project_id=project_id,
+                root_id=root_id, request_id=request_id, baseline=baseline)
+        time.sleep(0.25)
+    raise TimeoutError("read-only Q1 in-flight worker snapshot was not produced")
+
+
 def _wait_evicted_c(observer: httpx.Client, project_id: str, root_id: str,
                     deadline: float) -> dict:
     """Observe A and B awaiting their native child while C's fixture process runs."""
@@ -542,7 +703,10 @@ def main() -> int:
                                       claim_export_path, unknown_export_path)):
         raise RuntimeError("Q1 evidence/export path already exists; use fresh paths for a fresh run")
 
-    task = _task(str(uuid.uuid4()), "Q1 fixture node A", repository, branch, revision)
+    worker_baseline = _wait_worker_baseline(evidence_path, project_id=project_id)
+
+    root_task_id = _canonical_task_id(os.environ.get("AUTONOMY_Q1_ROOT_TASK_ID"))
+    task = _task(root_task_id, "Q1 fixture node A", repository, branch, revision)
     request_key = "q1-root-" + str(uuid.uuid4())
     journal = {"schema": "q1-fixture-admission-v1", "project_id": project_id,
         "persona": persona, "request_key": request_key, "task": task,
@@ -585,6 +749,10 @@ def main() -> int:
                                "Accept": "application/json"}, trust_env=False) as observer:
         evicted_wait = _wait_evicted_c(observer, project_id, root_id,
                                        time.monotonic() + 150)
+        worker_slots = _request_and_wait_slot_snapshot(evidence_path,
+            project_id=project_id, root_id=root_id,
+            logical_runs={"A": root_id, "B": evicted_wait["B_run_id"],
+                          "C": evicted_wait["C_run_id"]})
         _call_restart_hook(restart_unit)
         _wait_state(observer, root_id, {"succeeded"}, time.monotonic() + 180)
         nodes = _verify_tree(observer, project_id, root_id, baseline_run_ids=baseline_run_ids)
@@ -607,6 +775,8 @@ def main() -> int:
         "root_run_id": root_id,
         "native_run_ids": {key: value.get("native_run_id") for key, value in nodes.items()},
         "lineage_count": len(nodes), "receipt_proof": receipt_proof,
+        "worker_slots_baseline": worker_baseline,
+        "worker_slots_during_wait": worker_slots,
         "evicted_wait": evicted_wait, "restart_unit": restart_unit, "changed_payload_conflict": True,
         "same_key_replay_same_run": True, "stable_root_receipt_hash": root_result["receipt_hash"],
         "unknown_disposition": unknown,
