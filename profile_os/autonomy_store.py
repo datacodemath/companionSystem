@@ -1036,12 +1036,34 @@ class PostgresAutonomyService:
                  SELECT run_id,parent_run_id,0 FROM autonomy_runs WHERE run_id=%s AND task_id=%s AND project_id=%s
                  UNION ALL SELECT p.run_id,p.parent_run_id,a.depth+1 FROM autonomy_runs p JOIN ancestry a ON p.run_id=a.parent_run_id)
                  SELECT t.canonical_input,t.persona,t.project_id,r.root_run_id,r.parent_run_id,
-                   (SELECT max(depth) FROM ancestry) AS depth,r.project_version_read
+                   (SELECT max(depth) FROM ancestry) AS depth,r.project_version_read,
+                   r.state,r.admission_closed
                  FROM autonomy_tasks t JOIN autonomy_runs r USING(task_id,project_id)
-                 WHERE r.run_id=%s AND r.task_id=%s AND r.project_id=%s""",
+                 WHERE r.run_id=%s AND r.task_id=%s AND r.project_id=%s
+                 FOR UPDATE OF r""",
                 (value.run_id,value.task_id,value.project_id,value.run_id,value.task_id,value.project_id)).fetchone()
-        if not row: raise GatewayError("not_found","scoped task input not found")
-        data=self._row_dict(row)
+            if not row: raise GatewayError("not_found","scoped task input not found")
+            data=self._row_dict(row)
+            # A queued root is admitted against a snapshot, but the first
+            # ordinary turn must read the latest project checkpoint at actual
+            # activation.  Once any attempt exists, the run's version is
+            # immutable for retries/continuations.  The lock also serializes
+            # two activation readers updating the same root snapshot.
+            turn_number=getattr(value,"turn",None)
+            if (turn_number==0 and str(data["root_run_id"])==str(value.run_id)
+                    and data["parent_run_id"] is None
+                    and not data["admission_closed"]
+                    and data["state"] in {"accepted","queued","running","waiting"}):
+                attempt=conn.execute("SELECT 1 FROM autonomy_attempts WHERE run_id=%s AND turn=0 LIMIT 1",
+                                     (value.run_id,)).fetchone()
+                if not attempt:
+                    latest=conn.execute("SELECT version FROM autonomy_project_versions WHERE project_id=%s ORDER BY version DESC LIMIT 1",
+                                        (value.project_id,)).fetchone()
+                    latest_version=(latest["version"] if isinstance(latest,dict) else latest[0]) if latest else None
+                    if latest_version is not None and latest_version>data["project_version_read"]:
+                        conn.execute("UPDATE autonomy_runs SET project_version_read=%s WHERE run_id=%s",
+                                     (latest_version,value.run_id))
+                        data["project_version_read"]=latest_version
         source,persona,project=(data["canonical_input"],data["persona"],data["project_id"])
         if isinstance(source,str): source=json.loads(source)
         task=model.model_validate(source)
@@ -1136,7 +1158,7 @@ class PostgresAutonomyService:
             raise GatewayError("invalid_input","turn context envelope is incomplete")
         turn=SimpleNamespace(**{key:raw[key] for key in required})
         with self.connect() as conn:
-            row=conn.execute("""SELECT r.state,r.admission_closed,b.deadline_at,
+            row=conn.execute("""SELECT r.state,r.admission_closed,r.project_version_read,b.deadline_at,
                 floor(extract(epoch from b.deadline_at-now()))::integer AS remaining_seconds,
                 t.canonical_input,t.persona,p.route_policy FROM autonomy_runs r JOIN autonomy_root_budgets b ON b.root_run_id=r.root_run_id
                 JOIN autonomy_tasks t ON t.task_id=r.task_id AND t.project_id=r.project_id
@@ -1172,6 +1194,15 @@ class PostgresAutonomyService:
                 try: packet=json.loads(item.split("\n",1)[1])
                 except (ValueError,IndexError):
                     raise GatewayError("unavailable","trusted turn packet could not be rendered")
+        # load_turn_task may have advanced a root's activation snapshot while
+        # holding its run lock; expose that exact value even for actor/editor
+        # packets that intentionally withhold checkpoint contents.
+        with self.connect() as conn:
+            refreshed_version=conn.execute("SELECT project_version_read FROM autonomy_runs WHERE run_id=%s",
+                                           (turn.run_id,)).fetchone()
+        refreshed_version=(refreshed_version["project_version_read"]
+                           if isinstance(refreshed_version,dict)
+                           else refreshed_version[0]) if refreshed_version else row["project_version_read"]
         if profile_mode in {"conversation","workbench"}:
             try: catalog=load_public_companion_catalog()
             except (OSError,ValueError,json.JSONDecodeError) as exc:
@@ -1192,6 +1223,7 @@ class PostgresAutonomyService:
         return {"admitted":admitted,"task":task.model_dump(mode="json"),"persona":profile_id,
             "profile_id":profile_id,"profile_mode":profile_mode,
             "hydration_mode":profile_mode,"canonical_task_hydration_mode":task.hydration_mode,
+            "project_version_read":refreshed_version,
             "authorized_packet":packet,"attempt_id":raw.get("attempt_id"),
             "activity_id":None,"requested_route":requested_route,
             "root_deadline_at":stored_deadline.isoformat(),"remaining_seconds":remaining}

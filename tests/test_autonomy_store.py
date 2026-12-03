@@ -723,6 +723,50 @@ def test_turn_context_uses_admin_role_mode_and_hides_private_ancestor_checkpoint
     assert "available_personas" not in rendered
 
 
+def test_root_activation_refreshes_checkpoint_version_once_and_private_roles_stay_withheld(service):
+    from types import SimpleNamespace
+    svc,connect,_=service
+    root=admit(svc,"activation-refresh")
+    with connect() as conn:
+        deadline=conn.execute("select b.deadline_at,r.project_version_read from autonomy_root_budgets b join autonomy_runs r on b.root_run_id=r.run_id where r.run_id=%s",(root["run_id"],)).fetchone()
+        accepted_version=conn.execute("select project_version_read from autonomy_runs where run_id=%s",(root["run_id"],)).fetchone()["project_version_read"]
+    assert accepted_version==1
+    svc.checkpoint_project("owner","garden",1,{"goal":"new activation checkpoint"},["open"],"review","active",[],"activation-checkpoint")
+    envelope={"project_id":"garden","task_id":root["task_id"],"run_id":root["run_id"],
+        "root_run_id":root["run_id"],"deadline_at":deadline["deadline_at"].isoformat(),"depth":0,"turn":0,"result_refs":[]}
+    activated=svc.load_turn_context(envelope)
+    checkpoint=activated["authorized_packet"]["project_checkpoint"]
+    assert activated["project_version_read"]==2
+    assert checkpoint["version"]==2 and checkpoint["checkpoint"]=={"goal":"new activation checkpoint"}
+    with connect() as conn:
+        assert conn.execute("select project_version_read from autonomy_runs where run_id=%s",(root["run_id"],)).fetchone()["project_version_read"]==2
+    # A later checkpoint does not rewrite a turn that already has an attempt.
+    attempt_id=str(uuid.uuid4())
+    svc.start_attempt({"attempt_id":attempt_id,"run_id":root["run_id"],"turn":0,"attempt_no":1,
+        "observed_profile":"trace","profile_mode":"conversation","hydration_mode":"conversation",
+        "sandbox_id":"activation-sandbox","provider_session_id":"activation-session",
+        "requested_route":"gpt-5.6-luna/medium","started_at":datetime.now(timezone.utc),
+        "cleanup_state":"active","provider_started":True,"effective_route_verified":True})
+    svc.checkpoint_project("owner","garden",2,{"goal":"later checkpoint"},[],"continue","active",[],"later-checkpoint")
+    stable=svc.load_turn_context(envelope)
+    assert stable["project_version_read"]==2
+    assert stable["authorized_packet"]["project_checkpoint"]["version"]==2
+    # Actor activation records the refreshed version but receives no checkpoint
+    # contents or prior private packet.
+    actor=svc.submit_task("owner","garden","aster",CanonicalTaskInput.model_validate(task("activation-actor")),"activation-actor",3)
+    with connect() as conn:
+        actor_deadline=conn.execute("select deadline_at from autonomy_root_budgets where root_run_id=%s",(actor["run_id"],)).fetchone()["deadline_at"].isoformat()
+    actor_context=svc.load_turn_context({"project_id":"garden","task_id":actor["task_id"],"run_id":actor["run_id"],
+        "root_run_id":actor["run_id"],"deadline_at":actor_deadline,"depth":0,"turn":0,"result_refs":[]})
+    assert actor_context["project_version_read"]==3
+    assert actor_context["authorized_packet"]["project_checkpoint"] is None
+    with connect() as conn:
+        assert conn.execute("select project_version_read from autonomy_runs where run_id=%s",(actor["run_id"],)).fetchone()["project_version_read"]==3
+    with pytest.raises(GatewayError) as denied:
+        svc.load_turn_context({**envelope,"project_id":"other-project"})
+    assert denied.value.code=="not_found"
+
+
 def test_fallback_child_intents_require_trusted_director_mode_and_record_attempt(service):
     from types import SimpleNamespace
     svc,connect,_=service
