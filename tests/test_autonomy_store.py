@@ -535,9 +535,11 @@ def test_real_turn_broker_role_gates_project_reads_checkpoint_and_child_spawn(se
             assert conn.execute("select count(*) AS n from autonomy_project_versions where project_id='garden'").fetchone()["n"]==1
     else:
         assert all(result.get("isError") is not True for result in (project,checkpoint,child))
+        assert checkpoint["structuredContent"]["pending"] is True
         with connect() as conn:
             assert conn.execute("select count(*) AS n from autonomy_commands where operation='spawn_subtask'").fetchone()["n"]==1
-            assert conn.execute("select count(*) AS n from autonomy_project_versions where project_id='garden'").fetchone()["n"]==2
+            assert conn.execute("select count(*) AS n from autonomy_project_versions where project_id='garden'").fetchone()["n"]==1
+            assert conn.execute("select count(*) AS n from autonomy_checkpoint_candidates where project_id='garden' and status='staged'").fetchone()["n"]==1
 
 
 def test_check_attempt_stop_is_scoped_read_only_and_fences_cancel_or_deadline(service):
@@ -889,6 +891,115 @@ def test_project_version_compare_and_swap_has_one_winner(service):
         results=list(pool.map(write,[1,2]))
     assert sum(isinstance(x,dict) and x["version"]==2 for x in results)==1
     assert results.count("conflict")==1
+
+
+def test_broker_checkpoint_is_invisible_until_verified_turn_commit(service):
+    from types import SimpleNamespace
+    svc,connect,_=service
+    run=admit(svc,"checkpoint-atomic")
+    with connect() as conn:
+        conn.execute("update autonomy_runs set state='running' where run_id=%s",(run["run_id"],))
+    attempt_id=str(uuid.uuid4())
+    svc.start_attempt({"attempt_id":attempt_id,"run_id":run["run_id"],"turn":0,"attempt_no":1,
+        "observed_profile":"trace","profile_mode":"conversation","hydration_mode":"conversation",
+        "sandbox_id":"checkpoint-sandbox","provider_session_id":"checkpoint-session",
+        "requested_route":"gpt-5.6-luna/medium","started_at":datetime.now(timezone.utc),
+        "cleanup_state":"active","provider_started":True,"effective_route_verified":True})
+    context={"project_id":"garden","run_id":run["run_id"],"turn":0,"attempt_id":attempt_id}
+    staged=svc.checkpoint_project("owner","garden",1,{"goal":"atomic"},[],"continue","active",[],
+        "checkpoint-atomic-key",_broker_context=context)
+    assert staged["pending"] is True and staged["status"]=="staged"
+    with connect() as conn:
+        assert conn.execute("select count(*) AS n from autonomy_project_versions where project_id='garden'").fetchone()["n"]==1
+        assert conn.execute("select status from autonomy_checkpoint_candidates where candidate_id=%s",(staged["candidate_id"],)).fetchone()["status"]=="staged"
+    receipt_body=b"verified-checkpoint-receipt"
+    receipt_ref=hashlib.sha256(receipt_body).hexdigest()
+    with connect() as conn:
+        conn.execute("insert into autonomy_attempt_receipts(attempt_id,run_id,receipt_hash,body) values(%s,%s,%s,%s)",(attempt_id,run["run_id"],receipt_ref,receipt_body))
+        conn.execute("update autonomy_attempts set cleanup_state='reaped',cleanup_verified=true,cleanup_proof=%s,receipt_hash=%s where attempt_id=%s",(json.dumps({"receipt_hash":receipt_ref}),receipt_ref,attempt_id))
+    task_obj=CanonicalTaskInput.model_validate(task("root"))
+    output=_MODULE.TaskOutput(task_id=task_obj.task_id,status=_MODULE.TaskStatus.DONE,
+        summary="committed",evidence=[_MODULE.Evidence(description="proof",reference="fixture://proof",verified=True)])
+    value=SimpleNamespace(run_id=run["run_id"],root_run_id=run["run_id"],project_id="garden",task_id=task_obj.task_id,depth=0,turn=0)
+    outcome=svc.commit_turn(value,task_obj,output,receipt_ref)
+    assert outcome==[] and outcome.outcome["status"]=="published"
+    with connect() as conn:
+        assert conn.execute("select count(*) AS n from autonomy_project_versions where project_id='garden'").fetchone()["n"]==2
+        assert conn.execute("select status,receipt_ref from autonomy_checkpoint_candidates where candidate_id=%s",(staged["candidate_id"],)).fetchone()=={"status":"published","receipt_ref":receipt_ref}
+        assert conn.execute("select count(*) AS n from autonomy_turns where run_id=%s and turn=0",(run["run_id"],)).fetchone()["n"]==1
+
+
+def test_checkpoint_cas_loser_retains_candidate_original_output_and_receipt(service):
+    from types import SimpleNamespace
+    svc,connect,_=service
+    prepared=[]
+    for index,key in enumerate(("checkpoint-cas-a","checkpoint-cas-b")):
+        task_id="root-cas-"+str(index)
+        run=admit(svc,key,task_id=task_id)
+        with connect() as conn:
+            conn.execute("update autonomy_runs set state='running' where run_id=%s",(run["run_id"],))
+        attempt_id=str(uuid.uuid4())
+        svc.start_attempt({"attempt_id":attempt_id,"run_id":run["run_id"],"turn":0,"attempt_no":1,
+            "observed_profile":"trace","profile_mode":"conversation","hydration_mode":"conversation",
+            "sandbox_id":"cas-sandbox","provider_session_id":"cas-session-"+key,
+            "requested_route":"gpt-5.6-luna/medium","started_at":datetime.now(timezone.utc),
+            "cleanup_state":"active","provider_started":True,"effective_route_verified":True})
+        context={"project_id":"garden","run_id":run["run_id"],"turn":0,"attempt_id":attempt_id}
+        staged=svc.checkpoint_project("owner","garden",1,{"winner":key},[],"continue","active",[],
+            key+"-request",_broker_context=context)
+        body=("raw-receipt-"+key).encode()
+        receipt_ref=hashlib.sha256(body).hexdigest()
+        with connect() as conn:
+            conn.execute("insert into autonomy_attempt_receipts(attempt_id,run_id,receipt_hash,body) values(%s,%s,%s,%s)",(attempt_id,run["run_id"],receipt_ref,body))
+            conn.execute("update autonomy_attempts set cleanup_state='reaped',cleanup_verified=true,cleanup_proof=%s,receipt_hash=%s where attempt_id=%s",(json.dumps({"receipt_hash":receipt_ref}),receipt_ref,attempt_id))
+        prepared.append((run,attempt_id,staged,receipt_ref,body,CanonicalTaskInput.model_validate(task(task_id))))
+    value_for=lambda run,task_obj: SimpleNamespace(run_id=run["run_id"],root_run_id=run["run_id"],project_id="garden",task_id=task_obj.task_id,depth=0,turn=0)
+    barrier=threading.Barrier(2)
+    def commit_one(index):
+        run,_,_,receipt_ref,_,task_obj=prepared[index]
+        output=_MODULE.TaskOutput(task_id=task_obj.task_id,status=_MODULE.TaskStatus.DONE,
+            summary="original-"+str(index),evidence=[_MODULE.Evidence(description="proof",reference="fixture://proof",verified=True)])
+        barrier.wait()
+        return index,svc.commit_turn(value_for(run,task_obj),task_obj,output,receipt_ref)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results=dict(pool.map(commit_one,[0,1]))
+    assert {result.outcome["status"] for result in results.values()}=={"published","conflict"}
+    loser_index=next(index for index,result in results.items() if result.outcome["status"]=="conflict")
+    run,_,_,_,body,task_obj=prepared[loser_index]
+    assert list(results[loser_index])==[]
+    with connect() as conn:
+        original=conn.execute("select task_output,receipt_body from autonomy_turn_originals where run_id=%s and turn=0",(run["run_id"],)).fetchone()
+        turn=conn.execute("select task_output from autonomy_turns where run_id=%s and turn=0",(run["run_id"],)).fetchone()
+        assert original["receipt_body"]==body
+        assert original["task_output"]["summary"]=="original-"+str(loser_index)
+        assert turn["task_output"]["status"]=="partial"
+    with connect() as conn:
+        statuses={row["status"] for row in conn.execute("select status from autonomy_checkpoint_candidates where project_id='garden'").fetchall()}
+        assert statuses >= {"published","conflict"}
+        assert conn.execute("select count(*) AS n from autonomy_project_versions where project_id='garden'").fetchone()["n"]==2
+
+
+def test_staged_checkpoint_is_fenced_by_cancel_and_unknown_attempt_scope(service):
+    svc,connect,_=service
+    run=admit(svc,"checkpoint-fence")
+    with connect() as conn:
+        conn.execute("update autonomy_runs set state='running' where run_id=%s",(run["run_id"],))
+    aid=str(uuid.uuid4())
+    svc.start_attempt({"attempt_id":aid,"run_id":run["run_id"],"turn":0,"attempt_no":1,
+        "observed_profile":"trace","profile_mode":"conversation","hydration_mode":"conversation",
+        "sandbox_id":"fence-sandbox","provider_session_id":"fence-session",
+        "requested_route":"gpt-5.6-luna/medium","started_at":datetime.now(timezone.utc),
+        "cleanup_state":"active","provider_started":True,"effective_route_verified":True})
+    context={"project_id":"garden","run_id":run["run_id"],"turn":0,"attempt_id":aid}
+    svc.checkpoint_project("owner","garden",1,{"goal":"fence"},[],"continue","active",[],"fence-request",_broker_context=context)
+    svc.cancel_run("owner",run["run_id"],"checkpoint-fence-cancel")
+    with pytest.raises(GatewayError) as cancelled:
+        svc.checkpoint_project("owner","garden",1,{"goal":"late"},[],"continue","active",[],"late-request",_broker_context=context)
+    assert cancelled.value.code=="forbidden"
+    unknown={"project_id":"garden","run_id":run["run_id"],"turn":0,"attempt_id":str(uuid.uuid4())}
+    with pytest.raises(GatewayError) as denied:
+        svc.checkpoint_project("owner","garden",1,{"goal":"unknown"},[],"continue","active",[],"unknown-request",_broker_context=unknown)
+    assert denied.value.code=="forbidden"
 
 
 def test_scoping_and_signed_cursor_filter_binding(service):

@@ -56,6 +56,15 @@ class WorkerGrant:
 def pack(value):
     if hasattr(value, "model_dump"):
         return value.model_dump(mode="json")
+    # CommitTurnOutcome intentionally remains list-compatible for existing
+    # worker callers, but its typed outcome/override metadata must survive the
+    # HTTP boundary.  Check the metadata-bearing value before the generic list
+    # branch, otherwise a CAS conflict is silently turned into plain children.
+    if isinstance(value, list) and (hasattr(value, "outcome")
+                                    or hasattr(value, "output_override")):
+        return {"children": pack(list(value)),
+                "outcome": pack(getattr(value, "outcome", None)),
+                "output_override": pack(getattr(value, "output_override", None))}
     if isinstance(value, dict):
         return {k: pack(v) for k, v in value.items()}
     if isinstance(value, (tuple, list)):

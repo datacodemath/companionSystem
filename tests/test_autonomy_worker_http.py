@@ -8,6 +8,7 @@ import httpx
 import pytest
 
 from profile_os.autonomy_mcp import GatewayError
+from profile_os.autonomy_checkpoint import CommitTurnOutcome
 from profile_os.autonomy_worker_http import WorkerGrant, WorkerGatewayClient, install_worker_routes
 
 spec=importlib.util.spec_from_file_location("worker_http_canonical_io","/home/agent/work/task-system-autonomy-executor/io_models.py")
@@ -139,3 +140,33 @@ def test_trusted_stage_artifact_read_is_scoped_and_unavailable_transport_is_not_
     app,_=app_for("other-project")
     with TestClient(app) as client:
         assert client.post('/autonomy-worker/collect_turn_artifacts',json=data,headers={"Authorization":"Bearer worker-only"}).status_code==403
+
+
+def test_commit_turn_cas_outcome_survives_worker_http_boundary():
+    app=FastAPI()
+    class CommitService(Service):
+        def commit_turn(self, value, task, output, receipt_ref):
+            return CommitTurnOutcome([], outcome={"status":"conflict","published":False},
+                output_override={"task_id":task.task_id,"status":"partial",
+                                 "summary":"checkpoint race","remaining_work":"retry"})
+    service=CommitService()
+    grant=WorkerGrant("pilot","worker-owner",frozenset({"project"}),frozenset({"commit_turn"}))
+    install_worker_routes(app,service=service,settings=None,
+        grants={("pilot","provider"):grant},canonical_task_model=models.TaskInput,
+        canonical_output_model=models.TaskOutput,
+        binding_matcher=lambda settings,token:SimpleNamespace(route="pilot",worker_id="provider") if token=="worker-only" else None)
+    value=packet()["arguments"]["value"]
+    task=models.TaskInput(task_id="task",objective="fixture",repository="repo",branch="main",
+                          deliverable="fixture",acceptance_criteria=["fixture"])
+    output=models.TaskOutput(task_id="task",status=models.TaskStatus.DONE,summary="original",
+                             evidence=[models.Evidence(description="proof",reference="x",verified=True)])
+    request={"arguments":{"value":value,"task":task.model_dump(mode="json"),
+                           "output":output.model_dump(mode="json"),"receipt_ref":"a"*64}}
+    with TestClient(app) as client:
+        response=client.post('/autonomy-worker/commit_turn',json=request,
+                             headers={"Authorization":"Bearer worker-only"})
+    assert response.status_code==200
+    result=response.json()["result"]
+    assert result["children"]==[]
+    assert result["outcome"]["status"]=="conflict"
+    assert result["output_override"]["status"]=="partial"

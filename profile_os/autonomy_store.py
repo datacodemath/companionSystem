@@ -134,6 +134,30 @@ CREATE TABLE IF NOT EXISTS autonomy_attempts (
  provider_pid integer,
  UNIQUE(run_id,turn,attempt_no)
 );
+-- Worker checkpoint calls are proposals. They become visible project
+-- versions only from the verified turn commit transaction below.
+CREATE TABLE IF NOT EXISTS autonomy_checkpoint_candidates (
+ candidate_id uuid PRIMARY KEY, project_id text NOT NULL REFERENCES autonomy_projects(project_id),
+ run_id uuid NOT NULL REFERENCES autonomy_runs(run_id), turn integer NOT NULL,
+ attempt_id uuid NOT NULL REFERENCES autonomy_attempts(attempt_id),
+ expected_version bigint NOT NULL, proposed_version bigint NOT NULL,
+ checkpoint jsonb NOT NULL, open_questions jsonb NOT NULL, next_action text NOT NULL,
+ state text NOT NULL CHECK(state IN ('active','complete','blocked')),
+ artifact_refs jsonb NOT NULL, request_key text NOT NULL, candidate_hash char(64) NOT NULL,
+ status text NOT NULL DEFAULT 'staged' CHECK(status IN ('staged','published','conflict','fenced')),
+ receipt_ref char(64), published_version bigint, conflict_version bigint,
+ created_at timestamptz NOT NULL DEFAULT now(), committed_at timestamptz,
+ UNIQUE(run_id,turn,attempt_id,request_key), UNIQUE(run_id,turn,attempt_id,candidate_hash)
+);
+CREATE INDEX IF NOT EXISTS autonomy_checkpoint_candidates_run_turn
+ ON autonomy_checkpoint_candidates(run_id,turn,status,created_at);
+CREATE TABLE IF NOT EXISTS autonomy_turn_originals (
+ run_id uuid NOT NULL REFERENCES autonomy_runs(run_id), turn integer NOT NULL,
+ candidate_id uuid REFERENCES autonomy_checkpoint_candidates(candidate_id),
+ task_output jsonb NOT NULL, output_hash char(64) NOT NULL, receipt_ref char(64) NOT NULL,
+ receipt_body bytea, reason text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY(run_id,turn)
+);
 CREATE TABLE IF NOT EXISTS autonomy_attempt_receipts (
  attempt_id uuid PRIMARY KEY REFERENCES autonomy_attempts(attempt_id),
  run_id uuid NOT NULL REFERENCES autonomy_runs(run_id), receipt_hash char(64) NOT NULL,
@@ -1188,6 +1212,8 @@ class PostgresAutonomyService:
         except Exception as exc: raise GatewayError("invalid_input","turn output does not satisfy canonical TaskOutput") from exc
         output_data=output.model_dump(mode="json")
         output_hash=canonical_hash(output_data)
+        original_output_data=dict(output_data)
+        original_output_hash=output_hash
         with self.connect() as conn:
             from .autonomy_budgets import RootBudgetGuard
             _root,budget,run_state=RootBudgetGuard.lock_root(conn,value.run_id)
@@ -1250,14 +1276,133 @@ class PostgresAutonomyService:
                     and not output.evidence and not (output.subtasks or []))
                 if not (started_clean or prestart_blocked):
                     raise GatewayError("indeterminate","turn commit requires this attempt's verified terminal receipt and process cleanup")
+            # A broker checkpoint is only a staged proposal.  Resolve it while
+            # holding the same transaction used for the turn receipt/output;
+            # this is the sole publication path for worker-authored versions.
+            candidate_row=conn.execute("""SELECT * FROM autonomy_checkpoint_candidates
+                WHERE run_id=%s AND turn=%s AND attempt_id=%s
+                  AND status IN ('staged','published','conflict')
+                ORDER BY created_at DESC LIMIT 1 FOR UPDATE""",
+                (value.run_id, value.turn, attempt["attempt_id"] if attempt else getattr(value,"attempt_id",None))).fetchone()
+            candidate=self._row_dict(candidate_row) if candidate_row else None
+            checkpoint_outcome=None
+            if candidate and candidate["status"]=="staged":
+                # Bind the exact verified receipt to the proposal before any
+                # CAS decision.  The attempt receipt table contains immutable
+                # raw canonical bytes when running outside fixture mode.
+                if candidate.get("receipt_ref") not in (None, receipt_ref):
+                    raise GatewayError("conflict","checkpoint candidate was already bound to another receipt")
+                receipt_row=conn.execute("SELECT body FROM autonomy_attempt_receipts WHERE attempt_id=%s AND receipt_hash=%s",
+                                         (candidate["attempt_id"],receipt_ref)).fetchone()
+                raw_receipt=(receipt_row["body"] if isinstance(receipt_row,dict) else receipt_row[0]) if receipt_row else None
+                conn.execute("UPDATE autonomy_checkpoint_candidates SET receipt_ref=%s WHERE candidate_id=%s",
+                             (receipt_ref,candidate["candidate_id"]))
+                # Project row lock serializes this CAS with direct management
+                # writes and with other turn publications.
+                conn.execute("SELECT project_id FROM autonomy_projects WHERE project_id=%s AND active FOR UPDATE",
+                             (project,)).fetchone()
+                current_row=conn.execute("SELECT version,objective FROM autonomy_project_versions WHERE project_id=%s ORDER BY version DESC LIMIT 1 FOR UPDATE",
+                                         (project,)).fetchone()
+                current_version=(current_row["version"] if isinstance(current_row,dict) else current_row[0])
+                if current_version != candidate["expected_version"]:
+                    remaining=(f"Checkpoint publication conflicted with project version {current_version}; "
+                               f"candidate {candidate['candidate_hash']} proposed version {candidate['proposed_version']}. "
+                               "Start a fresh ordinary turn and reread the actual project checkpoint.")
+                    partial_payload={"task_id":task_id,"status":"partial",
+                                     "summary":"The verified work was retained, but its project checkpoint lost the compare-and-swap race.",
+                                     "remaining_work":remaining,"subtasks":[]}
+                    try:
+                        partial=output_model.model_validate_json(json.dumps(partial_payload))
+                    except Exception as exc:
+                        raise GatewayError("unavailable","canonical partial conflict output is unavailable") from exc
+                    output_data=partial.model_dump(mode="json")
+                    output_hash=canonical_hash(output_data)
+                    conn.execute("""INSERT INTO autonomy_turn_originals
+                        (run_id,turn,candidate_id,task_output,output_hash,receipt_ref,receipt_body,reason)
+                        VALUES(%s,%s,%s,%s,%s,%s,%s,'checkpoint_cas_conflict')
+                        ON CONFLICT(run_id,turn) DO NOTHING""",
+                        (value.run_id,value.turn,candidate["candidate_id"],json.dumps(original_output_data),
+                         original_output_hash,receipt_ref,raw_receipt))
+                    conn.execute("UPDATE autonomy_checkpoint_candidates SET status='conflict',conflict_version=%s,committed_at=now() WHERE candidate_id=%s",
+                                 (current_version,candidate["candidate_id"]))
+                    checkpoint_outcome={"status":"conflict","candidate_id":str(candidate["candidate_id"]),
+                                       "candidate_digest":candidate["candidate_hash"],
+                                       "expected_version":candidate["expected_version"],
+                                       "current_version":current_version,"published":False,
+                                       "continuation":"fresh_ordinary_turn"}
+                else:
+                    objective=current_row["objective"] if isinstance(current_row,dict) else current_row[1]
+                    candidate_checkpoint=candidate["checkpoint"]
+                    candidate_questions=candidate["open_questions"]
+                    candidate_refs=candidate["artifact_refs"]
+                    # Drivers may return jsonb as text rather than native JSON;
+                    # normalize each value explicitly (mutating ``locals`` is
+                    # not reliable in Python function frames).
+                    if isinstance(candidate_checkpoint,str): candidate_checkpoint=json.loads(candidate_checkpoint)
+                    if isinstance(candidate_questions,str): candidate_questions=json.loads(candidate_questions)
+                    if isinstance(candidate_refs,str): candidate_refs=json.loads(candidate_refs)
+                    conn.execute("""INSERT INTO autonomy_project_versions
+                        (project_id,version,objective,checkpoint,open_questions,next_action,state,artifact_refs,authored_by_run)
+                        VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                        (project,candidate["proposed_version"],objective,json.dumps(candidate_checkpoint),
+                         json.dumps(candidate_questions),candidate["next_action"],candidate["state"],
+                         json.dumps(candidate_refs),str(value.run_id)))
+                    conn.execute("UPDATE autonomy_checkpoint_candidates SET status='published',published_version=%s,receipt_ref=%s,committed_at=now() WHERE candidate_id=%s",
+                                 (candidate["proposed_version"],receipt_ref,candidate["candidate_id"]))
+                    conn.execute("""INSERT INTO autonomy_turn_originals
+                        (run_id,turn,candidate_id,task_output,output_hash,receipt_ref,receipt_body,reason)
+                        VALUES(%s,%s,%s,%s,%s,%s,%s,'checkpoint_published')
+                        ON CONFLICT(run_id,turn) DO NOTHING""",
+                        (value.run_id,value.turn,candidate["candidate_id"],json.dumps(original_output_data),
+                         original_output_hash,receipt_ref,raw_receipt))
+                    checkpoint_outcome={"status":"published","candidate_id":str(candidate["candidate_id"]),
+                                       "candidate_digest":candidate["candidate_hash"],
+                                       "version":candidate["proposed_version"],"published":True}
             previous=conn.execute("SELECT output_hash,receipt_ref,children FROM autonomy_turns WHERE run_id=%s AND turn=%s FOR UPDATE",(value.run_id,value.turn)).fetchone()
             if previous:
                 old=(previous["output_hash"],previous["receipt_ref"],previous["children"]) if isinstance(previous,dict) else previous
                 if old[0]!=output_hash or old[1]!=receipt_ref:
-                    raise GatewayError("conflict","turn checkpoint is immutable")
+                    # A CAS loser stores the original model output separately,
+                    # while the canonical turn is the bounded PARTIAL
+                    # continuation envelope.  Retries send the same original
+                    # output and must replay that typed outcome, not become a
+                    # false immutable-output conflict.
+                    original=conn.execute("""SELECT o.output_hash,o.receipt_ref,
+                            o.candidate_id,c.status
+                        FROM autonomy_turn_originals o
+                        LEFT JOIN autonomy_checkpoint_candidates c
+                          ON c.candidate_id=o.candidate_id
+                        WHERE o.run_id=%s AND o.turn=%s""",
+                        (value.run_id,value.turn)).fetchone()
+                    original_values=((original["output_hash"],original["receipt_ref"],
+                                      original["candidate_id"],original["status"])
+                                     if isinstance(original,dict) else original)
+                    if (not original_values or original_values[0]!=output_hash
+                            or original_values[1]!=receipt_ref):
+                        raise GatewayError("conflict","turn checkpoint is immutable")
+                    stored_output=conn.execute(
+                        "SELECT task_output FROM autonomy_turns WHERE run_id=%s AND turn=%s",
+                        (value.run_id,value.turn)).fetchone()
+                    override=(stored_output["task_output"] if isinstance(stored_output,dict)
+                              else stored_output[0]) if stored_output else None
+                    if isinstance(override,str):
+                        override=json.loads(override)
+                    replay_status=("conflict" if original_values[3]=="conflict"
+                                   else "published")
+                    replay_outcome={"status":replay_status,
+                                    "candidate_id":str(original_values[2])
+                                    if original_values[2] else None,
+                                    "published":replay_status=="published"}
+                    return CommitTurnOutcome([], outcome=replay_outcome,
+                                             output_override=override
+                                             if replay_status=="conflict" else None)
                 children=old[2] if isinstance(old[2],list) else json.loads(old[2])
-                return children
-            child_specs=list(getattr(output,"subtasks",[]) or [])
+                return CommitTurnOutcome(children,outcome=checkpoint_outcome)
+            # A stale checkpoint is retained as a technical PARTIAL turn.  Do
+            # not launch the original model's child intents from that loser;
+            # the next fresh ordinary turn must re-evaluate them against the
+            # winning checkpoint.
+            child_specs=[] if checkpoint_outcome and checkpoint_outcome.get("status")=="conflict" else list(getattr(output,"subtasks",[]) or [])
             if child_specs and trusted_profile_mode not in {"conversation","workbench"}:
                 raise GatewayError("forbidden","fallback child intents require the trusted conversation or workbench role")
             if value.depth>=4 and child_specs:
@@ -1306,7 +1451,9 @@ class PostgresAutonomyService:
                          (value.run_id,value.turn,json.dumps(output_data),receipt_ref,output_hash,json.dumps(children)))
             conn.execute("UPDATE autonomy_runs SET intent_state='ready' WHERE parent_run_id=%s AND spawn_turn=%s AND intent_state='accepted'",(value.run_id,value.turn))
             conn.execute("UPDATE autonomy_turn_capabilities SET committed_at=now() WHERE run_id=%s AND turn=%s AND committed_at IS NULL",(value.run_id,value.turn))
-            return children
+            if checkpoint_outcome and checkpoint_outcome.get("status")=="conflict":
+                return CommitTurnOutcome([],outcome=checkpoint_outcome,output_override=output_data)
+            return CommitTurnOutcome(children,outcome=checkpoint_outcome)
 
     def bind_child_native(self, child_run_id: str, native_run_id: str, native_parent_run_id: str) -> None:
         from .autonomy_budgets import RootBudgetGuard
@@ -1333,7 +1480,14 @@ class PostgresAutonomyService:
             if d is None:
                 names = [c.name for c in conn.execute("SELECT * FROM autonomy_runs LIMIT 0").description]
                 d = dict(zip(names, row))
-        self.authorize(principal_id, d["project_id"], "read")
+        try:
+            self.authorize(principal_id, d["project_id"], "read")
+        except GatewayError as exc:
+            # A run outside the caller's project is intentionally
+            # indistinguishable from an unknown run.
+            if getattr(exc, "code", None) == "forbidden":
+                raise GatewayError("not_found", "run not found") from exc
+            raise
         native_id=d.get("native_run_id")
         inspect_failure=getattr(self.native_adapter,"inspect_prestart_failure",None)
         if native_id and d["state"] in {"accepted","queued","uncertain"} and d.get("failure") is None and inspect_failure:
@@ -1584,7 +1738,9 @@ class PostgresAutonomyService:
                 or any(not isinstance(item, str) for item in open_questions)
                 or not isinstance(next_action, str)):
             raise GatewayError("invalid_input", "checkpoint proposal fields are invalid")
-        if not isinstance(artifact_refs, list) or len(artifact_refs) > 16 or len(artifact_refs) != len(set(artifact_refs)):
+        if (not isinstance(artifact_refs, list) or len(artifact_refs) > 16
+                or any(not isinstance(ref, str) for ref in artifact_refs)
+                or len(artifact_refs) != len(set(artifact_refs))):
             raise GatewayError("invalid_input", "checkpoint artifact references must be unique and bounded")
         if any(not isinstance(ref, str) or not re.fullmatch(r"[0-9a-f]{64}", ref) for ref in artifact_refs):
             raise GatewayError("invalid_input", "checkpoint artifact references must be SHA-256 digests")
@@ -1773,6 +1929,20 @@ class PostgresAutonomyService:
             envelope={"project_id":s["project_id"],"task_id":task_id,"run_id":str(run_id),"root_run_id":str(run_id),"parent_run_id":None,"deadline_at":deadline,"depth":0,"turn":0,"result_refs":[]}
             conn.execute("INSERT INTO autonomy_outbox(kind,entity_id,payload) VALUES('root_run',%s,%s)",(str(run_id),json.dumps(envelope)))
         return {"run_id":str(run_id),"task_id":task_id,"state":"accepted","replayed":False}
+
+    def schedule_fire_binding(self,schedule_id:str)->dict[str,Any]:
+        """Read the engine-confirmed trigger binding for the trusted schedule worker."""
+        with self.connect() as conn:
+            row=conn.execute("SELECT native_trigger_id,next_fire_at,when_spec,enabled FROM autonomy_schedules WHERE schedule_id=%s",
+                (schedule_id,)).fetchone()
+        if not row:
+            raise GatewayError("not_found","schedule binding not found")
+        binding=self._row_dict(row)
+        if not binding["native_trigger_id"]:
+            raise GatewayError("indeterminate","schedule has no confirmed native trigger")
+        if isinstance(binding["when_spec"],str):
+            binding["when_spec"]=json.loads(binding["when_spec"])
+        return binding
 
     def get_metrics(self, principal_id: str, **filters: Any) -> dict:
         from .autonomy_metrics import aggregate_usage

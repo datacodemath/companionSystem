@@ -289,6 +289,13 @@ class AutonomyMCPGateway:
             self.service.authorize(principal_id,args["project_id"],"checkpoint")
             if self.broker_only and args["project_id"]!=broker_context["project_id"]:
                 raise GatewayError("forbidden", "project is outside this turn capability")
+            if self.broker_only:
+                # The worker cannot author its own run/turn/attempt binding in
+                # tool arguments; pass the authenticated broker context out of
+                # band so the service journals a proposal instead of publishing
+                # a global project version.
+                return self.service.checkpoint_project(principal_id,**args,
+                    _broker_context=broker_context)
             return self.service.checkpoint_project(principal_id,**args)
         self.service.authorize(principal_id, args["project_id"], "metrics")
         return self.service.get_metrics(principal_id, **args)
