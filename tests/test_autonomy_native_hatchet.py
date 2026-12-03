@@ -186,3 +186,24 @@ def test_schedule_entry_uses_only_exact_native_fire_record():
     with pytest.raises(GatewayError,match="fire history"):
         inspect_schedule_fire(ScheduleEntryInput(schedule_id=schedule),
             SimpleNamespace(**{**vars(context),"workflow_run_id":"different-run"}),runs)
+
+
+def test_prerequisite_failure_reads_completed_bound_coordinator_only():
+    api, _, _ = adapter()
+    root, child, native_id = str(uuid4()), str(uuid4()), 'native-join'
+    native = SimpleNamespace(metadata=SimpleNamespace(id=native_id),
+        input={'run_id': root, 'root_run_id': root, 'project_id': 'garden', 'task_id': 'root', 'parent_run_id': None},
+        status=SimpleNamespace(value='COMPLETED'), finished_at=None,
+        output={'status': 'blocked', 'failure_code': 'prerequisite_failed:' + child,
+                'receipt_ref': 'e'*64, 'native_run_id': native_id, 'native_parent_run_id': None})
+    api.hatchet.runs = SimpleNamespace(get=lambda _: SimpleNamespace(run=native))
+    proof = api.inspect_prerequisite_failure(logical_run_id=root, native_run_id=native_id)
+    assert proof['child_run_id'] == child and proof['receipt_ref'] == 'e'*64
+    native.status.value = 'RUNNING'
+    assert api.inspect_prerequisite_failure(logical_run_id=root, native_run_id=native_id) is None
+    native.status.value = 'COMPLETED'
+    for key, bad in [('native_run_id', 'wrong'), ('receipt_ref', 'arbitrary'), ('failure_code', 'prerequisite_failed:invalid')]:
+        saved = native.output[key]; native.output[key] = bad
+        with pytest.raises(GatewayError):
+            api.inspect_prerequisite_failure(logical_run_id=root, native_run_id=native_id)
+        native.output[key] = saved

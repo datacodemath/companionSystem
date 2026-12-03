@@ -5,6 +5,8 @@ engine fire metadata. This adapter never expands a task template into engine
 payloads. Ambiguous writes are reconciled by the domain outbox, never retried
 here. Feature qualification is required before activating live admission.
 """
+import re
+
 from datetime import datetime, timedelta, timezone
 from importlib.metadata import version
 from pathlib import Path
@@ -236,6 +238,43 @@ class PinnedHatchetAdapter:
             "finished_at":getattr(native,"finished_at",None),
             "failure":{"phase":"native_execution","code":"native_workflow_failed",
                 "detail":"The native workflow failed before a verified logical result was stored."}}
+
+    def inspect_prerequisite_failure(self, *, logical_run_id: str,
+                                     native_run_id: str) -> dict[str, Any] | None:
+        """Read a completed coordinator's control outcome, never engine error text."""
+        UUID(logical_run_id)
+        details = self.hatchet.runs.get(native_run_id)
+        native = getattr(details, "run", None)
+        status = getattr(getattr(native, "status", None), "value", getattr(native, "status", None))
+        if status != "COMPLETED":
+            return None
+        payload = _unwrap_native_input(getattr(native, "input", None))
+        workflow_name = (getattr(getattr(native, "metadata", None), "workflow_name", None)
+                         or getattr(native, "workflow_name", None))
+        if workflow_name is not None and workflow_name != COORDINATOR_WORKFLOW:
+            raise GatewayError("conflict", "native run is not the registered coordinator workflow")
+        if "parent_run_id" not in payload:
+            raise GatewayError("conflict", "native prerequisite input is not a coordinator envelope")
+        self.input_model.model_validate(payload)
+        output = getattr(native, "output", None)
+        if (getattr(getattr(native, "metadata", None), "id", None) != native_run_id
+                or payload.get("run_id") != logical_run_id):
+            raise GatewayError("conflict", "native coordinator binding mismatch")
+        if not isinstance(output, dict) or output.get("status") != "blocked":
+            return None
+        code = output.get("failure_code")
+        if not isinstance(code, str) or not code.startswith("prerequisite_failed:"):
+            return None
+        try:
+            child_id = str(UUID(code.removeprefix("prerequisite_failed:")))
+        except ValueError as exc:
+            raise GatewayError("conflict", "invalid native prerequisite identity") from exc
+        if (output.get("native_run_id") != native_run_id
+                or not re.fullmatch(r"[0-9a-f]{64}", str(output.get("receipt_ref", "")))):
+            raise GatewayError("conflict", "native prerequisite outcome binding mismatch")
+        return {"binding": payload, "native_parent_run_id": output.get("native_parent_run_id"),
+                "child_run_id": child_id, "receipt_ref": output["receipt_ref"],
+                "finished_at": getattr(native, "finished_at", None)}
 
     def create_schedule(self, *, schedule_id: str, payload: dict, idempotency_key: str) -> dict:
         UUID(schedule_id)

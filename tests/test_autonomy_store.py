@@ -1570,3 +1570,49 @@ def test_metrics_project_stable_unknown_launch_claim_until_receipt_usage_reconci
         "provider_started":False})
     pre_metrics=svc.get_metrics("owner",project_id="garden",run_id=pre["run_id"])
     assert pre_metrics["runs"][0]["attempts"][0]["usage"]==[]
+
+
+@pytest.mark.parametrize('defect', [None, 'receipt', 'child', 'native_parent', 'project', 'cleanup', 'active_sibling'])
+def test_native_join_failure_preserves_partial_without_continuation(service, defect):
+    svc, connect, _ = service
+    root = admit(svc)
+    child_id, sibling_id, native = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+    partial = {'task_id': root['task_id'], 'status': 'partial', 'summary': 'Await child', 'remaining_work': 'join'}
+    binding = {'run_id': root['run_id'], 'root_run_id': root['run_id'], 'project_id': 'garden',
+               'task_id': root['task_id'], 'parent_run_id': None}
+    with connect() as conn:
+        conn.execute("update autonomy_runs set state='waiting',native_run_id=%s where run_id=%s", (native, root['run_id']))
+        for cid, child_state in [(child_id, 'failed'), (sibling_id, 'running' if defect == 'active_sibling' else 'succeeded')]:
+            conn.execute("insert into autonomy_tasks(task_id,project_id,parent_task_id,persona,canonical_input,canonical_input_hash) values(%s,'garden',%s,'trace','{}',%s)", (cid, root['task_id'], 'a'*64))
+            conn.execute("""insert into autonomy_runs(run_id,task_id,project_id,root_run_id,parent_run_id,native_run_id,native_parent_run_id,state,origin,failure,project_version_read)
+                values(%s,%s,'garden',%s,%s,%s,%s,%s,'agent_spawn',%s,1)""",
+                (cid,cid,root['run_id'],root['run_id'],str(uuid.uuid4()), 'wrong' if defect == 'native_parent' else native, child_state,
+                 json.dumps({'code': 'fixture_prerequisite_failure'}) if child_state == 'failed' else None))
+            conn.execute("insert into autonomy_turn_children(parent_run_id,turn,child_run_id,intent_id,task_id) values(%s,0,%s,%s,%s)", (root['run_id'],cid,cid,cid))
+        conn.execute("insert into autonomy_turns(run_id,turn,task_output,receipt_ref,output_hash,children) values(%s,0,%s,%s,%s,'[]')", (root['run_id'],json.dumps(partial),'e'*64,'f'*64))
+    aid = str(uuid.uuid4())
+    svc.start_attempt({'attempt_id': aid, 'run_id': root['run_id'], 'turn': 0, 'attempt_no': 1,
+        'observed_profile': 'trace', 'profile_mode': 'conversation', 'hydration_mode': 'conversation',
+        'sandbox_id': 'join-fixture', 'requested_route': 'gpt-5.6-luna/medium', 'cleanup_state': 'prepared'})
+    with connect() as conn:
+        conn.execute("update autonomy_attempts set receipt_hash=%s,cleanup_state=%s,cleanup_verified=%s where attempt_id=%s",
+                     ('e'*64, 'cleanup_unverified' if defect == 'cleanup' else 'reaped', defect != 'cleanup', aid))
+    proof = {'binding': {**binding, **({'project_id': 'foreign'} if defect == 'project' else {})},
+             'native_parent_run_id': None, 'child_run_id': str(uuid.uuid4()) if defect == 'child' else child_id,
+             'receipt_ref': 'b'*64 if defect == 'receipt' else 'e'*64, 'finished_at': None}
+    class Native:
+        def inspect_prerequisite_failure(self, **kw):
+            return proof if kw['logical_run_id'] == root['run_id'] else None
+    svc.native_adapter = Native()
+    status = svc.get_run_status('owner', root['run_id'])
+    assert status['state'] == ('waiting' if defect else 'blocked')
+    if not defect:
+        assert status['failure']['child_run_id'] == child_id
+        assert status['failure']['cause']['code'] == 'fixture_prerequisite_failure'
+        result = svc.get_result('owner', root['run_id'], None)
+        assert result['state'] == 'blocked' and 'task_output' not in result
+        assert result['last_partial_task_output'] == partial and result['receipt_hash'] == 'e'*64
+        assert svc.get_run_status('owner', root['run_id'])['failure'] == status['failure']
+    with connect() as conn:
+        assert conn.execute("select count(*) n from autonomy_attempts where run_id=%s", (root['run_id'],)).fetchone()['n'] == 1
+        assert conn.execute("select task_output from autonomy_turns where run_id=%s", (root['run_id'],)).fetchone()['task_output'] == partial
