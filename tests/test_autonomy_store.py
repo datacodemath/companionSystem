@@ -287,6 +287,23 @@ def test_status_read_reconciles_native_prestart_failure_and_stops_result_polling
     assert result=={"state":"failed","failure":status["failure"],"receipt_hash":None}
 
 
+def test_native_running_observation_supplies_start_timestamp_when_engine_omits_it(service):
+    svc,connect,_=service
+    run=admit(svc)
+    with connect() as conn:
+        conn.execute("update autonomy_runs set native_run_id='native-timing' where run_id=%s",(run["run_id"],))
+    svc.record_native_status(run["run_id"],"native-timing","running")
+    finished=datetime.now(timezone.utc)
+    svc.record_native_status(run["run_id"],"native-timing","failed",finished_at=finished,
+        failure={"phase":"fixture","code":"failed"})
+    with connect() as conn:
+        row=conn.execute("select started_at,finished_at from autonomy_runs where run_id=%s",(run["run_id"],)).fetchone()
+    assert row["started_at"] is not None and row["started_at"].tzinfo is not None
+    assert row["finished_at"]>=row["started_at"]
+    elapsed=svc._elapsed(row["started_at"],row["finished_at"])
+    assert elapsed["unavailable"] is False and elapsed["value"]>=0
+
+
 def test_start_attempt_accepts_worker_route_object_as_canonical_text(service):
     from fastapi import FastAPI
     from types import SimpleNamespace
@@ -760,6 +777,30 @@ def test_cancel_racing_terminal_publish_preserves_late_receipt_and_returns_block
         row=conn.execute("select state,admission_closed,receipt_hash from autonomy_runs where run_id=%s",(root["run_id"],)).fetchone()
         assert row["state"]=="cancelled" and row["admission_closed"] is True
         assert row["receipt_hash"]==result["receipt_hash"] and row["receipt_hash"]!=late_receipt_hash
+
+
+def test_cancel_outbox_forwards_only_registered_subtree_native_activity_ids(service):
+    svc,connect,_=service
+    root=admit(svc)
+    root_native=str(uuid.uuid4()); activities=sorted([str(uuid.uuid4()),str(uuid.uuid4())])
+    with connect() as conn:
+        conn.execute("update autonomy_runs set native_run_id=%s where run_id=%s",(root_native,root["run_id"]))
+        for turn,activity in enumerate(activities):
+            conn.execute("insert into autonomy_attempts(attempt_id,run_id,turn,attempt_no,native_activity_id,cleanup_state) values(%s,%s,%s,1,%s,'prepared')",
+                (str(uuid.uuid4()),root["run_id"],turn,activity))
+    class Native:
+        def cancel_subtree(self,**kwargs):
+            self.kwargs=kwargs
+            return {"applied":False,"cleanup_proven":False}
+    native=Native(); svc.native_adapter=native
+    svc.cancel_run("owner",root["run_id"],"cancel-native-identities")
+    with connect() as conn:
+        outbox_id=conn.execute("select id from autonomy_outbox where kind='cancel_run' and entity_id=%s",
+            (root["run_id"],)).fetchone()["id"]
+    svc.dispatch_outbox_once(outbox_id)
+    assert native.kwargs["native_run_id"]==root_native
+    assert native.kwargs["native_run_ids"]==[root_native]
+    assert native.kwargs["activity_ids"]==activities
 
 
 def test_concurrent_same_key_admission_has_one_logical_run(service):

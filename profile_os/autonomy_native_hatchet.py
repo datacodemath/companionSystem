@@ -25,6 +25,18 @@ class ScheduleEntryInput(BaseModel):
     schedule_id: str = Field(pattern=r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$")
 
 
+def _unwrap_native_input(value: Any) -> dict[str, Any]:
+    """Extract SDK 1.46 workflow input from its exact engine wrapper or fixture payload."""
+    if not isinstance(value,dict):
+        raise GatewayError("invalid_input","native workflow input is not an object")
+    if set(value)=={"input","parents","triggers"}:
+        if (not isinstance(value["input"],dict) or not isinstance(value["parents"],list)
+                or not isinstance(value["triggers"],dict)):
+            raise GatewayError("invalid_input","native workflow input wrapper is malformed")
+        return value["input"]
+    return value
+
+
 def inspect_schedule_fire(value: ScheduleEntryInput, context: Any, runs: Any) -> datetime:
     """Extract an occurrence only from a matching SDK trigger and fetched run.
 
@@ -60,7 +72,7 @@ def inspect_schedule_fire(value: ScheduleEntryInput, context: Any, runs: Any) ->
         raise GatewayError("invalid_input", "Hatchet did not return exact native fire history")
     run_meta = getattr(run, "metadata", None)
     fetched_id = getattr(run_meta, "id", None)
-    if fetched_id != run_id or getattr(run, "input", None) != {"schedule_id": str(value.schedule_id)}:
+    if fetched_id != run_id or _unwrap_native_input(getattr(run,"input",None)) != {"schedule_id": str(value.schedule_id)}:
         raise GatewayError("forbidden", "native fire history does not match its scheduled input")
     if getattr(run, "additional_metadata", None) != additional:
         raise GatewayError("forbidden", "native fire history metadata differs from the active context")
@@ -126,10 +138,12 @@ class PinnedHatchetAdapter:
         details=self.hatchet.runs.get(native_run_id)
         native=getattr(details,"run",None)
         meta=getattr(native,"metadata",None)
+        try: payload=_unwrap_native_input(getattr(native,"input",None))
+        except GatewayError as exc:
+            raise GatewayError("conflict","native run does not match the stored logical root binding") from exc
         if (native is None or getattr(meta,"id",None)!=native_run_id
-                or not isinstance(getattr(native,"input",None),dict)
-                or native.input.get("run_id")!=logical_run_id
-                or native.input.get("root_run_id")!=logical_run_id):
+                or payload.get("run_id")!=logical_run_id
+                or payload.get("root_run_id")!=logical_run_id):
             raise GatewayError("conflict","native run does not match the stored logical root binding")
         status=getattr(getattr(native,"status",None),"value",getattr(native,"status",None))
         if status!="FAILED":
@@ -182,10 +196,20 @@ class PinnedHatchetAdapter:
         client.delete(identifier)
         return {"schedule_id": schedule_id, "enabled": False}
 
-    def cancel_subtree(self, *, run_id: str, native_run_id: str, idempotency_key: str) -> dict:
+    def cancel_subtree(self, *, run_id: str, native_run_id: str, idempotency_key: str,
+                       native_run_ids: list[str] | None = None,
+                       activity_ids: list[str] | None = None) -> dict:
         UUID(run_id)
         if not native_run_id:
             return {"applied": False, "cleanup_proven": False}
+        engine_ids=[]
+        for value in [native_run_id,*(native_run_ids or []),*(activity_ids or [])]:
+            if not isinstance(value,str) or not value or len(value)>128:
+                raise GatewayError("invalid_input","native cancellation ID set is invalid")
+            if value not in engine_ids:
+                engine_ids.append(value)
+        if len(engine_ids)>512:
+            raise GatewayError("budget_exhausted","native cancellation set exceeds the bounded subtree limit")
         # Hatchet's REST proxy returned 500 for the authorized cancellation
         # operation on this tenant. Use the generated SDK admin RPC with the
         # same validated control token and CA settings already held by Hatchet.
@@ -203,7 +227,7 @@ class PinnedHatchetAdapter:
                 options=(("grpc.ssl_target_name_override",tls.server_name),))
             try:
                 stub=workflows_pb2_grpc.AdminServiceStub(channel)
-                response=stub.CancelTasks(workflows_pb2.CancelTasksRequest(external_ids=[native_run_id]),
+                response=stub.CancelTasks(workflows_pb2.CancelTasksRequest(external_ids=engine_ids),
                     metadata=(("authorization","Bearer "+config.token),),timeout=12)
                 cancelled=list(response.cancelled_tasks)
             finally:
@@ -212,7 +236,19 @@ class PinnedHatchetAdapter:
             raise
         except Exception as exc:
             raise GatewayError("indeterminate","native cancellation acknowledgement is unavailable") from exc
-        applied=cancelled==[native_run_id]
+        if set(cancelled)-set(engine_ids):
+            raise GatewayError("conflict","native cancellation acknowledged an unrequested task ID")
+        # The Admin RPC echoes nonexistent IDs too, so its response alone is
+        # never proof. Read back only these exact database-bound identities.
+        terminal={"CANCELLED","COMPLETED","FAILED"}
+        try:
+            statuses=[]
+            for identity in engine_ids:
+                value=self.hatchet.runs.get_status(identity)
+                statuses.append(getattr(value,"value",value))
+        except Exception:
+            statuses=[]
+        applied=len(statuses)==len(engine_ids) and all(value in terminal for value in statuses)
         # Cancellation ACK is not proof that descendants exited or lock freed.
         clean = bool(self.cleanup_verifier(run_id)) if applied and self.cleanup_verifier else False
         return {"applied": applied, "cleanup_proven": clean}

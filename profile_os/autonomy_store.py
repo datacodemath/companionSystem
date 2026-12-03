@@ -1978,8 +1978,24 @@ class PostgresAutonomyService:
             elif data["kind"] == "cancel_run":
                 with self.connect() as conn:
                     run=conn.execute("SELECT native_run_id FROM autonomy_runs WHERE run_id=%s",(data["entity_id"],)).fetchone()
-                native=run["native_run_id"] if isinstance(run,dict) else run[0]
+                    native=run["native_run_id"] if isinstance(run,dict) else run[0]
+                    native_rows=conn.execute("""WITH RECURSIVE tree(run_id) AS (
+                            SELECT %s::uuid UNION ALL SELECT child.run_id FROM autonomy_runs child
+                            JOIN tree parent ON child.parent_run_id=parent.run_id)
+                        SELECT DISTINCT r.native_run_id FROM autonomy_runs r JOIN tree USING(run_id)
+                        WHERE r.native_run_id IS NOT NULL ORDER BY r.native_run_id""",(data["entity_id"],)).fetchall()
+                    activity_rows=conn.execute("""WITH RECURSIVE tree(run_id) AS (
+                            SELECT %s::uuid UNION ALL SELECT child.run_id FROM autonomy_runs child
+                            JOIN tree parent ON child.parent_run_id=parent.run_id)
+                        SELECT DISTINCT a.native_activity_id FROM autonomy_attempts a JOIN tree USING(run_id)
+                        WHERE a.native_activity_id IS NOT NULL ORDER BY a.native_activity_id LIMIT 513""",
+                        (data["entity_id"],)).fetchall()
+                native_run_ids=[row["native_run_id"] if isinstance(row,dict) else row[0] for row in native_rows]
+                activity_ids=[row["native_activity_id"] if isinstance(row,dict) else row[0] for row in activity_rows]
+                if len(activity_ids)>512:
+                    raise GatewayError("budget_exhausted","native cancellation set exceeds the bounded subtree limit")
                 result=self.native_adapter.cancel_subtree(run_id=data["entity_id"],native_run_id=native,
+                    native_run_ids=native_run_ids,activity_ids=activity_ids,
                     idempotency_key=f"autonomy-cancel:{data['entity_id']}")
                 with self.connect() as conn:
                     from .autonomy_budgets import RootBudgetGuard
@@ -2062,6 +2078,11 @@ class PostgresAutonomyService:
                              dispatch_seq: int | None = None, failure: dict | None = None) -> None:
         if state not in {"accepted","queued","running","waiting","succeeded","partial","blocked","failed","cancelling","cancelled","uncertain"}:
             raise GatewayError("invalid_input","unsupported run state")
+        if state in {"running","waiting"} and started_at is None:
+            # A trusted worker reports the state transition without an engine
+            # timestamp. Use the server observation time rather than leaving
+            # an active run indistinguishable from one that never started.
+            started_at=datetime.now(timezone.utc)
         from .autonomy_budgets import RootBudgetGuard
         with self.connect() as conn:
             _root,budget,run=RootBudgetGuard.lock_root(conn,run_id)

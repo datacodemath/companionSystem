@@ -70,18 +70,20 @@ def test_schedule_filters_private_template_and_native_delete_checks_binding():
                              idempotency_key="spoof")
 
 
-def test_cancel_ack_cannot_assert_descendant_cleanup(monkeypatch,tmp_path):
+@pytest.mark.parametrize("activity_status,expected_applied",[("CANCELLED",True),("QUEUED",False)])
+def test_cancel_ack_cannot_assert_descendant_cleanup(monkeypatch,tmp_path,activity_status,expected_applied):
     api, calls, _ = adapter()
     import grpc
     from hatchet_sdk.contracts.v1 import workflows_pb2_grpc
-    native_run=str(uuid4()); ca=tmp_path/"hatchet-ca.pem"
+    native_run=str(uuid4()); child_run=str(uuid4()); activity=str(uuid4())
+    ca=tmp_path/"hatchet-ca.pem"
     ca.write_bytes(b"fixture CA")
     calls=[]
     class Stub:
         def __init__(self,channel): calls.append(("stub",channel))
         def CancelTasks(self,request,*,metadata,timeout):
             calls.append(("cancel",list(request.external_ids),metadata,timeout))
-            return SimpleNamespace(cancelled_tasks=[native_run])
+            return SimpleNamespace(cancelled_tasks=[native_run,child_run,activity])
     class Channel:
         def close(self): calls.append(("closed",))
     channel=Channel()
@@ -91,19 +93,29 @@ def test_cancel_ack_cannot_assert_descendant_cleanup(monkeypatch,tmp_path):
     api.hatchet._client=SimpleNamespace(config=SimpleNamespace(token="fixture-scoped-token",
         host_port="127.0.0.1:27077",tls_config=SimpleNamespace(strategy="tls",
             root_ca_file=str(ca),server_name="127.0.0.1")))
+    status_ids=[]
+    class Runs:
+        def get_status(self,identity):
+            status_ids.append(identity)
+            return SimpleNamespace(value=activity_status if identity==activity else "CANCELLED")
+    api.hatchet.runs=Runs()
     cleanup=[]
     api.cleanup_verifier=lambda run_id:cleanup.append(run_id) or False
-    result = api.cancel_subtree(run_id=str(uuid4()), native_run_id=native_run, idempotency_key="c")
-    assert result == {"applied": True, "cleanup_proven": False}
+    result = api.cancel_subtree(run_id=str(uuid4()), native_run_id=native_run,
+        native_run_ids=[child_run],activity_ids=[activity],idempotency_key="c")
+    assert result == {"applied": expected_applied, "cleanup_proven": False}
     assert calls[0]==("channel","127.0.0.1:27077",(("grpc.ssl_target_name_override","127.0.0.1"),))
-    assert calls[2]==("cancel",[native_run],(("authorization","Bearer fixture-scoped-token"),),12)
-    assert calls[-1]==("closed",) and cleanup
+    assert calls[2]==("cancel",[native_run,child_run,activity],(("authorization","Bearer fixture-scoped-token"),),12)
+    assert calls[-1]==("closed",)
+    assert bool(cleanup)==expected_applied
+    assert status_ids==[native_run,child_run,activity]
 
 
 def test_native_failure_reconciliation_requires_exact_logical_binding_and_hides_engine_diagnostic():
     logical=str(uuid4()); native_id="native-failed"
     native=SimpleNamespace(metadata=SimpleNamespace(id=native_id),
-        input={"run_id":logical,"root_run_id":logical},status=SimpleNamespace(value="FAILED"),
+        input={"input":{"run_id":logical,"root_run_id":logical},"parents":[],
+            "triggers":{"filter_payload":None}},status=SimpleNamespace(value="FAILED"),
         started_at=None,finished_at=None,error_message="sensitive engine diagnostic")
     class Runs:
         def get(self,run_id): return SimpleNamespace(run=native)
@@ -113,6 +125,8 @@ def test_native_failure_reconciliation_requires_exact_logical_binding_and_hides_
     assert failure["failure"]=={"phase":"native_execution","code":"native_workflow_failed",
         "detail":"The native workflow failed before a verified logical result was stored."}
     assert "sensitive engine diagnostic" not in repr(failure)
+    native.input={"run_id":logical,"root_run_id":logical}  # legacy fixture input remains accepted
+    assert api.inspect_prestart_failure(logical_run_id=logical,native_run_id=native_id)["state"]=="failed"
     native.input={"run_id":str(uuid4()),"root_run_id":str(uuid4())}
     with pytest.raises(GatewayError,match="stored logical root binding"):
         api.inspect_prestart_failure(logical_run_id=logical,native_run_id=native_id)
@@ -123,7 +137,7 @@ def test_schedule_entry_uses_only_exact_native_fire_record():
     additional={"autonomy_schedule_id":schedule,"autonomy_command_id":"create-command"}
     fired_at="2030-01-02T03:04:05Z"
     run=SimpleNamespace(metadata=SimpleNamespace(id=native_run),
-        input={"schedule_id":schedule},additional_metadata=additional,
+        input={"input":{"schedule_id":schedule},"parents":[],"triggers":{"filter_payload":None}},additional_metadata=additional,
         triggered_by=SimpleNamespace(parent_workflow_run_id=None,cron_parent_id="native-cron",event_id=None))
     class Runs:
         def __init__(self):self.requested=[]
