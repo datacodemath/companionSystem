@@ -137,6 +137,30 @@ def test_native_failure_reconciliation_requires_exact_logical_binding_and_hides_
         api.inspect_prestart_failure(logical_run_id=logical,native_run_id=native_id)
 
 
+def test_root_binding_proof_reads_exact_native_id_coordinator_shape_and_project():
+    api, _, _ = adapter()
+    logical = str(uuid4()); native_id = "native-root"
+    native = SimpleNamespace(
+        metadata=SimpleNamespace(id=native_id, workflow_name="autonomy-coordinator-v1"),
+        input={"input":{"project_id":"project","task_id":"task","run_id":logical,
+            "root_run_id":logical,"parent_run_id":None},"parents":{},"triggers":{}},
+    )
+    class Runs:
+        def get(self, identity):
+            assert identity == native_id
+            return SimpleNamespace(run=native)
+    api.hatchet.runs = Runs()
+    proof = api.verify_root_native_identity(logical_run_id=logical, native_run_id=native_id)
+    assert proof["project_id"] == "project" and proof["root_run_id"] == logical
+    native.input["input"].pop("parent_run_id")
+    with pytest.raises(GatewayError, match="coordinator root envelope"):
+        api.verify_root_native_identity(logical_run_id=logical, native_run_id=native_id)
+    native.input["input"]["parent_run_id"] = None
+    native.metadata.workflow_name = "autonomy-activity-v1"
+    with pytest.raises(GatewayError, match="coordinator workflow"):
+        api.verify_root_native_identity(logical_run_id=logical, native_run_id=native_id)
+
+
 def test_schedule_entry_uses_only_exact_native_fire_record():
     schedule=str(uuid4()); native_run="native-scheduled-run"
     additional={"autonomy_schedule_id":schedule,"autonomy_command_id":"create-command"}

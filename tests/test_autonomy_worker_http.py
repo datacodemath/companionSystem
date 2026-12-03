@@ -18,6 +18,7 @@ models=importlib.util.module_from_spec(spec);spec.loader.exec_module(models)
 class Service:
     calls=0
     stop_calls=[]
+    binding_calls=[]
     @contextmanager
     def connect(self):
         class Conn:
@@ -35,6 +36,9 @@ class Service:
         self.stop_calls.append(attempt_id)
         return {"stop_requested":False,"reason":None,"state":"running","root_state":"running",
                 "admission_closed":False,"deadline_at":"2030-01-01T00:00:00+00:00","remaining_seconds":42}
+    def bind_root_native(self,run_id,native_run_id):
+        self.binding_calls.append((run_id,native_run_id))
+        return {"run_id":run_id,"native_run_id":native_run_id,"state":"queued","replayed":False}
 
 
 def app_for(project="project"):
@@ -170,3 +174,23 @@ def test_commit_turn_cas_outcome_survives_worker_http_boundary():
     assert result["children"]==[]
     assert result["outcome"]["status"]=="conflict"
     assert result["output_override"]["status"]=="partial"
+
+
+def test_root_native_binding_rpc_is_explicitly_scoped_and_preserves_wire_shape():
+    app=FastAPI(); service=Service()
+    grant=WorkerGrant("pilot","worker-owner",frozenset({"project"}),frozenset({"bind_root_native"}))
+    install_worker_routes(app,service=service,settings=None,
+        grants={("pilot","provider"):grant},canonical_task_model=models.TaskInput,
+        canonical_output_model=models.TaskOutput,
+        binding_matcher=lambda settings,token:SimpleNamespace(route="pilot",worker_id="provider") if token=="worker-only" else None)
+    with TestClient(app) as client:
+        response=client.post('/autonomy-worker/bind_root_native',
+            json={"arguments":{"run_id":"run","native_run_id":"native-root"}},
+            headers={"Authorization":"Bearer worker-only"})
+        assert response.status_code==200
+        assert response.json()["result"]["native_run_id"]=="native-root"
+        denied=client.post('/autonomy-worker/bind_root_native',
+            json={"arguments":{"run_id":"run","native_run_id":"native-root","principal_id":"owner"}},
+            headers={"Authorization":"Bearer worker-only"})
+        assert denied.status_code==403
+    assert service.binding_calls==[("run","native-root")]

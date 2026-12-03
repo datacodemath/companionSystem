@@ -2411,11 +2411,13 @@ class PostgresAutonomyService:
                     logical_run_id=data["entity_id"], input_envelope=payload,
                     idempotency_key=f"autonomy-root:{data['entity_id']}")
                 native_id = str(binding["native_run_id"])
+                # The dispatching process owns this native start, so its
+                # response is already server-observed.  Use the same locked
+                # binding transaction as the worker callback; this also makes
+                # a callback that won the ACK race idempotent and state-safe.
+                self._record_root_binding(data["entity_id"], native_id)
                 with self.connect() as conn:
-                    conn.execute("UPDATE autonomy_runs SET native_run_id=%s,state='queued' WHERE run_id=%s AND native_run_id IS NULL",
-                                 (native_id,data["entity_id"]))
                     conn.execute("UPDATE autonomy_outbox SET state='bound',bound_at=now() WHERE id=%s", (data["id"],))
-                    conn.execute("UPDATE autonomy_commands SET binding_state='bound' WHERE run_id=%s", (data["entity_id"],))
             elif data["kind"] == "schedule":
                 with self.connect() as conn:
                     schedule=conn.execute("SELECT enabled FROM autonomy_schedules WHERE schedule_id=%s",(data["entity_id"],)).fetchone()
@@ -2516,31 +2518,123 @@ class PostgresAutonomyService:
         except Exception as exc:
             # Never blindly retry a request after the engine may have accepted it.
             with self.connect() as conn:
-                conn.execute("UPDATE autonomy_outbox SET state='uncertain',last_error=%s WHERE id=%s",
-                             (type(exc).__name__,data["id"]))
                 if data["kind"] == "root_run":
-                    conn.execute("UPDATE autonomy_runs SET state='uncertain',failure=%s WHERE run_id=%s",
-                                 (json.dumps({"phase":"native_binding","code":"indeterminate","detail":"engine acknowledgement was not confirmed"}),data["entity_id"]))
-                    conn.execute("UPDATE autonomy_commands SET binding_state='uncertain' WHERE run_id=%s", (data["entity_id"],))
+                    # The engine ACK can be lost after the callback binds the
+                    # root.  Recheck under the root lock before fencing it as
+                    # indeterminate; never regress a running or terminal run.
+                    from .autonomy_budgets import RootBudgetGuard
+                    locked_root = False
+                    try:
+                        RootBudgetGuard.lock_root(conn, data["entity_id"])
+                        locked_root = True
+                    except GatewayError:
+                        # The outbox row can outlive a manually removed or
+                        # malformed logical row; keep the outbox fenced below.
+                        pass
+                    # This is deliberately a fresh read after the root lock.
+                    # A worker callback may have won the ACK race while the
+                    # exception was being classified.
+                    existing = (conn.execute(
+                        "SELECT native_run_id,state,admission_closed FROM autonomy_runs WHERE run_id=%s FOR UPDATE",
+                        (data["entity_id"],)).fetchone() if locked_root else None)
+                    native = (existing["native_run_id"] if isinstance(existing, dict) else existing[0]) if existing else None
+                    current_state = (existing["state"] if isinstance(existing, dict) else existing[1]) if existing else None
+                    admission_closed = (existing["admission_closed"] if isinstance(existing, dict) else existing[2]) if existing else False
+                    if native:
+                        conn.execute("UPDATE autonomy_outbox SET state='bound',bound_at=now(),last_error=NULL WHERE id=%s", (data["id"],))
+                        conn.execute("UPDATE autonomy_commands SET binding_state='bound' WHERE run_id=%s", (data["entity_id"],))
+                    elif admission_closed or current_state in {"cancelling", "cancelled", "succeeded", "partial", "blocked", "failed"}:
+                        # A late dispatch exception must not reopen a run that
+                        # was already fenced or terminally reconciled.
+                        conn.execute("UPDATE autonomy_outbox SET state='uncertain',last_error=%s WHERE id=%s",
+                                     (type(exc).__name__,data["id"]))
+                    else:
+                        conn.execute("UPDATE autonomy_outbox SET state='uncertain',last_error=%s WHERE id=%s",
+                                     (type(exc).__name__,data["id"]))
+                        conn.execute("UPDATE autonomy_runs SET state='uncertain',failure=%s WHERE run_id=%s",
+                                     (json.dumps({"phase":"native_binding","code":"indeterminate","detail":"engine acknowledgement was not confirmed"}),data["entity_id"]))
+                        conn.execute("UPDATE autonomy_commands SET binding_state='uncertain' WHERE run_id=%s", (data["entity_id"],))
                 elif data["kind"] in {"cancel_run","disable_schedule","schedule"}:
-                    conn.execute("UPDATE autonomy_outbox SET state='uncertain' WHERE id=%s",(data["id"],))
+                    conn.execute("UPDATE autonomy_outbox SET state='uncertain',last_error=%s WHERE id=%s",
+                                 (type(exc).__name__,data["id"]))
             return True
         return True
 
-    def reconcile_root_binding(self, run_id: str, native_run_id: str) -> None:
-        """Authorized reconciliation hook after querying Hatchet by stable child key."""
+    def _record_root_binding(self, run_id: str, native_run_id: str) -> dict[str, Any]:
+        """Record a server-observed root binding under the shared root lock."""
+        from .autonomy_budgets import RootBudgetGuard
+        if not isinstance(native_run_id, str) or not native_run_id.strip():
+            raise GatewayError("invalid_input", "native run identity is required")
         with self.connect() as conn:
-            row = conn.execute("SELECT state,native_run_id FROM autonomy_runs WHERE run_id=%s FOR UPDATE",(run_id,)).fetchone()
+            _root, budget, locked = RootBudgetGuard.lock_root(conn, run_id)
+            row = conn.execute("SELECT project_id,root_run_id,parent_run_id,state,native_run_id,failure,admission_closed "
+                               "FROM autonomy_runs WHERE run_id=%s FOR UPDATE", (run_id,)).fetchone()
             if not row:
-                raise GatewayError("not_found","run not found")
-            state, existing = (row["state"],row["native_run_id"]) if isinstance(row,dict) else row
-            if existing and existing != native_run_id:
-                raise GatewayError("conflict","logical run already has a different native binding")
-            if state not in {"uncertain","accepted","queued"}:
-                raise GatewayError("conflict","run is not eligible for binding reconciliation")
-            conn.execute("UPDATE autonomy_runs SET native_run_id=%s,state='queued' WHERE run_id=%s",(native_run_id,run_id))
+                raise GatewayError("not_found", "run not found")
+            d = dict(row) if isinstance(row, dict) else dict(zip(
+                ("project_id", "root_run_id", "parent_run_id", "state", "native_run_id", "failure", "admission_closed"), row))
+            if str(d["root_run_id"]) != str(run_id) or d["parent_run_id"] is not None:
+                raise GatewayError("conflict", "only a logical root can receive a root native binding")
+            existing = d["native_run_id"]
+            if existing and str(existing) != native_run_id:
+                raise GatewayError("conflict", "logical run already has a different native binding")
+            if existing:
+                # A callback replay must not turn a running, terminal, or
+                # cancellation-closed run back into queued execution.
+                conn.execute("UPDATE autonomy_outbox SET state='bound',bound_at=now(),last_error=NULL "
+                             "WHERE kind='root_run' AND entity_id=%s", (run_id,))
+                conn.execute("UPDATE autonomy_commands SET binding_state='bound' WHERE run_id=%s", (run_id,))
+                return {"run_id": str(run_id), "native_run_id": native_run_id,
+                        "state": d["state"], "replayed": True}
+
+            failure = d["failure"] if isinstance(d["failure"], dict) else {}
+            recovery = (d["state"] == "uncertain"
+                        and failure.get("phase") == "native_binding"
+                        and failure.get("code") == "indeterminate")
+            if d["admission_closed"] or budget["root_admission_closed"] or locked["state"] in {"cancelling", "cancelled"}:
+                raise GatewayError("conflict", "root binding is fenced by cancellation or terminal cleanup")
+            if d["state"] not in {"accepted", "queued"} and not recovery:
+                raise GatewayError("conflict", "run is not eligible for binding reconciliation")
+            if recovery:
+                attempts = conn.execute("WITH RECURSIVE tree(run_id) AS (SELECT %s::uuid UNION ALL "
+                    "SELECT c.run_id FROM autonomy_runs c JOIN tree p ON c.parent_run_id=p.run_id) "
+                    "SELECT count(*) AS n FROM autonomy_attempts a JOIN tree USING(run_id)", (run_id,)).fetchone()["n"]
+                admissions = conn.execute("WITH RECURSIVE tree(run_id) AS (SELECT %s::uuid UNION ALL "
+                    "SELECT c.run_id FROM autonomy_runs c JOIN tree p ON c.parent_run_id=p.run_id) "
+                    "SELECT count(*) AS n FROM autonomy_turn_admissions a JOIN tree USING(run_id)", (run_id,)).fetchone()["n"]
+                if attempts or admissions:
+                    raise GatewayError("conflict", "post-admission native uncertainty cannot be reopened")
+            conn.execute("UPDATE autonomy_runs SET native_run_id=%s,state='queued',failure=NULL WHERE run_id=%s",
+                         (native_run_id, run_id))
             conn.execute("UPDATE autonomy_outbox SET state='bound',bound_at=now() WHERE kind='root_run' AND entity_id=%s",(run_id,))
             conn.execute("UPDATE autonomy_commands SET binding_state='bound' WHERE run_id=%s",(run_id,))
+            return {"run_id": str(run_id), "native_run_id": native_run_id,
+                    "state": "queued", "replayed": False}
+
+    def bind_root_native(self, run_id: str, native_run_id: str) -> dict[str, Any]:
+        """Worker callback: independently prove and bind the root coordinator."""
+        verifier = getattr(self.native_adapter, "verify_root_native_identity", None)
+        if verifier is None:
+            raise GatewayError("unavailable", "native root identity verifier is not configured")
+        # Resolve the logical root first so an unknown/out-of-scope callback
+        # cannot use this endpoint to probe arbitrary native run identities.
+        with self.connect() as conn:
+            row = conn.execute("SELECT r.project_id,r.task_id FROM autonomy_runs r WHERE r.run_id=%s", (run_id,)).fetchone()
+        if not row:
+            raise GatewayError("not_found", "run not found")
+        project, task_id = ((row["project_id"], row["task_id"]) if isinstance(row, dict) else (row[0], row[1]))
+        proof = verifier(logical_run_id=run_id, native_run_id=native_run_id)
+        if not isinstance(proof, dict) or proof.get("run_id") != run_id or proof.get("root_run_id") != run_id:
+            raise GatewayError("conflict", "native run proof is not bound to the logical root")
+        if proof.get("project_id") != project:
+            raise GatewayError("conflict", "native coordinator project does not match the logical root")
+        if proof.get("task_id") != task_id:
+            raise GatewayError("conflict", "native coordinator task does not match the logical root")
+        return self._record_root_binding(run_id, native_run_id)
+
+    def reconcile_root_binding(self, run_id: str, native_run_id: str) -> dict[str, Any]:
+        """Compatibility alias for the strict worker root-binding RPC."""
+        return self.bind_root_native(run_id, native_run_id)
 
     def record_native_status(self, run_id: str, native_run_id: str, state: str,
                              *, started_at: Any = None, finished_at: Any = None,

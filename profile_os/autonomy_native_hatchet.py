@@ -17,6 +17,7 @@ from .autonomy_mcp import GatewayError
 
 
 SCHEDULE_ENTRY_WORKFLOW = "autonomy-schedule-entry-v1"
+COORDINATOR_WORKFLOW = "autonomy-coordinator-v1"
 
 
 class ScheduleEntryInput(BaseModel):
@@ -153,6 +154,48 @@ class PinnedHatchetAdapter:
         self.input_model = coordinator_input_model
         self.schedule_entry_name = schedule_entry_name
         self.cleanup_verifier = cleanup_verifier
+
+    def verify_root_native_identity(self, *, logical_run_id: str,
+                                    native_run_id: str) -> dict[str, Any]:
+        """Read and validate the native coordinator before accepting a callback.
+
+        A worker callback is not evidence that a native run belongs to this
+        logical root.  The gateway therefore performs its own exact Hatchet
+        read, including the native metadata id and the unwrapped, strict
+        coordinator input.  The workflow name check is conditional only for
+        older SDK read models which do not expose it; the strict coordinator
+        model still excludes ordinary activity inputs.
+        """
+        UUID(logical_run_id)
+        if not isinstance(native_run_id, str) or not native_run_id.strip():
+            raise GatewayError("invalid_input", "native run identity is required")
+        details = self.hatchet.runs.get(native_run_id)
+        native = getattr(details, "run", None)
+        metadata = getattr(native, "metadata", None)
+        if native is None or getattr(metadata, "id", None) != native_run_id:
+            raise GatewayError("conflict", "native run identity does not match its metadata")
+        workflow_name = (getattr(metadata, "workflow_name", None)
+                         or getattr(native, "workflow_name", None))
+        if workflow_name is not None and workflow_name != COORDINATOR_WORKFLOW:
+            raise GatewayError("conflict", "native run is not the registered coordinator workflow")
+        try:
+            payload = _unwrap_native_input(getattr(native, "input", None))
+            # CoordinatorInput carries this field explicitly.  Requiring the
+            # discriminator prevents a legacy/ordinary activity envelope with
+            # the same run/root IDs from being accepted by a permissive model
+            # whose default would otherwise fill it with None.
+            if "parent_run_id" not in payload:
+                raise GatewayError("conflict", "native run input is not a coordinator root envelope")
+            value = self.input_model.model_validate(payload)
+        except Exception as exc:
+            raise GatewayError("conflict", "native run input is not a coordinator root envelope") from exc
+        if (value.run_id != logical_run_id or value.root_run_id != logical_run_id
+                or getattr(value, "parent_run_id", None) is not None
+                or getattr(value, "depth", 0) != 0 or getattr(value, "turn", 0) != 0):
+            raise GatewayError("conflict", "native run input is not bound to the logical root")
+        return {"native_run_id": native_run_id, "run_id": value.run_id,
+                "root_run_id": value.root_run_id, "project_id": value.project_id,
+                "task_id": value.task_id}
 
     def start_root(self, *, logical_run_id: str, input_envelope: dict, idempotency_key: str) -> dict:
         from hatchet_sdk.types.trigger import TriggerWorkflowOptions

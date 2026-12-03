@@ -269,6 +269,109 @@ def test_idempotent_admission_and_changed_payload_conflict(service):
         assert envelope["deadline_at"]==budget.isoformat()
 
 
+def test_root_native_binding_verifies_project_and_reopens_only_prelaunch_uncertainty(service):
+    svc, connect, _ = service
+    root = admit(svc, "root-native-bind")
+    native_id = "native-root-bind"
+    class Native:
+        task_id = root["task_id"]
+        def verify_root_native_identity(self, *, logical_run_id, native_run_id):
+            assert native_run_id.startswith("native-root-")
+            return {"run_id": logical_run_id, "root_run_id": logical_run_id,
+                    "project_id": "garden", "task_id": self.task_id,
+                    "native_run_id": native_run_id}
+    native = Native(); svc.native_adapter = native
+    bound = svc.bind_root_native(root["run_id"], native_id)
+    assert bound["state"] == "queued" and not bound["replayed"]
+    with connect() as conn:
+        row = conn.execute("select native_run_id,state,failure from autonomy_runs where run_id=%s", (root["run_id"],)).fetchone()
+        assert row == {"native_run_id": native_id, "state": "queued", "failure": None}
+        assert conn.execute("select state from autonomy_outbox where kind='root_run' and entity_id=%s", (root["run_id"],)).fetchone()["state"] == "bound"
+    with connect() as conn:
+        conn.execute("update autonomy_runs set state='running' where run_id=%s", (root["run_id"],))
+    replay = svc.bind_root_native(root["run_id"], native_id)
+    assert replay["replayed"] and replay["state"] == "running"
+    native.task_id = "wrong-task"
+    with pytest.raises(GatewayError, match="task does not match"):
+        svc.bind_root_native(root["run_id"], native_id)
+    native.task_id = root["task_id"]
+
+    uncertain = admit(svc, "root-native-uncertain", task_id="root-native-uncertain")
+    with connect() as conn:
+        conn.execute("update autonomy_runs set state='uncertain',failure=%s where run_id=%s",
+                     (json.dumps({"phase":"native_binding","code":"indeterminate"}), uncertain["run_id"]))
+    uncertain_native = "native-root-uncertain"
+    native.task_id = uncertain["task_id"]
+    reopened = svc.bind_root_native(uncertain["run_id"], uncertain_native)
+    assert reopened["state"] == "queued"
+
+    closed = admit(svc, "root-native-closed", task_id="root-native-closed")
+    native.task_id = closed["task_id"]
+    with connect() as conn:
+        conn.execute("update autonomy_runs set state='cancelled',admission_closed=true where run_id=%s", (closed["run_id"],))
+    with pytest.raises(GatewayError, match="fenced"):
+        svc.bind_root_native(closed["run_id"], "native-root-closed")
+
+    admitted = admit(svc, "root-native-admitted", task_id="root-native-admitted")
+    native.task_id = admitted["task_id"]
+    with connect() as conn:
+        conn.execute("update autonomy_runs set state='uncertain',failure=%s where run_id=%s",
+                     (json.dumps({"phase":"native_binding","code":"indeterminate"}), admitted["run_id"]))
+        conn.execute("insert into autonomy_turn_admissions(run_id,turn,root_run_id,attempt_id,state) values(%s,0,%s,%s,'admitted')",
+                     (admitted["run_id"], admitted["run_id"], str(uuid.uuid4())))
+    with pytest.raises(GatewayError, match="post-admission"):
+        svc.bind_root_native(admitted["run_id"], "native-root-admitted")
+
+
+def test_root_dispatch_lost_ack_does_not_regress_worker_bound_running_state(service, monkeypatch):
+    svc, connect, _ = service
+    root = admit(svc, "root-native-dispatch", task_id="root-native-dispatch")
+    entered = threading.Event(); release = threading.Event()
+    native_id = "native-root-dispatch"
+    class Native:
+        def start_root(self, **_kwargs):
+            entered.set()
+            assert release.wait(5)
+            raise GatewayError("indeterminate", "lost engine ACK")
+        def verify_root_native_identity(self, *, logical_run_id, native_run_id):
+            return {"run_id": logical_run_id, "root_run_id": logical_run_id,
+                    "project_id": "garden", "task_id": root["task_id"],
+                    "native_run_id": native_run_id}
+    svc.native_adapter = Native()
+    # Hold the dispatcher's root lock after the failure is observed.  The
+    # callback binds on another connection during that interval; the handler
+    # must read the fresh row after acquiring the lock, not classify a stale
+    # pre-lock snapshot.
+    from profile_os.autonomy_budgets import RootBudgetGuard
+    original_lock = RootBudgetGuard.lock_root
+    dispatch_thread = {}
+    lock_entered = threading.Event(); release_lock = threading.Event()
+    def lock_with_race(conn, run_id):
+        if threading.get_ident() == dispatch_thread.get("id") and not lock_entered.is_set():
+            lock_entered.set()
+            assert release_lock.wait(5)
+        return original_lock(conn, run_id)
+    monkeypatch.setattr(RootBudgetGuard, "lock_root", staticmethod(lock_with_race))
+    with connect() as conn:
+        outbox_id = conn.execute("select id from autonomy_outbox where kind='root_run' and entity_id=%s", (root["run_id"],)).fetchone()["id"]
+    def dispatch():
+        dispatch_thread["id"] = threading.get_ident()
+        svc.dispatch_outbox_once(outbox_id)
+    worker = threading.Thread(target=dispatch)
+    worker.start(); assert entered.wait(5); release.set()
+    # The lock hook is reached only while classifying the failed dispatch.
+    assert lock_entered.wait(5)
+    svc.bind_root_native(root["run_id"], native_id)
+    with connect() as conn:
+        conn.execute("update autonomy_runs set state='running' where run_id=%s", (root["run_id"],))
+    release_lock.set(); worker.join(5); assert not worker.is_alive()
+    with connect() as conn:
+        row = conn.execute("select state,native_run_id from autonomy_runs where run_id=%s", (root["run_id"],)).fetchone()
+        outbox = conn.execute("select state from autonomy_outbox where id=%s", (outbox_id,)).fetchone()
+    assert row == {"state": "running", "native_run_id": native_id}
+    assert outbox["state"] == "bound"
+
+
 def test_status_read_reconciles_native_prestart_failure_and_stops_result_polling(service):
     svc,connect,_=service
     run=admit(svc)
