@@ -1237,14 +1237,15 @@ def test_usage_is_receipt_bound_immutable_and_aggregated(service):
         svc.append_attempt_usage(attempt,[{key:value for key,value in conflicting.items() if key!="evidence"}],**receipt_args)
 
 
-def test_unverified_attempt_accepts_only_exact_unknown_usage_placeholder(service):
+@pytest.mark.parametrize("missing_session",[False,True])
+def test_unverified_attempt_accepts_only_exact_unknown_usage_placeholder(service,missing_session):
     svc,connect,_=service
     now=datetime.now(timezone.utc).isoformat()
 
     def prepare(task_id, *, model="unknown", tokens_reason="incomplete", known_count=False):
         run=admit(svc,"unknown-usage-"+task_id,task_id=task_id)
         aid=str(uuid.uuid4()); pid=5000+len(task_id)
-        session="unknown-session-"+task_id
+        session=None if missing_session else "unknown-session-"+task_id
         svc.start_attempt({"attempt_id":aid,"run_id":run["run_id"],"turn":0,"attempt_no":1,
             "observed_profile":"trace","profile_mode":"conversation","hydration_mode":"conversation",
             "sandbox_id":"unknown-usage-sandbox","provider_session_id":session,

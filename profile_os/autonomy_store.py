@@ -2761,7 +2761,8 @@ class PostgresAutonomyService:
                 and set(evidence)=={"session_id","source","usage"}
                 and evidence.get("usage")=="incomplete"
                 and evidence.get("source")=="codex_rollout"
-                and isinstance(evidence.get("session_id"),str) and bool(evidence["session_id"])
+                and (evidence.get("session_id") is None
+                     or isinstance(evidence.get("session_id"),str) and bool(evidence["session_id"]))
             )
 
         with self.connect() as conn:
