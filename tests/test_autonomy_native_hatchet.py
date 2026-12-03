@@ -207,3 +207,24 @@ def test_prerequisite_failure_reads_completed_bound_coordinator_only():
         with pytest.raises(GatewayError):
             api.inspect_prerequisite_failure(logical_run_id=root, native_run_id=native_id)
         native.output[key] = saved
+
+
+def test_child_binding_checks_native_workflow_envelope_and_parent_task_edge():
+    api, _, _ = adapter()
+    root, child, native_id, parent_id, parent_task = (str(uuid4()) for _ in range(5))
+    payload = dict(project_id='project', task_id='child', run_id=child, root_run_id=root, parent_run_id=root)
+    native = SimpleNamespace(metadata=SimpleNamespace(id=native_id), workflow_id='workflow-id',
+        parent_task_external_id=parent_task, input=payload, additional_metadata={'hatchet__parent_workflow_run_id': parent_id})
+    parent = SimpleNamespace(metadata=SimpleNamespace(id=parent_id), input={**payload, 'run_id': root, 'task_id': 'root', 'parent_run_id': None})
+    api.hatchet.runs = SimpleNamespace(get=lambda rid: SimpleNamespace(run=native, tasks=[SimpleNamespace(workflow_run_external_id=native_id, parent_task_external_id=parent_task)]) if rid == native_id else
+        SimpleNamespace(run=parent, tasks=[SimpleNamespace(task_external_id=parent_task)]))
+    api.hatchet.workflows = SimpleNamespace(get=lambda _: SimpleNamespace(name='autonomy-coordinator-v1'))
+    proof = api.verify_child_native_identity(logical_run_id=child, native_run_id=native_id, native_parent_run_id=parent_id)
+    assert proof == payload
+    native.parent_task_external_id = str(uuid4())
+    with pytest.raises(GatewayError, match='exact parent'):
+        api.verify_child_native_identity(logical_run_id=child, native_run_id=native_id, native_parent_run_id=parent_id)
+    native.parent_task_external_id = parent_task
+    native.workflow_id = None
+    with pytest.raises(GatewayError, match='identity missing'):
+        api.verify_child_native_identity(logical_run_id=child, native_run_id=native_id, native_parent_run_id=parent_id)

@@ -199,6 +199,53 @@ class PinnedHatchetAdapter:
                 "root_run_id": value.root_run_id, "project_id": value.project_id,
                 "task_id": value.task_id}
 
+    def verify_child_native_identity(self, *, logical_run_id: str,
+                                     native_run_id: str, native_parent_run_id: str) -> dict[str, Any]:
+        """Prove the engine's exact coordinator envelope and parent task edge."""
+        UUID(logical_run_id)
+        details = self.hatchet.runs.get(native_run_id)
+        native = getattr(details, "run", None)
+        if getattr(getattr(native, "metadata", None), "id", None) != native_run_id:
+            raise GatewayError("conflict", "native child identity mismatch")
+        name = (getattr(getattr(native, "metadata", None), "workflow_name", None)
+                or getattr(native, "workflow_name", None))
+        if name is None:
+            workflow_id = getattr(native, "workflow_id", None)
+            if not workflow_id:
+                raise GatewayError("conflict", "native child workflow identity missing")
+            name = self.hatchet.workflows.get(workflow_id).name
+        if name != COORDINATOR_WORKFLOW:
+            raise GatewayError("conflict", "native child is not the registered coordinator")
+        payload = _unwrap_native_input(getattr(native, "input", None))
+        value = self.input_model.model_validate(payload)
+        if value.run_id != logical_run_id or not value.parent_run_id or value.root_run_id == logical_run_id:
+            raise GatewayError("conflict", "native child coordinator ancestry mismatch")
+        parent_details = self.hatchet.runs.get(native_parent_run_id)
+        parent = getattr(parent_details, "run", None)
+        if getattr(getattr(parent, "metadata", None), "id", None) != native_parent_run_id:
+            raise GatewayError("conflict", "native parent identity mismatch")
+        parent_input = self.input_model.model_validate(_unwrap_native_input(getattr(parent, "input", None)))
+        tasks = getattr(parent_details, "tasks", None) or []
+        parent_task = getattr(native, "parent_task_external_id", None)
+        parent_tasks = {getattr(task, "task_external_id", None) for task in tasks}
+        child_tasks = getattr(details, "tasks", None) or []
+        additional = getattr(native, "additional_metadata", None) or {}
+        # SDK1.46's V1 workflow read leaves run.parent_task_external_id null,
+        # while the task summary retains the engine's actual parent task edge.
+        edge_proven = (len(child_tasks) == 1 and
+            getattr(child_tasks[0], "workflow_run_external_id", None) == native_run_id and
+            getattr(child_tasks[0], "parent_task_external_id", None) in parent_tasks and
+            getattr(child_tasks[0], "parent_task_external_id", None) is not None)
+        if (parent_input.run_id != value.parent_run_id
+                or parent_input.project_id != value.project_id
+                or parent_input.root_run_id != value.root_run_id
+                or not tasks or len(tasks) > 8 or not edge_proven
+                or (parent_task is not None and parent_task not in parent_tasks)
+                or additional.get("hatchet__parent_workflow_run_id") != native_parent_run_id):
+            raise GatewayError("conflict", "native child lacks the exact parent coordinator task edge")
+        return {key: getattr(value, key) for key in
+                ("run_id", "root_run_id", "parent_run_id", "project_id", "task_id")}
+
     def start_root(self, *, logical_run_id: str, input_envelope: dict, idempotency_key: str) -> dict:
         from hatchet_sdk.types.trigger import TriggerWorkflowOptions
         UUID(logical_run_id)

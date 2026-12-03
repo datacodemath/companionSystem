@@ -1642,3 +1642,57 @@ def test_domain_terminal_cause_is_visible_and_bound_to_immutable_receipt(service
     assert svc.get_result('owner', root['run_id'], None)['task_output']['status'] == state
     with connect() as conn:
         assert conn.execute("select count(*) n from autonomy_attempts where run_id=%s", (root['run_id'],)).fetchone()['n'] == 0
+
+
+@pytest.mark.parametrize('state', ['queued', 'running', 'waiting', 'succeeded', 'failed', 'blocked'])
+def test_child_native_binding_replay_preserves_every_domain_state(service, state):
+    svc, connect, _ = service
+    root = admit(svc)
+    child, parent_native, native = (str(uuid.uuid4()) for _ in range(3))
+    with connect() as conn:
+        conn.execute("update autonomy_runs set native_run_id=%s,state='running' where run_id=%s", (parent_native, root['run_id']))
+        conn.execute("insert into autonomy_tasks(task_id,project_id,parent_task_id,persona,canonical_input,canonical_input_hash) values(%s,'garden',%s,'trace','{}',%s)", (child,root['task_id'],'a'*64))
+        conn.execute("insert into autonomy_runs(run_id,task_id,project_id,root_run_id,parent_run_id,state,origin,spawn_turn,intent_state,project_version_read) values(%s,%s,'garden',%s,%s,'accepted','agent_spawn',0,'ready',1)", (child,child,root['run_id'],root['run_id']))
+        conn.execute("insert into autonomy_turn_children(parent_run_id,turn,child_run_id,intent_id,task_id) values(%s,0,%s,%s,%s)", (root['run_id'],child,child,child))
+    proof = dict(run_id=child,root_run_id=root['run_id'],parent_run_id=root['run_id'],project_id='garden',task_id=child)
+    class Native:
+        def verify_child_native_identity(self, **kw):
+            if kw['native_run_id'] != native: raise GatewayError('conflict','wrong native child')
+            return proof
+    svc.native_adapter = Native()
+    svc.bind_child_native(child, native, parent_native)
+    with connect() as conn:
+        conn.execute("update autonomy_runs set state=%s,receipt_hash=%s where run_id=%s", (state,'e'*64,child))
+        before = dict(conn.execute("select * from autonomy_runs where run_id=%s", (child,)).fetchone())
+    svc.bind_child_native(child, native, parent_native)
+    with connect() as conn:
+        assert dict(conn.execute("select * from autonomy_runs where run_id=%s", (child,)).fetchone()) == before
+    with pytest.raises(GatewayError): svc.bind_child_native(child, str(uuid.uuid4()), parent_native)
+    with connect() as conn:
+        conn.execute("update autonomy_runs set admission_closed=true where run_id=%s", (root['run_id'],))
+    with pytest.raises(GatewayError, match='fenced'): svc.bind_child_native(child, native, parent_native)
+
+
+@pytest.mark.parametrize('defect', ['unready', 'uncommitted', 'wrong_project', 'cancel_race'])
+def test_child_initial_binding_rejects_unproven_or_cancelled_intents(service, defect):
+    svc, connect, _ = service
+    root = admit(svc)
+    child, native, parent_native = (str(uuid.uuid4()) for _ in range(3))
+    with connect() as conn:
+        conn.execute("update autonomy_runs set native_run_id=%s,state='running' where run_id=%s", (parent_native,root['run_id']))
+        conn.execute("insert into autonomy_tasks(task_id,project_id,parent_task_id,persona,canonical_input,canonical_input_hash) values(%s,'garden',%s,'trace','{}',%s)", (child,root['task_id'],'a'*64))
+        conn.execute("insert into autonomy_runs(run_id,task_id,project_id,root_run_id,parent_run_id,state,origin,spawn_turn,intent_state,project_version_read) values(%s,%s,'garden',%s,%s,'accepted','agent_spawn',0,%s,1)", (child,child,root['run_id'],root['run_id'],'accepted' if defect=='unready' else 'ready'))
+        if defect != 'uncommitted':
+            conn.execute("insert into autonomy_turn_children(parent_run_id,turn,child_run_id,intent_id,task_id) values(%s,0,%s,%s,%s)", (root['run_id'],child,child,child))
+    class Native:
+        def verify_child_native_identity(self, **kw):
+            if defect == 'cancel_race':
+                with connect() as conn:
+                    conn.execute("update autonomy_runs set admission_closed=true,state='cancelling' where run_id=%s", (root['run_id'],))
+            return dict(run_id=child,root_run_id=root['run_id'],parent_run_id=root['run_id'],
+                project_id='foreign' if defect=='wrong_project' else 'garden',task_id=child)
+    svc.native_adapter = Native()
+    with pytest.raises(GatewayError): svc.bind_child_native(child,native,parent_native)
+    with connect() as conn:
+        row=conn.execute("select native_run_id,state from autonomy_runs where run_id=%s", (child,)).fetchone()
+        assert row['native_run_id'] is None and row['state']=='accepted'

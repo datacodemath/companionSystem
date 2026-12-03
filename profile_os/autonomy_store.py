@@ -1498,18 +1498,39 @@ class PostgresAutonomyService:
 
     def bind_child_native(self, child_run_id: str, native_run_id: str, native_parent_run_id: str) -> None:
         from .autonomy_budgets import RootBudgetGuard
+        verifier = getattr(self.native_adapter, "verify_child_native_identity", None)
+        if verifier is None:
+            raise GatewayError("unavailable", "native child identity verifier is not configured")
+        # Never use the callback's claimed identity as authority. The native
+        # read happens outside the root transaction; all stored bindings and
+        # cancellation fences are checked again under the shared lock order.
+        proof = verifier(logical_run_id=child_run_id, native_run_id=native_run_id,
+                         native_parent_run_id=native_parent_run_id)
         with self.connect() as conn:
-            _root,budget,run_state=RootBudgetGuard.lock_root(conn,child_run_id)
+            _root,budget,run_state = RootBudgetGuard.lock_root(conn, child_run_id)
             if budget["root_admission_closed"] or run_state["admission_closed"]:
-                raise GatewayError("conflict","child binding is fenced by subtree cancellation")
-            child=conn.execute("SELECT parent_run_id,native_run_id,intent_state FROM autonomy_runs WHERE run_id=%s FOR UPDATE",(child_run_id,)).fetchone()
-            if not child: raise GatewayError("not_found","child logical run not found")
-            parent_id,existing,intent=(child["parent_run_id"],child["native_run_id"],child["intent_state"]) if isinstance(child,dict) else child
-            parent=conn.execute("SELECT native_run_id FROM autonomy_runs WHERE run_id=%s",(parent_id,)).fetchone()
-            parent_native=parent["native_run_id"] if isinstance(parent,dict) else parent[0]
-            if parent_native!=native_parent_run_id or (existing and existing!=native_run_id):
-                raise GatewayError("conflict","native parent/child binding mismatch")
-            conn.execute("UPDATE autonomy_runs SET native_run_id=%s,native_parent_run_id=%s,state='queued',intent_state='launched' WHERE run_id=%s",(native_run_id,native_parent_run_id,child_run_id))
+                raise GatewayError("conflict", "child binding is fenced by subtree cancellation")
+            child = conn.execute("SELECT * FROM autonomy_runs WHERE run_id=%s FOR UPDATE", (child_run_id,)).fetchone()
+            if not child or child["parent_run_id"] is None:
+                raise GatewayError("conflict", "logical run is not a child intent")
+            if (not isinstance(proof, dict) or any(str(proof.get(key)) != str(child[key]) for key in
+                    ("run_id", "root_run_id", "parent_run_id", "project_id", "task_id"))):
+                raise GatewayError("conflict", "native child envelope does not match the stored intent")
+            parent = conn.execute("SELECT native_run_id FROM autonomy_runs WHERE run_id=%s", (child["parent_run_id"],)).fetchone()
+            existing = child["native_run_id"]
+            if (not parent or parent["native_run_id"] != native_parent_run_id
+                    or (existing and (existing != native_run_id or child["native_parent_run_id"] != native_parent_run_id))):
+                raise GatewayError("conflict", "native parent/child binding mismatch")
+            if existing:
+                # Identical redelivery is a state-preserving acknowledgement,
+                # including a waiting child or an immutable terminal result.
+                return
+            committed = conn.execute("SELECT 1 FROM autonomy_turn_children WHERE parent_run_id=%s AND child_run_id=%s AND turn=%s",
+                (child["parent_run_id"], child_run_id, child["spawn_turn"])).fetchone()
+            if child["intent_state"] != "ready" or child["state"] != "accepted" or not committed:
+                raise GatewayError("conflict", "child intent has no committed ready turn")
+            conn.execute("UPDATE autonomy_runs SET native_run_id=%s,native_parent_run_id=%s,state='queued',intent_state='launched' WHERE run_id=%s",
+                (native_run_id, native_parent_run_id, child_run_id))
 
     def get_run_status(self, principal_id: str, run_id: str, *, _join_depth: int = 0) -> dict:
         with self.connect() as conn:
