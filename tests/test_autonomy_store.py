@@ -1621,3 +1621,24 @@ def test_native_join_failure_preserves_partial_without_continuation(service, def
     with connect() as conn:
         assert conn.execute("select count(*) n from autonomy_attempts where run_id=%s", (root['run_id'],)).fetchone()['n'] == 1
         assert conn.execute("select task_output from autonomy_turns where run_id=%s", (root['run_id'],)).fetchone()['task_output'] == partial
+
+
+@pytest.mark.parametrize('state', ['failed', 'blocked'])
+def test_domain_terminal_cause_is_visible_and_bound_to_immutable_receipt(service, state):
+    svc, connect, _ = service
+    root = admit(svc)
+    output = {'task_id': root['task_id'], 'status': state, 'summary': 'A fixture requirement could not be met.'}
+    if state == 'blocked':
+        output['blocker'] = 'The prerequisite is unavailable.'
+    receipt = {'fixture': 'domain-failure', 'private_engine_diagnostic': 'must not enter status'}
+    digest = svc.commit_result(root['run_id'], output, receipt)
+    status = svc.get_run_status('owner', root['run_id'])
+    assert status['state'] == state
+    assert status['failure'] == {'phase': 'domain_outcome', 'code': 'task_reported_' + state,
+        'detail': output.get('blocker', output['summary']), 'receipt_hash': digest}
+    assert 'must not enter status' not in repr(status)
+    assert svc.commit_result(root['run_id'], output, receipt) == digest
+    assert svc.get_run_status('owner', root['run_id'])['failure'] == status['failure']
+    assert svc.get_result('owner', root['run_id'], None)['task_output']['status'] == state
+    with connect() as conn:
+        assert conn.execute("select count(*) n from autonomy_attempts where run_id=%s", (root['run_id'],)).fetchone()['n'] == 0

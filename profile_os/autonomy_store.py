@@ -2886,7 +2886,13 @@ class PostgresAutonomyService:
                 raise GatewayError("conflict","terminal receipt is immutable")
             conn.execute("INSERT INTO autonomy_results(run_id,task_output,receipt_hash,receipt) VALUES(%s,%s,%s,%s)",
                          (run_id,json.dumps(task_output),receipt_hash,json.dumps(receipt_document)))
-            conn.execute("UPDATE autonomy_runs SET state=%s,finished_at=now(),receipt_hash=%s WHERE run_id=%s",(terminal_state,receipt_hash,run_id))
+            failure = None
+            if terminal in {"failed", "blocked"}:
+                failure = {"phase": "domain_outcome", "code": "task_reported_" + terminal,
+                           "detail": (task_output.get("blocker") or task_output["summary"])[:2000],
+                           "receipt_hash": receipt_hash}
+            conn.execute("UPDATE autonomy_runs SET state=%s,finished_at=now(),receipt_hash=%s,failure=%s WHERE run_id=%s",
+                         (terminal_state,receipt_hash,json.dumps(failure) if failure else None,run_id))
         return receipt_hash
 
     def append_attempt_usage(self, attempt: dict, invocations: list[dict], *,
