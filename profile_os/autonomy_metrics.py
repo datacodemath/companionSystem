@@ -5,13 +5,29 @@ immutable: a conflicting replay is rejected rather than silently counted.
 """
 from __future__ import annotations
 
-from decimal import Decimal, InvalidOperation, localcontext
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 from typing import Any, Iterable
 
 DIMENSIONS = ("task_id", "project_id", "model", "provider")
 REASONS = frozenset({"provider_omitted", "shared_window", "reset_crossed",
                      "not_billable", "price_unknown", "not_started",
                      "incomplete", "not_applicable"})
+
+
+def receipt_duration_metric(duration_seconds: Any, *, provider_started: bool | None = None) -> dict:
+    """Normalize executor receipt monotonic duration to the public millisecond metric."""
+    if duration_seconds is None:
+        reason = "not_started" if provider_started is False else "incomplete"
+        return {"value": None, "unavailable": True, "reason": reason}
+    try:
+        seconds = Decimal(str(duration_seconds))
+    except (InvalidOperation, ValueError):
+        seconds = Decimal("NaN")
+    if not seconds.is_finite() or seconds < 0:
+        return {"value": None, "unavailable": True, "reason": "incomplete"}
+    milliseconds = int((seconds * 1000).to_integral_value(rounding=ROUND_HALF_UP))
+    return {"value": milliseconds, "unavailable": False,
+            "source": "receipt monotonic duration_seconds"}
 
 
 def validate_measure(m: dict, integer: bool = False) -> Decimal | int | None:

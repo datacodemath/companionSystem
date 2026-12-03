@@ -3,7 +3,7 @@ from itertools import permutations
 
 import pytest
 
-from profile_os.autonomy_metrics import aggregate_usage
+from profile_os.autonomy_metrics import aggregate_usage, receipt_duration_metric
 
 
 def known(value):
@@ -56,3 +56,18 @@ def test_zero_and_distinct_unknown_causes():
     m = aggregate_usage([a, b], [])[0]["metrics"]
     assert m["cost_usd"]["observed_subtotal"] == "0"
     assert {q["reason"] for q in m["quota"]} == {"shared_window", "reset_crossed"}
+
+
+def test_receipt_monotonic_duration_normalization_and_missing_evidence():
+    assert receipt_duration_metric(1.2345) == {
+        "value": 1235, "unavailable": False,
+        "source": "receipt monotonic duration_seconds"}
+    assert receipt_duration_metric(0) == {
+        "value": 0, "unavailable": False,
+        "source": "receipt monotonic duration_seconds"}
+    assert receipt_duration_metric(None, provider_started=False) == {
+        "value": None, "unavailable": True, "reason": "not_started"}
+    assert receipt_duration_metric(None, provider_started=True) == {
+        "value": None, "unavailable": True, "reason": "incomplete"}
+    assert receipt_duration_metric(-1) == {
+        "value": None, "unavailable": True, "reason": "incomplete"}

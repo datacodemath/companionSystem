@@ -1492,53 +1492,25 @@ class PostgresAutonomyService:
         inspect_failure=getattr(self.native_adapter,"inspect_prestart_failure",None)
         if (native_id and d.get("failure") is None and inspect_failure
                 and d["state"] in {"accepted","queued","running","waiting","uncertain"}):
-            with self.connect() as conn:
-                attempt=conn.execute("""WITH RECURSIVE tree(run_id) AS (
-                        SELECT %s::uuid UNION ALL SELECT child.run_id FROM autonomy_runs child
-                        JOIN tree parent ON child.parent_run_id=parent.run_id)
-                    SELECT a.provider_started,a.provider_pid,a.effective_route_verified,
-                        a.cleanup_state,a.receipt_hash,admission.state AS admission_state
-                    FROM autonomy_attempts a JOIN tree USING(run_id)
-                    LEFT JOIN autonomy_turn_admissions admission ON admission.attempt_id=a.attempt_id
-                    ORDER BY a.turn DESC,a.attempt_no DESC LIMIT 1""",(run_id,)).fetchone()
-            # A native FAILED observation is safe to classify as logical
-            # failure only when the latest attempt is provably pre-start.  Any
-            # active/started/unknown attempt is instead fenced as UNCERTAIN;
-            # neither branch fabricates cleanup proof or a receipt.
-            prestart=(not attempt or (
-                not attempt["provider_started"] and attempt["provider_pid"] is None
-                and not attempt["effective_route_verified"]
-                and attempt["cleanup_state"]=="prepared"
-                and attempt["receipt_hash"] is None
-                and attempt["admission_state"] in {None,"admitted"}))
-            should_inspect=(not attempt and d["state"] in {"accepted","queued","uncertain"}) or (
-                attempt and d["state"] in {"running","waiting"})
-            if should_inspect:
-                try:
-                    native=inspect_failure(logical_run_id=run_id,native_run_id=str(native_id))
-                except Exception:
-                    native=None
-                if native and native.get("state")=="failed":
-                    state="failed" if prestart else "uncertain"
-                    detail=native.get("failure") if isinstance(native.get("failure"),dict) else {
-                        "phase":"native_execution","code":"native_workflow_failed",
-                        "detail":"The native workflow failed before a verified logical result was stored."}
-                    if state=="uncertain":
-                        detail={**detail,"code":"native_failure_cleanup_unknown",
-                            "detail":"The native workflow failed while provider start/cleanup disposition was not proven; no retry is permitted."}
-                    self._reconcile_native_failure(run_id,str(native_id),state,detail,
-                        finished_at=native.get("finished_at"))
-                    return self.get_run_status(principal_id,run_id)
+            try:
+                native=inspect_failure(logical_run_id=run_id,native_run_id=str(native_id))
+            except Exception:
+                native=None
+            if native and native.get("state")=="failed":
+                detail=native.get("failure") if isinstance(native.get("failure"),dict) else {
+                    "phase":"native_execution","code":"native_workflow_failed",
+                    "detail":"The native workflow failed before a verified logical result was stored."}
+                self._reconcile_native_failure(run_id,str(native_id),detail,
+                    finished_at=native.get("finished_at"))
+                return self.get_run_status(principal_id,run_id)
         value = self._status_projection(d)
         value["queue"] = self._queue_projection(d["project_id"], value)
         return value
 
     def _reconcile_native_failure(self, run_id: str, native_run_id: str,
-                                  state: str, failure: dict[str, Any],
+                                  failure: dict[str, Any],
                                   *, finished_at: Any = None) -> None:
         """Fence a terminal native failure without inventing attempt evidence."""
-        if state not in {"failed", "uncertain"}:
-            raise GatewayError("invalid_input", "native reconciliation requires a terminal fence")
         from .autonomy_budgets import RootBudgetGuard
         with self.connect() as conn:
             _root,budget,run=RootBudgetGuard.lock_root(conn,run_id)
@@ -1546,6 +1518,30 @@ class PostgresAutonomyService:
                     or run["state"] in {"cancelled","cancelling"}
                     or budget["root_state"] in {"cancelled","cancelling"}):
                 return
+            attempts=conn.execute("""WITH RECURSIVE tree(run_id) AS (
+                    SELECT %s::uuid UNION ALL SELECT child.run_id FROM autonomy_runs child
+                    JOIN tree parent ON child.parent_run_id=parent.run_id)
+                SELECT a.provider_started,a.provider_pid,a.effective_route_verified,
+                    a.cleanup_state,a.receipt_hash,admission.state AS admission_state
+                FROM autonomy_attempts a JOIN tree USING(run_id)
+                LEFT JOIN autonomy_turn_admissions admission ON admission.attempt_id=a.attempt_id
+                ORDER BY a.turn,a.attempt_no
+                FOR UPDATE OF a""",(run_id,)).fetchall()
+            # This proof is deliberately evaluated after the root lock.  A
+            # provider launch/route observation racing the native readback
+            # therefore converts the outcome to UNCERTAIN instead of allowing
+            # a false pre-start failure or a duplicate provider call.
+            prestart=all(
+                not attempt["provider_started"] and attempt["provider_pid"] is None
+                and not attempt["effective_route_verified"]
+                and attempt["cleanup_state"]=="prepared"
+                and attempt["receipt_hash"] is None
+                and attempt["admission_state"] in {None,"admitted"}
+                for attempt in attempts)
+            state="failed" if prestart else "uncertain"
+            if state=="uncertain":
+                failure={**failure,"code":"native_failure_cleanup_unknown",
+                    "detail":"The native workflow failed while provider start/cleanup disposition was not proven; no retry is permitted."}
             cur=conn.execute("""UPDATE autonomy_runs
                 SET state=%s,admission_closed=true,finished_at=COALESCE(%s,finished_at),failure=%s
                 WHERE run_id=%s AND native_run_id=%s
@@ -1990,7 +1986,7 @@ class PostgresAutonomyService:
         return binding
 
     def get_metrics(self, principal_id: str, **filters: Any) -> dict:
-        from .autonomy_metrics import aggregate_usage
+        from .autonomy_metrics import aggregate_usage, receipt_duration_metric
 
         project_id = filters["project_id"]
         self.authorize(principal_id, project_id, "metrics")
@@ -2000,9 +1996,9 @@ class PostgresAutonomyService:
                 where.append(f"u.{key}=%s"); params.append(filters[key])
         with self.connect() as conn:
             usage_rows=conn.execute("SELECT u.* FROM autonomy_usage u WHERE " + " AND ".join(where) + " ORDER BY u.observed_at,u.invocation_id",params).fetchall()
-            run_rows=conn.execute("SELECT run_id,task_id,project_id,state,started_at,finished_at FROM autonomy_runs WHERE project_id=%s" + (" AND run_id=%s" if filters.get("run_id") else "") + (" AND task_id=%s" if filters.get("task_id") else ""),
+            run_rows=conn.execute("SELECT run_id,task_id,project_id,state,accepted_at,finished_at FROM autonomy_runs WHERE project_id=%s" + (" AND run_id=%s" if filters.get("run_id") else "") + (" AND task_id=%s" if filters.get("task_id") else ""),
                                   tuple([project_id]+([filters["run_id"]] if filters.get("run_id") else [])+([filters["task_id"]] if filters.get("task_id") else []))).fetchall()
-            attempts=conn.execute("SELECT a.* FROM autonomy_attempts a JOIN autonomy_runs r USING(run_id) WHERE r.project_id=%s" + (" AND a.run_id=%s" if filters.get("run_id") else "") + (" AND a.run_id IN (SELECT run_id FROM autonomy_runs WHERE task_id=%s)" if filters.get("task_id") else ""),
+            attempts=conn.execute("SELECT a.*,ar.body AS receipt_body FROM autonomy_attempts a JOIN autonomy_runs r USING(run_id) LEFT JOIN autonomy_attempt_receipts ar USING(attempt_id) WHERE r.project_id=%s" + (" AND a.run_id=%s" if filters.get("run_id") else "") + (" AND a.run_id IN (SELECT run_id FROM autonomy_runs WHERE task_id=%s)" if filters.get("task_id") else ""),
                                   tuple([project_id]+([filters["run_id"]] if filters.get("run_id") else [])+([filters["task_id"]] if filters.get("task_id") else []))).fetchall()
         raw=[self._row_dict(row) for row in usage_rows]
         for item in raw:
@@ -2016,7 +2012,16 @@ class PostgresAutonomyService:
         for row in raw: by_attempt.setdefault(str(row["attempt_id"]),[]).append(row)
         attempt_items=[]
         for row in map(self._row_dict,attempts):
-            duration=self._elapsed(row.get("started_at"),row.get("finished_at"))
+            duration_seconds=None
+            receipt_body=row.get("receipt_body")
+            if receipt_body is not None:
+                try:
+                    receipt=(json.loads(bytes(receipt_body)) if isinstance(receipt_body,(bytes,bytearray,memoryview))
+                             else json.loads(receipt_body))
+                    duration_seconds=receipt.get("execution_metadata",{}).get("duration_seconds")
+                except (TypeError, ValueError, AttributeError):
+                    pass
+            duration=receipt_duration_metric(duration_seconds,provider_started=row.get("provider_started"))
             attempt_items.append({"run_id":str(row["run_id"]),"attempt_id":str(row["attempt_id"]),
                 "profile":row.get("observed_profile"),"observed_profile":row.get("observed_profile"),
                 "hydration_mode":row.get("hydration_mode"),"sandbox_id":row.get("sandbox_id"),
@@ -2030,7 +2035,7 @@ class PostgresAutonomyService:
         for row in map(self._row_dict,run_rows):
             rid=str(row["run_id"])
             runs.append({"run_id":rid,"task_id":row["task_id"],"project_id":row["project_id"],
-                         "state":row["state"],"duration_ms":self._elapsed(row.get("started_at"),row.get("finished_at")),
+                         "state":row["state"],"duration_ms":self._elapsed(row.get("accepted_at"),row.get("finished_at")),
                          "attempts":by_run.get(rid,[])})
         return {"runs":runs}
 
@@ -2039,7 +2044,12 @@ class PostgresAutonomyService:
         if start is None or end is None:
             reason="not_started" if start is None else "incomplete"
             return {"value":None,"unavailable":True,"reason":reason}
-        return {"value":max(0,int((end-start).total_seconds()*1000)),"unavailable":False,"source":"postgres timestamps"}
+        if isinstance(start,str): start=datetime.fromisoformat(start.replace("Z","+00:00"))
+        if isinstance(end,str): end=datetime.fromisoformat(end.replace("Z","+00:00"))
+        elapsed=(end-start).total_seconds()
+        if elapsed < 0:
+            return {"value":None,"unavailable":True,"reason":"incomplete"}
+        return {"value":int(elapsed*1000),"unavailable":False,"source":"postgres timestamps"}
 
     def start_attempt(self, attempt: dict) -> None:
         """Idempotently record trusted worker attempt metadata before provider start."""

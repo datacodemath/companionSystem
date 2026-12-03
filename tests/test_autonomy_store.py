@@ -342,6 +342,40 @@ def test_status_read_fences_native_failure_when_attempt_start_or_cleanup_is_unkn
     assert attempt=={"cleanup_state":"active","provider_started":True,"receipt_hash":None}
 
 
+def test_native_failure_recheck_classifies_all_descendant_attempts_after_race(service):
+    svc,connect,_=service
+    root=admit(svc,"native-failed-mixed")
+    child_run=str(uuid.uuid4()); child_task="native-mixed-child"
+    child_input=CanonicalTaskInput.model_validate(task(child_task,"root")).model_dump(mode="json")
+    with connect() as conn:
+        conn.execute("update autonomy_runs set state='running',native_run_id='native-failed-mixed' where run_id=%s",(root["run_id"],))
+        conn.execute("insert into autonomy_tasks(task_id,project_id,parent_task_id,persona,canonical_input,canonical_input_hash) values(%s,'garden',%s,'trace',%s,%s)",
+            (child_task,root["task_id"],json.dumps(child_input),hashlib.sha256(json.dumps(child_input,sort_keys=True,separators=(",",":")).encode()).hexdigest()))
+        conn.execute("insert into autonomy_runs(run_id,task_id,project_id,root_run_id,parent_run_id,project_version_read,state,origin,intent_state) values(%s,%s,'garden',%s,%s,1,'running','agent_spawn','ready')",
+            (child_run,child_task,root["run_id"],root["run_id"]))
+    root_attempt=str(uuid.uuid4()); child_attempt=str(uuid.uuid4())
+    for run_id,attempt_id,started,cleanup in ((root["run_id"],root_attempt,False,"prepared"),(child_run,child_attempt,True,"active")):
+        svc.start_attempt({"attempt_id":attempt_id,"run_id":run_id,"turn":0,"attempt_no":1,
+            "observed_profile":"trace","profile_mode":"conversation","hydration_mode":"conversation",
+            "sandbox_id":"mixed-sandbox","provider_session_id":"mixed-session" if started else None,
+            "requested_route":"gpt-5.6-luna/medium","started_at":datetime.now(timezone.utc),
+            "cleanup_state":cleanup,"provider_started":started,"effective_route_verified":started})
+    class Native:
+        def inspect_prestart_failure(self,**binding):
+            # Simulate provider authorization winning between the native read
+            # and the reconciliation transaction's root lock.
+            with connect() as conn:
+                conn.execute("update autonomy_attempts set provider_started=true,cleanup_state='active' where attempt_id=%s",(root_attempt,))
+            return {"state":"failed","failure":{"phase":"native_execution","code":"native_workflow_failed","detail":"native failed"}}
+    svc.native_adapter=Native()
+    status=svc.get_run_status("owner",root["run_id"])
+    assert status["state"]=="uncertain" and status["failure"]["code"]=="native_failure_cleanup_unknown"
+    with connect() as conn:
+        attempts=conn.execute("select attempt_id,provider_started,cleanup_state,receipt_hash from autonomy_attempts where attempt_id in (%s,%s) order by attempt_id",(root_attempt,child_attempt)).fetchall()
+    assert all(row["provider_started"] for row in attempts)
+    assert all(row["cleanup_state"]=="active" and row["receipt_hash"] is None for row in attempts)
+
+
 def test_status_mcp_http_json_boundary_preserves_projection_and_utc(service):
     """The real MCP transport must serialize the status projection as JSON."""
     from profile_os.mcp_server import MCPSettings, create_mcp_app
@@ -1220,3 +1254,33 @@ def test_persisted_q3_known_replay_then_unknown_failed_attempt(service):
     recomputed=aggregate_usage(raw,dims)
     persisted=svc.get_metrics("owner",project_id="garden",group_by=dims)["groups"]
     assert persisted==recomputed
+
+
+def test_metrics_use_receipt_monotonic_attempt_time_and_acceptance_wall_latency(service):
+    svc,connect,_=service
+    failed=admit(svc,"metrics-failed",task_id="metrics-failed")
+    blocked=admit(svc,"metrics-blocked",task_id="metrics-blocked")
+    accepted=datetime(2026,1,1,tzinfo=timezone.utc)
+    finished=accepted.replace(minute=1)
+    with connect() as conn:
+        conn.execute("update autonomy_runs set state='failed',accepted_at=%s,started_at=%s,finished_at=%s where run_id=%s",
+                     (accepted,accepted.replace(second=30),finished,failed["run_id"]))
+        conn.execute("update autonomy_runs set state='blocked',accepted_at=%s,started_at=%s,finished_at=%s where run_id=%s",
+                     (accepted,accepted.replace(second=45),finished,blocked["run_id"]))
+    attempt_id=str(uuid.uuid4())
+    svc.start_attempt({"attempt_id":attempt_id,"run_id":failed["run_id"],"turn":1,"attempt_no":1,
+        "observed_profile":"trace","hydration_mode":"conversation","sandbox_id":"metrics-sandbox",
+        "started_at":accepted.replace(second=30),"cleanup_state":"clean","provider_started":True})
+    receipt={"execution_metadata":{"duration_seconds":1.234,"provider_started":True}}
+    raw=json.dumps(receipt,separators=(",",":")).encode()
+    with connect() as conn:
+        conn.execute("insert into autonomy_attempt_receipts(attempt_id,run_id,receipt_hash,body) values(%s,%s,%s,%s)",
+                     (attempt_id,failed["run_id"],hashlib.sha256(raw).hexdigest(),raw))
+    result=svc.get_metrics("owner",project_id="garden")
+    by_id={row["run_id"]:row for row in result["runs"]}
+    assert by_id[failed["run_id"]]["duration_ms"]=={
+        "value":60000,"unavailable":False,"source":"postgres timestamps"}
+    assert by_id[failed["run_id"]]["attempts"][0]["duration_ms"]=={
+        "value":1234,"unavailable":False,"source":"receipt monotonic duration_seconds"}
+    assert by_id[blocked["run_id"]]["duration_ms"]["value"]==60000
+    assert by_id[blocked["run_id"]]["state"]=="blocked"
