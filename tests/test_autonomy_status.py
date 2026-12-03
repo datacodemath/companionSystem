@@ -66,3 +66,24 @@ def test_queue_filters_waiting_reasons_fifo_and_counts_reconcile():
     assert {r["waiting_reason"] for r in result["waiting"]} == {"failed_prereq", "hostslot", "nativeworkerunknown"}
     assert result["counts"] == {"total": 6, "eligible": 2, "waiting": 3,
                                  "by_state": {"accepted": 2, "queued": 3, "succeeded": 1}}
+
+
+def test_empty_workflow_events_use_exact_scoped_native_task_event_endpoint(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from profile_os.autonomy_status import read_scoped_task_events
+    from hatchet_sdk.clients.rest.api import task_api
+    observed=[]
+    event=SimpleNamespace(event_type="DURABLE_EVICTED")
+    class Api:
+        def __init__(self, client): assert client == "scoped-client"
+        def v1_task_event_list(self, task, **kwargs):
+            observed.append((task, kwargs));return SimpleNamespace(rows=[event])
+    monkeypatch.setattr(task_api, "TaskApi", Api)
+    client=SimpleNamespace(runs=SimpleNamespace(client=lambda: nullcontext("scoped-client")))
+    details=SimpleNamespace(task_events=[],tasks=[SimpleNamespace(task_external_id="exact-task-id")])
+    assert read_scoped_task_events(client,details)==[event]
+    assert observed==[("exact-task-id",{"offset":0,"limit":100,"_request_timeout":5.0})]
+    details.tasks *= 9
+    with pytest.raises(ValueError,match="bounded"):
+        read_scoped_task_events(client,details)

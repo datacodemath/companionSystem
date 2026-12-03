@@ -47,6 +47,34 @@ def _enum(value: Any) -> str | None:
     return getattr(value, "value", value) if value is not None else None
 
 
+def read_scoped_task_events(hatchet: Any, details: Any) -> list[Any]:
+    """Use the pinned task-event endpoint when workflow details omit events.
+
+    Task IDs come only from the already identity-checked workflow response.
+    No payload/message text is exported by callers. Older test/read clients
+    without the generated SDK connection retain their supplied event list.
+    """
+    events = list(_value(details, "task_events", "taskEvents", default=[]) or [])
+    if events:
+        return events[-100:]
+    connect = getattr(getattr(hatchet, "runs", None), "client", None)
+    if not callable(connect):
+        return events
+    tasks = list(_value(details, "tasks", default=[]) or [])
+    if len(tasks) > 8:
+        raise ValueError("native workflow exceeds bounded task-event observation")
+    from hatchet_sdk.clients.rest.api.task_api import TaskApi
+    with connect() as client:
+        api = TaskApi(client)
+        for task in tasks:
+            task_id = _value(task, "task_external_id", "taskExternalId")
+            if not isinstance(task_id, str) or not task_id:
+                raise ValueError("native task lacks its event identity")
+            page = api.v1_task_event_list(task_id, offset=0, limit=100, _request_timeout=5.0)
+            events.extend(_value(page, "rows", default=[]) or [])
+    return events
+
+
 @dataclass(frozen=True)
 class WorkerHealth:
     worker_id: str
@@ -88,7 +116,7 @@ class NativeStatusObserver:
 
         events = []
         worker_ids: set[str] = set()
-        raw_events = list(_value(details, "task_events", "taskEvents", default=[]) or [])
+        raw_events = read_scoped_task_events(self.hatchet, details)
         for event in raw_events:
             worker_id = _value(event, "worker_id", "workerId")
             if worker_id:
