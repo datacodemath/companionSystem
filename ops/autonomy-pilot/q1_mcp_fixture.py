@@ -226,8 +226,9 @@ def _read_worker_baseline(path: Path, *, project_id: str) -> dict:
                 or pools["default"]["limit"] != default_limit
                 or type(pools.get("durable", {}).get("limit")) is not int
                 or pools["durable"]["limit"] != durable_limit
-                or type(row.get("evicted_durable_task_count")) is not int
-                or row["evicted_durable_task_count"] < 0):
+                or (row.get("evicted_durable_task_count") is not None
+                    and (type(row["evicted_durable_task_count"]) is not int
+                         or row["evicted_durable_task_count"] < 0))):
             raise RuntimeError("Q1 baseline worker configuration or eviction counter is incomplete")
         for pool in ("default", "durable"):
             capacity = pools[pool]
@@ -297,21 +298,42 @@ def _verify_slot_snapshot(path: Path, *, project_id: str, root_id: str,
                 raise RuntimeError("Q1 active worker slot availability is invalid")
         count = row.get("evicted_durable_task_count")
         old_count = prior.get(name, {}).get("evicted_durable_task_count")
-        if type(count) is not int or count < 0 or (old_count is not None and count < old_count):
+        if (count is not None and (type(count) is not int or count < 0
+                or (old_count is not None and count < old_count))):
             raise RuntimeError("Q1 worker durable eviction count is missing or regressed")
     # Coordinator eviction count must advance while the durable A and B
     # continuations wait behind C's ordinary fixture execution.
+    native_waits = document.get("native_waits")
+    if not isinstance(native_waits, dict) or set(native_waits) != {"A", "B", "C"}:
+        raise RuntimeError("Q1 native task status and event proof is missing")
+    for label in ("A", "B"):
+        row = native_waits[label]
+        if (not isinstance(row, dict) or row.get("is_evicted_task_count", 0) < 1
+                or row.get("durable_evicted_event_count", 0) < 1):
+            raise RuntimeError("Q1 parent native run lacks current durable-evicted task/event proof")
+    c_native = native_waits["C"]
+    if not isinstance(c_native, dict) or c_native.get("running_task_count", 0) < 1:
+        raise RuntimeError("Q1 C native run lacks active running-task evidence")
     c_evictions = by_name["autonomy-coordinator"]["evicted_durable_task_count"]
     baseline_evictions = prior.get("autonomy-coordinator", {}).get("evicted_durable_task_count")
-    if baseline_evictions is None or c_evictions < baseline_evictions + 2:
-        raise RuntimeError("Q1 did not observe both durable parent waits as coordinator evictions")
+    eviction_delta = None
+    if c_evictions is not None:
+        if baseline_evictions is None:
+            if c_evictions < 2:
+                raise RuntimeError("Q1 coordinator durable eviction count did not reach two")
+            eviction_delta = c_evictions
+        else:
+            if c_evictions < baseline_evictions + 2:
+                raise RuntimeError("Q1 did not observe both durable parent waits as coordinator evictions")
+            eviction_delta = c_evictions - baseline_evictions
     return {"captured_at": document["captured_at"],
             "workers": workers,
-            "coordinator_durable_eviction_delta": c_evictions - baseline_evictions}
+            "native_waits": native_waits,
+            "coordinator_durable_eviction_delta": eviction_delta}
 
 
 def _request_and_wait_slot_snapshot(evidence_path: Path, *, project_id: str,
-                                    root_id: str, logical_runs: dict,
+                                    root_id: str, logical_runs: dict, native_runs: dict,
                                     timeout_seconds: int = 35) -> dict:
     baseline_path = _slot_snapshot_path(evidence_path, "baseline")
     baseline = _read_worker_baseline(baseline_path, project_id=project_id)
@@ -324,6 +346,7 @@ def _request_and_wait_slot_snapshot(evidence_path: Path, *, project_id: str,
         "request_id": request_id, "project_id": project_id, "root_run_id": root_id,
         "requested_at": datetime.now(timezone.utc).isoformat(),
         "logical_runs": logical_runs,
+        "native_runs": native_runs,
         "reason": "observe A/B durable waits while fixture C is active"}, exclusive=True)
     deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:
@@ -373,6 +396,7 @@ def _wait_evicted_c(observer: httpx.Client, project_id: str, root_id: str,
                             "C_run_id": child_c["run_id"],
                             "A_native_run_id": root["native_run_id"],
                             "B_native_run_id": child_b["native_run_id"],
+                            "C_native_run_id": child_c["native_run_id"],
                             "C_native_parent_run_id": child_c["native_parent_run_id"],
                             "A_state": a_state, "B_state": b_state,
                             "A_partial_turn_committed": True,
@@ -752,7 +776,10 @@ def main() -> int:
         worker_slots = _request_and_wait_slot_snapshot(evidence_path,
             project_id=project_id, root_id=root_id,
             logical_runs={"A": root_id, "B": evicted_wait["B_run_id"],
-                          "C": evicted_wait["C_run_id"]})
+                          "C": evicted_wait["C_run_id"]},
+            native_runs={"A": evicted_wait["A_native_run_id"],
+                         "B": evicted_wait["B_native_run_id"],
+                         "C": evicted_wait["C_native_run_id"]})
         _call_restart_hook(restart_unit)
         _wait_state(observer, root_id, {"succeeded"}, time.monotonic() + 180)
         nodes = _verify_tree(observer, project_id, root_id, baseline_run_ids=baseline_run_ids)

@@ -116,7 +116,7 @@ def test_root_task_id_optional_environment_contract_is_canonical_uuid():
 def test_inflight_worker_snapshot_requires_exact_slots_and_two_evictions(tmp_path):
     root = "root-run"
     baseline = {"workers": [
-        {"name": "autonomy-coordinator", "evicted_durable_task_count": 4},
+        {"name": "autonomy-coordinator", "evicted_durable_task_count": None},
         {"name": "autonomy-agent", "evicted_durable_task_count": 0}]}
     workers = [
         {"name": "autonomy-agent", "status": "ACTIVE",
@@ -126,21 +126,37 @@ def test_inflight_worker_snapshot_requires_exact_slots_and_two_evictions(tmp_pat
         {"name": "autonomy-coordinator", "status": "ACTIVE",
          "slot_config": {"default": {"available": 0, "limit": 1},
                          "durable": {"available": 1, "limit": 1}},
-         "evicted_durable_task_count": 6},
+         "evicted_durable_task_count": None},
     ]
     path = tmp_path / "snapshot.json"
     path.write_text(json.dumps({"schema": "q1_worker_slot_observation_v1",
         "source": "hatchet_sdk.workers.list", "phase": "inflight",
         "project_id": "p", "root_run_id": root, "request_id": "req",
-        "captured_at": datetime.now(timezone.utc).isoformat(), "workers": workers}))
+        "captured_at": datetime.now(timezone.utc).isoformat(), "workers": workers,
+        "native_waits": {"A": {"is_evicted_task_count": 1,
+            "durable_evicted_event_count": 1, "running_task_count": 0},
+            "B": {"is_evicted_task_count": 1, "durable_evicted_event_count": 1,
+                  "running_task_count": 0},
+            "C": {"is_evicted_task_count": 0, "durable_evicted_event_count": 0,
+                  "running_task_count": 1}}}))
     proof = driver._verify_slot_snapshot(path, project_id="p", root_id=root,
         request_id="req", baseline=baseline)
-    assert proof["coordinator_durable_eviction_delta"] == 2
+    assert proof["coordinator_durable_eviction_delta"] is None
+    assert proof["native_waits"]["A"]["durable_evicted_event_count"] == 1
+    document = json.loads(path.read_text())
+    document["workers"][1]["evicted_durable_task_count"] = 1
+    path.write_text(json.dumps(document))
+    with pytest.raises(RuntimeError, match="count did not reach two"):
+        driver._verify_slot_snapshot(path, project_id="p", root_id=root,
+            request_id="req", baseline=baseline)
+    document["workers"][1]["evicted_durable_task_count"] = 2
+    path.write_text(json.dumps(document))
+    assert driver._verify_slot_snapshot(path, project_id="p", root_id=root,
+        request_id="req", baseline=baseline)["coordinator_durable_eviction_delta"] == 2
     workers[1]["slot_config"]["durable"]["limit"] = 2
-    path.write_text(json.dumps({"schema": "q1_worker_slot_observation_v1",
-        "source": "hatchet_sdk.workers.list", "phase": "inflight",
-        "project_id": "p", "root_run_id": root, "request_id": "req",
-        "captured_at": datetime.now(timezone.utc).isoformat(), "workers": workers}))
+    document = json.loads(path.read_text())
+    document["workers"] = workers
+    path.write_text(json.dumps(document))
     with pytest.raises(RuntimeError, match="slot limits"):
         driver._verify_slot_snapshot(path, project_id="p", root_id=root,
             request_id="req", baseline=baseline)
@@ -151,11 +167,11 @@ def test_baseline_must_prove_exact_active_worker_slots_before_commissioning(tmp_
         {"name": "autonomy-coordinator", "status": "ACTIVE",
          "slot_config": {"default": {"available": 1, "limit": 1},
                          "durable": {"available": 1, "limit": 1}},
-         "evicted_durable_task_count": 0},
+         "evicted_durable_task_count": None},
         {"name": "autonomy-agent", "status": "ACTIVE",
          "slot_config": {"default": {"available": 1, "limit": 1},
                          "durable": {"available": 0, "limit": 0}},
-         "evicted_durable_task_count": 0},
+         "evicted_durable_task_count": None},
     ]
     path = tmp_path / "baseline.json"
     path.write_text(json.dumps({"schema": "q1_worker_slot_observation_v1",
