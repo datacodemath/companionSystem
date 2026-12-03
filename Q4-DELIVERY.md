@@ -86,3 +86,11 @@
 - Fake-network driver tests and fake-SDK unit tests verify harness logic, journaling, recovery, cleanup, and SDK 1.46.0 model compatibility; they do **not** constitute canonical operational Q4 acceptance.
 - Real-PostgreSQL execution of `test_q4_real_postgres_schedule_and_actual_fixture_factory_lifecycle_without_bypass` was blocked by sandbox loopback network isolation (`127.0.0.1:25432 Connection refused`) and remains for the integrator to run with `run_gateway_tests.py --q4-handoff`.
 - Live isolated-pilot scheduling and engine-restart misfire observation were intentionally not executed by this coding contributor.
+
+## Integrator verification and test adapter repair — 2026-12-03 23:49 UTC
+
+Root independently ran the real PostgreSQL wrapper outside the contributor sandbox. It exposed a missing root-verifier protocol, then the direct-service versus trusted-worker RPC principal difference, and the missing synthetic test signing key. The test now wraps the actual service only to inject a separately granted fixture-worker principal for `open_turn_capability`, matching the worker RPC; it supplies a synthetic test-only signing key. All actual service capability, admission, receipt, usage and commit checks remain enabled, with `fixture_receipts_allowed=False`.
+
+Command: `python3 /home/agent/work/autonomy-v1-foundation/repo/ops/autonomy-v1/run_gateway_tests.py --q4-handoff tests/test_q4_mcp_schedule_fixture.py`
+
+Root result: **9 passed**, 4 SDK deprecation warnings, 12.99 seconds. Private diagnostic `foundation/test-evidence-private/gateway-yvl_803e.log`. This proves the component PostgreSQL/lifecycle integration, not real native scheduling or operational Q4. The native schedule/restart/misfire gate remains pending.

@@ -872,10 +872,11 @@ def test_restart_misfire_classifier_rejects_unobserved_and_inconsistent_windows(
     assert res_no_post["classification"] == "unobserved_no_post_restart_fire"
 
 
-def test_q4_real_postgres_schedule_and_actual_fixture_factory_lifecycle_without_bypass():
+def test_q4_real_postgres_schedule_and_actual_fixture_factory_lifecycle_without_bypass(monkeypatch):
     """Real PostgreSQL integration test: runs when AUTONOMY_TEST_DATABASE_URL is configured."""
     import os
 
+    monkeypatch.setenv("AUTONOMY_TURN_CAPABILITY_KEY", "synthetic-q4-test-key-never-a-deployment-credential")
     dsn = os.environ.get("AUTONOMY_TEST_DATABASE_URL")
     if not dsn:
         pytest.skip("AUTONOMY_TEST_DATABASE_URL is not configured")
@@ -945,6 +946,7 @@ def test_q4_real_postgres_schedule_and_actual_fixture_factory_lifecycle_without_
     svc.seed_project("garden-q4", "isolated", "Q4 synthetic schedule fixture", {"goal": "q4"}, route_policy=route_policy)
     svc.grant_project("commissioner", "garden-q4", ["schedule", "read", "metrics"], ["limo"])
     svc.grant_project("observer", "garden-q4", ["read", "metrics"], ["limo"])
+    svc.grant_project("fixture-worker", "garden-q4", ["spawn"], ["limo"])
 
     old_opt_in = os.environ.get("AUTONOMY_Q4_FIXTURE_ONLY")
     os.environ["AUTONOMY_Q4_FIXTURE_ONLY"] = "1"
@@ -1050,7 +1052,17 @@ def test_q4_real_postgres_schedule_and_actual_fixture_factory_lifecycle_without_
             requested_route={"model": "gpt-5.6-luna", "reasoning_effort": "medium"},
             remaining_root_seconds=600,
         )
-        runner = BoundRunner(svc, factory.build_q4_fixture_turn, provider_kind="fixture")
+        class WorkerAdapter:
+            # Match the trusted worker RPC's principal injection. Keep the
+            # service capability/receipt/admission checks fully enabled.
+            def open_turn_capability(self, run_id, turn, session_id, *, attempt_id):
+                return svc.open_turn_capability("fixture-worker", run_id, turn, session_id,
+                                                attempt_id=attempt_id)
+
+            def __getattr__(self, name):
+                return getattr(svc, name)
+
+        runner = BoundRunner(WorkerAdapter(), factory.build_q4_fixture_turn, provider_kind="fixture")
         wctx = WorkerTurnContext(trusted=trusted, sdk_context=SimpleNamespace(is_cancelled=False))
         local = runner(turn_value, admitted_task, "limo", wctx)
         assert local.output.status == TaskStatus.DONE
