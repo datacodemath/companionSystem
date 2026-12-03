@@ -66,3 +66,13 @@ def test_claim_export_requires_exact_isolated_root_and_one_row_per_turn(tmp_path
     with pytest.raises(RuntimeError, match="duplicate or missing"):
         driver._verify_claim_rows(path, project_id=project, root_id=root,
             expected={root: {0: ("complete", "a" * 64), 1: ("complete", "b" * 64)}})
+
+
+def test_rpc_posts_exact_mcp_endpoint_without_directory_redirect():
+    observed=[]
+    def respond(request):
+        observed.append(request.url.path)
+        return httpx.Response(200,json={'jsonrpc':'2.0','id':1,'result':{'tools':[]}})
+    with httpx.Client(base_url='https://example.invalid/mcp',transport=httpx.MockTransport(respond)) as client:
+        assert driver._rpc(client,'tools/list')=={'tools':[]}
+    assert observed==['/mcp']

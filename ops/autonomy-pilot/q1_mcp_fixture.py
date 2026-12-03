@@ -97,7 +97,7 @@ def _rpc(client: httpx.Client, method: str, params: dict | None = None):
     body = {"jsonrpc": "2.0", "id": str(uuid.uuid4()), "method": method}
     if params is not None:
         body["params"] = params
-    response = client.post("", json=body)
+    response = client.post(str(client.base_url).rstrip("/"), json=body)
     response.raise_for_status()
     result = response.json()
     if "error" in result:
@@ -295,6 +295,7 @@ def _task(task_id: str, objective: str, repository: str, branch: str, revision: 
         "context": ["Fixed deterministic provider-free Q1 qualification fixture."],
         "repository": repository, "branch": branch, "base_commit": revision,
         "hydration_mode": "conversation", "allowed_actions": [],
+        "model": "gpt-5.6-luna", "reasoning_effort": "medium",
         "constraints": ["Fixture only; no provider, external side effect, or repository write."],
         "time_limit_minutes": 2, "deliverable": "Canonical deterministic fixture receipt",
         "acceptance_criteria": ["Persist the canonical fixture turn receipt."],
@@ -436,6 +437,8 @@ def _unknown_disposition(observer: httpx.Client, project_id: str, operator: http
         "state": "prepared", "run_id": None,
         "created_at": datetime.now(timezone.utc).isoformat()}
     _atomic_json(intent_path, unknown_intent, exclusive=True)
+    unknown_intent["state"] = "submitting"
+    _atomic_json(intent_path, unknown_intent)
     response = _content(_tool(operator, "submit_task", {"project_id": project_id,
         "persona": persona, "task": task, "request_key": key}))
     run_id = response.get("run_id")
@@ -506,6 +509,8 @@ def main() -> int:
         tools = _rpc(operator, "tools/list").get("tools", [])
         if not MANDATORY_TOOLS <= {tool.get("name") for tool in tools}:
             raise RuntimeError("isolated endpoint tools/list lacks a mandatory Q1 commissioning tool")
+        journal["state"] = "submitting"
+        _atomic_json(evidence_path, journal)
         root_response = _submit_with_lost_ack(operator, project_id, persona, task, request_key)
         root_id = root_response.get("run_id")
         if not isinstance(root_id, str):
