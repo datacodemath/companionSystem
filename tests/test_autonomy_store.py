@@ -1237,6 +1237,76 @@ def test_usage_is_receipt_bound_immutable_and_aggregated(service):
         svc.append_attempt_usage(attempt,[{key:value for key,value in conflicting.items() if key!="evidence"}],**receipt_args)
 
 
+def test_unverified_attempt_accepts_only_exact_unknown_usage_placeholder(service):
+    svc,connect,_=service
+    now=datetime.now(timezone.utc).isoformat()
+
+    def prepare(task_id, *, model="unknown", tokens_reason="incomplete", known_count=False):
+        run=admit(svc,"unknown-usage-"+task_id,task_id=task_id)
+        aid=str(uuid.uuid4()); pid=5000+len(task_id)
+        session="unknown-session-"+task_id
+        svc.start_attempt({"attempt_id":aid,"run_id":run["run_id"],"turn":0,"attempt_no":1,
+            "observed_profile":"trace","profile_mode":"conversation","hydration_mode":"conversation",
+            "sandbox_id":"unknown-usage-sandbox","provider_session_id":session,
+            "started_at":datetime.now(timezone.utc),
+            "cleanup_state":"prepared","provider_started":False})
+        svc.admit_provider_turn(run["run_id"],0,aid)
+        svc.authorize_provider_launch(aid)
+        svc.record_provider_pid(aid,pid,supervised=True)
+        evidence={"session_id":session,"source":"codex_rollout","usage":"incomplete"}
+        evidence_hash=hashlib.sha256(json.dumps(evidence,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()).hexdigest()
+        unavailable=lambda reason:{"value":None,"unavailable":True,"reason":reason,"source":"codex_rollout"}
+        call={"invocation_id":"unknown-call-"+task_id,"provider":"openai","model":model,
+            "observed_at":now,"tokens_in":({"value":0,"unavailable":False,"source":"receipt"}
+                if known_count else unavailable(tokens_reason)),"tokens_out":unavailable("incomplete"),
+            "cost_usd":unavailable("not_billable"),"quota":[{"quota_bucket":None,"unit":None,
+                "window_start":None,"window_end":None,"consumed":unavailable("shared_window")}],
+            "evidence_hash":evidence_hash,"source":"codex_rollout_increment","price_version":None}
+        receipt={"contract_version":"1.0","execution_id":str(uuid.uuid4()),"input_sha256":"a"*64,
+            "status":"completed","session_id":session,"result":"finished","structured_result":None,
+            "task_outcome":"done","result_validation":{"status":"not_requested","schema_sha256":None,"errors":[]},
+            "result_is_partial":False,"error":None,
+            "execution_metadata":{"receipt_state":"terminal","receipt_persisted":True,"provider_started":True,
+                "provider_process_supervised":True,"provider_process_id":pid+1,"provider_exit_code":1,
+                "termination_confirmed":True,"autonomy_usage":[call],"usage_evidence":{evidence_hash:evidence}},
+            "requested_session_id":session,"observed_session_id":session}
+        raw=json.dumps(receipt,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()
+        digest=hashlib.sha256(raw).hexdigest()
+        svc.finish_provider_attempt(aid,disposition="unknown",receipt_hash=digest,
+            receipt_body_b64=base64.b64encode(raw).decode(),finished_at=datetime.now(timezone.utc),
+            cleanup_state="cleanup_unverified",domain_status="failed")
+        attempt={"attempt_id":aid,"run_id":run["run_id"],"task_id":task_id,"project_id":"garden",
+            "receipt_hash":digest}
+        return attempt,call,digest,base64.b64encode(raw).decode()
+
+    attempt,call,digest,body=prepare("unknown-ok")
+    invocation={key:value for key,value in call.items()}
+    svc.append_attempt_usage(attempt,[invocation],receipt_hash=digest,receipt_body_b64=body)
+    svc.append_attempt_usage(attempt,[invocation],receipt_hash=digest,receipt_body_b64=body)
+    failure_result=svc.get_result("owner",attempt["run_id"],None)
+    assert failure_result["receipt_hash"]==digest
+    receipt_result=svc.get_result("owner",attempt["run_id"],digest)
+    assert receipt_result["attempt_id"]==attempt["attempt_id"]
+    assert hashlib.sha256(base64.b64decode(receipt_result["body_b64"])).hexdigest()==digest
+    with connect() as conn:
+        row=conn.execute("select model,tokens_in,tokens_out,cost_usd,quota from autonomy_usage where invocation_id=%s",
+                         (call["invocation_id"],)).fetchone()
+        assert row["model"]=="unknown" and row["tokens_in"]["value"] is None
+        assert row["tokens_out"]["value"] is None and row["cost_usd"]["value"] is None
+        assert row["quota"][0]["quota_bucket"] is None
+        assert conn.execute("select count(*) n from autonomy_usage where invocation_id=%s",
+                            (call["invocation_id"],)).fetchone()["n"]==1
+
+    for task_id,overrides in (("unknown-known-count",{"known_count":True}),
+                              ("unknown-requested-model",{"model":"gpt-5.6-luna"})):
+        bad_attempt,bad_call,bad_digest,bad_body=prepare(task_id,**overrides)
+        with pytest.raises(GatewayError):
+            svc.append_attempt_usage(bad_attempt,[bad_call],receipt_hash=bad_digest,receipt_body_b64=bad_body)
+
+    with pytest.raises(GatewayError):
+        svc.append_attempt_usage(attempt,[invocation],receipt_hash="f"*64,receipt_body_b64=body)
+
+
 def test_persisted_q3_known_replay_then_unknown_failed_attempt(service):
     from profile_os.autonomy_metrics import aggregate_usage
     svc,connect,_=service

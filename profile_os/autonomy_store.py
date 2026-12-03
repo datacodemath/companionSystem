@@ -1726,7 +1726,21 @@ class PostgresAutonomyService:
             return {"task_output":output,"artifacts":self._artifacts(run_id),"evidence":self._artifact_evidence(run_id),"receipt_hash":value["receipt_ref"],"turn":value["turn"]}
         if state in {"failed","blocked","uncertain"}:
             failure=run_failure if isinstance(run_failure,dict) or run_failure is None else json.loads(run_failure)
-            return {"state":state,"failure":failure,"receipt_hash":str(run_receipt_hash) if run_receipt_hash else None}
+            receipt_hash=str(run_receipt_hash) if run_receipt_hash else None
+            if (receipt_hash is None and isinstance(failure,dict)
+                    and isinstance(failure.get("attempt_id"),str)
+                    and re.fullmatch(r"[0-9a-f]{64}",str(failure.get("receipt_hash") or ""))):
+                candidate=str(failure["receipt_hash"])
+                with self.connect() as conn:
+                    receipt=conn.execute("""SELECT body FROM autonomy_attempt_receipts
+                        WHERE run_id=%s AND attempt_id=%s AND receipt_hash=%s""",
+                        (run_id,failure["attempt_id"],candidate)).fetchone()
+                if receipt:
+                    body=receipt["body"] if isinstance(receipt,dict) else receipt[0]
+                    if hashlib.sha256(bytes(body)).hexdigest()!=candidate:
+                        raise GatewayError("unavailable","stored attempt receipt failed its digest check")
+                    receipt_hash=candidate
+            return {"state":state,"failure":failure,"receipt_hash":receipt_hash}
         if state=="cancelled":
             raise GatewayError("indeterminate","cancelled run is missing its verified cleanup result")
         return {"state": state, "retry_after_ms": 5000}
@@ -2725,11 +2739,38 @@ class PostgresAutonomyService:
         if receipt_rows!=expected_rows:
             raise GatewayError("conflict","usage invocation rows differ from the canonical receipt")
 
+        def is_unattributed_placeholder(row: dict) -> bool:
+            """Allow only the executor's explicit single unknown-telemetry row."""
+            evidence=expected_evidence[row["evidence_hash"]]
+            unavailable=lambda measure,reason: (isinstance(measure,dict)
+                and measure.get("unavailable") is True and measure.get("value") is None
+                and measure.get("reason")==reason)
+            quota=row.get("quota")
+            return (
+                row.get("provider")=="openai" and row.get("model")=="unknown"
+                and row.get("source")=="codex_rollout_increment" and row.get("price_version") is None
+                and unavailable(row.get("tokens_in"),"incomplete")
+                and unavailable(row.get("tokens_out"),"incomplete")
+                and unavailable(row.get("cost_usd"),"not_billable")
+                and isinstance(quota,list) and len(quota)==1
+                and isinstance(quota[0],dict)
+                and set(quota[0])=={"quota_bucket","unit","window_start","window_end","consumed"}
+                and all(quota[0].get(key) is None for key in
+                    ("quota_bucket","unit","window_start","window_end"))
+                and unavailable(quota[0].get("consumed"),"shared_window")
+                and set(evidence)=={"session_id","source","usage"}
+                and evidence.get("usage")=="incomplete"
+                and evidence.get("source")=="codex_rollout"
+                and isinstance(evidence.get("session_id"),str) and bool(evidence["session_id"])
+            )
+
         with self.connect() as conn:
             binding=conn.execute("""SELECT a.run_id,r.task_id,r.project_id,a.receipt_hash,
                 a.provider_started,a.effective_route_verified,a.provider_session_id,a.effective_route,
-                a.cleanup_state
+                a.cleanup_state,a.cleanup_verified,ar.receipt_hash AS stored_receipt_hash,
+                ar.body AS stored_receipt_body
                 FROM autonomy_attempts a JOIN autonomy_runs r USING(run_id)
+                LEFT JOIN autonomy_attempt_receipts ar USING(attempt_id)
                 WHERE a.attempt_id=%s FOR UPDATE OF a""",(supplied_attempt["attempt_id"],)).fetchone()
             if not binding:
                 raise GatewayError("forbidden","usage attempt scope is not registered")
@@ -2737,20 +2778,38 @@ class PostgresAutonomyService:
                     "task_id":binding["task_id"],"project_id":binding["project_id"]}
             if actual!=supplied_attempt:
                 raise GatewayError("forbidden","usage attempt binding does not match the registered task")
-            if (binding["receipt_hash"]!=receipt_hash or not binding["provider_started"]
-                    or not binding["effective_route_verified"] or binding["cleanup_state"] not in {"clean","complete","reaped"}
-                    or not binding["provider_session_id"] or not binding["effective_route"]):
-                raise GatewayError("forbidden","usage receipt or effective provider route is not verified for this attempt")
-            if receipt.get("session_id")!=binding["provider_session_id"]:
-                raise GatewayError("conflict","usage receipt session differs from the observed provider session")
-            approved_model=binding["effective_route"].rsplit("/",1)[0]
-            if any(row["model"]!=approved_model for row in normalized):
-                raise GatewayError("forbidden","usage model differs from the observed effective route")
+            if binding["receipt_hash"]!=receipt_hash or not binding["provider_started"]:
+                raise GatewayError("forbidden","usage receipt or provider start is not verified for this attempt")
+            route_verified=(binding["effective_route_verified"]
+                and binding["cleanup_state"] in {"clean","complete","reaped"}
+                and binding["provider_session_id"] and binding["effective_route"])
+            if route_verified:
+                if receipt.get("session_id")!=binding["provider_session_id"]:
+                    raise GatewayError("conflict","usage receipt session differs from the observed provider session")
+                approved_model=binding["effective_route"].rsplit("/",1)[0]
+                if any(row["model"]!=approved_model for row in normalized):
+                    raise GatewayError("forbidden","usage model differs from the observed effective route")
+            else:
+                exact_unknown=(
+                    not binding["effective_route_verified"]
+                    and not binding["cleanup_verified"]
+                    and binding["cleanup_state"] in {"unknown","cleanup_unverified"}
+                    and len(normalized)==1 and is_unattributed_placeholder(normalized[0])
+                    and metadata.get("provider_started") is True
+                    and receipt.get("session_id")==expected_evidence[normalized[0]["evidence_hash"]]["session_id"]
+                    and (binding["provider_session_id"] is None
+                         or binding["provider_session_id"]==receipt.get("session_id"))
+                    and binding["stored_receipt_hash"]==receipt_hash
+                    and bytes(binding["stored_receipt_body"])==raw
+                )
+                if not exact_unknown:
+                    raise GatewayError("forbidden","usage receipt or effective provider route is not verified for this attempt")
             for row in normalized:
                 evidence=expected_evidence[row["evidence_hash"]]
-                if evidence.get("session_id")!=binding["provider_session_id"]:
+                expected_session=(binding["provider_session_id"] if route_verified else receipt.get("session_id"))
+                if evidence.get("session_id")!=expected_session:
                     raise GatewayError("forbidden","usage evidence belongs to a different provider session")
-                if evidence.get("model") not in (None,row["model"]):
+                if route_verified and evidence.get("model") not in (None,row["model"]):
                     raise GatewayError("forbidden","usage evidence model differs from the observed effective route")
                 values=(row["invocation_id"],supplied_attempt["attempt_id"],actual["run_id"],actual["task_id"],actual["project_id"],
                     row["provider"],row["model"],row["observed_at"],json.dumps(row["tokens_in"]),json.dumps(row["tokens_out"]),
