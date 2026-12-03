@@ -1502,3 +1502,69 @@ def test_metrics_use_receipt_monotonic_attempt_time_and_acceptance_wall_latency(
         "value":1234,"unavailable":False,"source":"receipt monotonic duration_seconds"}
     assert by_id[blocked["run_id"]]["duration_ms"]["value"]==60000
     assert by_id[blocked["run_id"]]["state"]=="blocked"
+
+
+def test_metrics_project_stable_unknown_launch_claim_until_receipt_usage_reconciles(service):
+    svc, connect, _ = service
+    run = admit(svc, "metrics-unknown-launch", task_id="metrics-unknown-launch")
+    aid = str(uuid.uuid4())
+    started = datetime.now(timezone.utc)
+    svc.start_attempt({"attempt_id":aid,"run_id":run["run_id"],"turn":0,"attempt_no":1,
+        "observed_profile":"trace","hydration_mode":"conversation","sandbox_id":"unknown-claim",
+        "requested_route":{"model":"gpt-5.6-luna","reasoning_effort":"medium"},
+        "started_at":started,"cleanup_state":"active","provider_started":False})
+    svc.admit_provider_turn(run["run_id"],0,aid)
+    svc.authorize_provider_launch(aid)
+    # This is the trusted post-launch observation, distinct from merely
+    # authorizing the provider call.
+    svc.record_provider_started(aid)
+    first=svc.get_metrics("owner",project_id="garden")
+    item=next(a for r in first["runs"] for a in r["attempts"] if a["attempt_id"]==aid)
+    claim=item["usage"]
+    assert len(claim)==1 and claim[0]["invocation_id"]==f"unknown-launch:{aid}"
+    assert claim[0]["provider"]=="unknown" and claim[0]["model"]=="unknown"
+    assert claim[0]["tokens_in"]["reason"]=="incomplete"
+    assert claim[0]["cost_usd"]["reason"]=="incomplete"
+    assert claim[0]["quota"][0]["consumed"]["reason"]=="shared_window"
+    grouped=svc.get_metrics("owner",project_id="garden",group_by=[])["groups"][0]["metrics"]
+    assert grouped["invocations"]==1 and grouped["tokens_in"]["unavailable_count"]==1
+    second=svc.get_metrics("owner",project_id="garden")
+    assert next(a for r in second["runs"] for a in r["attempts"] if a["attempt_id"]==aid)["usage"][0]["invocation_id"]==claim[0]["invocation_id"]
+
+    # A real receipt-bound usage row reconciles the derived claim; it must not
+    # be emitted alongside the immutable observed invocation.
+    body=b'{"execution_metadata":{"receipt_state":"terminal"}}'
+    receipt_hash=hashlib.sha256(body).hexdigest()
+    observed_at=started.isoformat()
+    with connect() as conn:
+        conn.execute("insert into autonomy_attempt_receipts(attempt_id,run_id,receipt_hash,body) values(%s,%s,%s,%s)",
+                     (aid,run["run_id"],receipt_hash,body))
+    with_receipt_only=svc.get_metrics("owner",project_id="garden")
+    assert next(a for r in with_receipt_only["runs"] for a in r["attempts"] if a["attempt_id"]==aid)["usage"][0]["invocation_id"]==f"unknown-launch:{aid}"
+    with connect() as conn:
+        conn.execute("insert into autonomy_usage(invocation_id,attempt_id,run_id,task_id,project_id,provider,model,observed_at,tokens_in,tokens_out,cost_usd,quota,evidence_hash,source,price_version,receipt_hash) values(%s,%s,%s,%s,'garden','openai','gpt-5.6-luna',%s,%s,%s,%s,%s,%s,'receipt','v1',%s)",
+            ("observed-call",aid,run["run_id"],run["task_id"],observed_at,
+             json.dumps({"value":3,"unavailable":False,"source":"receipt"}),
+             json.dumps({"value":2,"unavailable":False,"source":"receipt"}),
+             json.dumps({"value":"0.01","unavailable":False,"source":"receipt"}),
+             json.dumps([{"quota_bucket":None,"unit":None,"window_start":None,"window_end":None,
+                          "consumed":{"value":None,"unavailable":True,"reason":"shared_window"}}]),
+             "e"*64,receipt_hash))
+    reconciled=svc.get_metrics("owner",project_id="garden")
+    usage=next(a for r in reconciled["runs"] for a in r["attempts"] if a["attempt_id"]==aid)["usage"]
+    assert [row["invocation_id"] for row in usage]==["observed-call"]
+    assert svc.get_metrics("owner",project_id="garden",group_by=[])["groups"][0]["metrics"]["invocations"]==1
+    # Provider/model filters must consult unfiltered durable usage existence;
+    # otherwise filtering for unknown would recreate the synthetic claim.
+    assert svc.get_metrics("owner",project_id="garden",run_id=run["run_id"],provider="unknown")["runs"][0]["attempts"][0]["usage"]==[]
+
+    # A prepared/authorized attempt without the trusted start observation is
+    # not a provider-start claim.
+    pre=admit(svc,"metrics-prelaunch",task_id="metrics-prelaunch")
+    pre_aid=str(uuid.uuid4())
+    svc.start_attempt({"attempt_id":pre_aid,"run_id":pre["run_id"],"turn":0,"attempt_no":1,
+        "observed_profile":"trace","hydration_mode":"conversation","sandbox_id":"prelaunch",
+        "requested_route":"gpt-5.6-luna/medium","started_at":started,"cleanup_state":"prepared",
+        "provider_started":False})
+    pre_metrics=svc.get_metrics("owner",project_id="garden",run_id=pre["run_id"])
+    assert pre_metrics["runs"][0]["attempts"][0]["usage"]==[]

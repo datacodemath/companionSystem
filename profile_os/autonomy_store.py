@@ -2042,19 +2042,42 @@ class PostgresAutonomyService:
                 where.append(f"u.{key}=%s"); params.append(filters[key])
         with self.connect() as conn:
             usage_rows=conn.execute("SELECT u.* FROM autonomy_usage u WHERE " + " AND ".join(where) + " ORDER BY u.observed_at,u.invocation_id",params).fetchall()
+            usage_bound_rows=conn.execute("SELECT DISTINCT u.attempt_id FROM autonomy_usage u JOIN autonomy_runs r USING(run_id) WHERE r.project_id=%s" + (" AND u.run_id=%s" if filters.get("run_id") else "") + (" AND u.run_id IN (SELECT run_id FROM autonomy_runs WHERE task_id=%s)" if filters.get("task_id") else ""),
+                                         tuple([project_id]+([filters["run_id"]] if filters.get("run_id") else [])+([filters["task_id"]] if filters.get("task_id") else []))).fetchall()
             run_rows=conn.execute("SELECT run_id,task_id,project_id,state,accepted_at,finished_at FROM autonomy_runs WHERE project_id=%s" + (" AND run_id=%s" if filters.get("run_id") else "") + (" AND task_id=%s" if filters.get("task_id") else ""),
                                   tuple([project_id]+([filters["run_id"]] if filters.get("run_id") else [])+([filters["task_id"]] if filters.get("task_id") else []))).fetchall()
-            attempts=conn.execute("SELECT a.*,ar.body AS receipt_body FROM autonomy_attempts a JOIN autonomy_runs r USING(run_id) LEFT JOIN autonomy_attempt_receipts ar USING(attempt_id) WHERE r.project_id=%s" + (" AND a.run_id=%s" if filters.get("run_id") else "") + (" AND a.run_id IN (SELECT run_id FROM autonomy_runs WHERE task_id=%s)" if filters.get("task_id") else ""),
+            attempts=conn.execute("SELECT a.*,r.task_id,r.project_id,COALESCE(a.started_at,r.accepted_at) AS claim_observed_at,ar.body AS receipt_body FROM autonomy_attempts a JOIN autonomy_runs r USING(run_id) LEFT JOIN autonomy_attempt_receipts ar USING(attempt_id) WHERE r.project_id=%s" + (" AND a.run_id=%s" if filters.get("run_id") else "") + (" AND a.run_id IN (SELECT run_id FROM autonomy_runs WHERE task_id=%s)" if filters.get("task_id") else ""),
                                   tuple([project_id]+([filters["run_id"]] if filters.get("run_id") else [])+([filters["task_id"]] if filters.get("task_id") else []))).fetchall()
         raw=[self._row_dict(row) for row in usage_rows]
+        usage_bound_attempts={str(row["attempt_id"] if isinstance(row,dict) else row[0]) for row in usage_bound_rows}
         for item in raw:
             for key in ("tokens_in","tokens_out","cost_usd","quota"):
                 if isinstance(item.get(key),str): item[key]=json.loads(item[key])
+        # A provider-started attempt can crash before it produces any raw
+        # receipt.  Expose one deterministic, local unknown claim so metrics
+        # remain truthful without inventing a provider/model or billable cost.
+        # This is a derived projection only: once receipt-bound usage exists,
+        # the claim disappears and cannot double-count the reconciled rows.
+        for row in map(self._row_dict, attempts):
+            attempt_id=str(row["attempt_id"])
+            if (row.get("provider_started") is not True or attempt_id in usage_bound_attempts
+                    or (filters.get("provider") is not None and filters.get("provider") != "unknown")
+                    or (filters.get("model") is not None and filters.get("model") != "unknown")):
+                continue
+            unavailable=lambda reason: {"value":None,"unavailable":True,"reason":reason,
+                                        "source":"gateway_unknown_launch_claim"}
+            raw.append({"invocation_id":f"unknown-launch:{attempt_id}","attempt_id":attempt_id,
+                "run_id":str(row["run_id"]),"task_id":row["task_id"],"project_id":row["project_id"],
+                "provider":"unknown","model":"unknown","observed_at":row["claim_observed_at"],
+                "tokens_in":unavailable("incomplete"),"tokens_out":unavailable("incomplete"),
+                "cost_usd":unavailable("incomplete"),"quota":[{"quota_bucket":None,"unit":None,
+                    "window_start":None,"window_end":None,"consumed":unavailable("shared_window")}],
+                "source":"gateway_unknown_launch_claim","price_version":None})
         if "group_by" in filters:
             try: groups=aggregate_usage(raw,filters.get("group_by") or [])
             except ValueError as exc: raise GatewayError("invalid_input",str(exc)) from exc
             return {"groups":groups}
-        by_attempt: dict[str,list[dict]]={}
+        by_attempt={}
         for row in raw: by_attempt.setdefault(str(row["attempt_id"]),[]).append(row)
         attempt_items=[]
         for row in map(self._row_dict,attempts):
