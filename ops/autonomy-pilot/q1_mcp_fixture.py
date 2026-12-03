@@ -1,0 +1,521 @@
+"""Bounded Q1 fixture driver against a separately provisioned isolated gateway.
+
+This is qualification-only evidence. It submits fixed synthetic tasks and never
+calls a provider. The fixture turn factory's subprocess observations are not
+provider traffic, route qualification, or AT-TRACE evidence.
+"""
+from __future__ import annotations
+
+import base64
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import time
+import uuid
+
+import httpx
+
+
+MANDATORY_TOOLS = {"submit_task", "spawn_subtask", "get_run_status", "list_runs",
+                   "get_result", "schedule_task", "get_metrics"}
+RESTART_UNITS = {"autonomy-q1-fixture-coordinator.service",
+                 "autonomy-q1-fixture-agent.service"}
+HEX40 = re.compile(r"^[0-9a-f]{40}$")
+TERMINAL = {"succeeded", "partial", "blocked", "failed", "uncertain", "cancelled"}
+
+
+class DropFirstSubmitAck(httpx.BaseTransport):
+    """Deliver first submit, consume its response, and lose only that ACK."""
+    def __init__(self, verify: str):
+        self.inner = httpx.HTTPTransport(verify=verify, trust_env=False)
+        self.dropped = False
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        response = self.inner.handle_request(request)
+        body = response.read()
+        try:
+            packet = json.loads(request.content)
+            is_submit = (packet.get("method") == "tools/call"
+                         and packet.get("params", {}).get("name") == "submit_task")
+        except (ValueError, AttributeError):
+            is_submit = False
+        if is_submit and not self.dropped:
+            self.dropped = True
+            response.close()
+            raise httpx.ReadError("Q1 fixture deliberately discarded submit ACK", request=request)
+        headers = response.headers
+        status = response.status_code
+        extensions = response.extensions
+        response.close()
+        return httpx.Response(status, headers=headers, content=body,
+                              request=request, extensions=extensions)
+
+    def close(self) -> None:
+        self.inner.close()
+
+
+def _env(name: str) -> str:
+    value = os.environ.get(name, "").strip()
+    if not value:
+        raise RuntimeError(f"{name} is required")
+    return value
+
+
+def _atomic_json(path: Path, payload: dict, *, exclusive: bool = False) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path.parent.chmod(0o700)
+    data = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(temporary, flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if exclusive:
+            os.link(temporary, path, follow_symlinks=False)
+            temporary.unlink()
+        else:
+            os.replace(temporary, path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _rpc(client: httpx.Client, method: str, params: dict | None = None):
+    body = {"jsonrpc": "2.0", "id": str(uuid.uuid4()), "method": method}
+    if params is not None:
+        body["params"] = params
+    response = client.post("", json=body)
+    response.raise_for_status()
+    result = response.json()
+    if "error" in result:
+        raise RuntimeError(f"MCP {method} returned JSON-RPC error")
+    return result["result"]
+
+
+def _tool(client: httpx.Client, name: str, arguments: dict, *, allow_error: bool = False):
+    result = _rpc(client, "tools/call", {"name": name, "arguments": arguments})
+    if result.get("isError") and not allow_error:
+        detail = result.get("structuredContent", {}).get("error", {})
+        raise RuntimeError(f"MCP {name} failed ({detail.get('code', 'unknown')})")
+    return result
+
+
+def _content(result: dict) -> dict:
+    value = result.get("structuredContent")
+    if not isinstance(value, dict):
+        raise RuntimeError("MCP tool returned no structured object")
+    return value
+
+
+def _rows(result: dict) -> list[dict]:
+    value = _content(result).get("items")
+    if not isinstance(value, list):
+        raise RuntimeError("list_runs returned no item list")
+    return value
+
+
+def _status(client: httpx.Client, run_id: str) -> dict:
+    return _content(_tool(client, "get_run_status", {"run_id": run_id}))
+
+
+def _wait_state(client: httpx.Client, run_id: str, wanted: set[str], deadline: float) -> dict:
+    latest = {}
+    while time.monotonic() < deadline:
+        latest = _status(client, run_id)
+        state = latest.get("domain_state", latest.get("state"))
+        if state in wanted:
+            return latest
+        if state in TERMINAL and state not in wanted:
+            raise RuntimeError(f"run reached unexpected terminal state {state}")
+        time.sleep(0.2)
+    raise TimeoutError("run did not reach the expected Q1 state before its deadline")
+
+
+def _call_restart_hook(unit: str) -> None:
+    if unit not in RESTART_UNITS:
+        raise RuntimeError("restart unit must be one of the fixed Q1 fixture services")
+    # The only operation is a restart of a new, dedicated fixture unit. No
+    # command path, arguments, or shell text is accepted from the environment.
+    completed = subprocess.run(["systemctl", "restart", unit], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=30, check=False, env={"PATH": "/usr/bin:/bin"})
+    if completed.returncode != 0:
+        raise RuntimeError("fixed Q1 fixture worker restart hook failed")
+
+
+def _receipt_for_attempt(observer: httpx.Client, run_id: str, digest: str) -> dict:
+    result = _content(_tool(observer, "get_result", {"run_id": run_id, "digest": digest}))
+    if result.get("receipt_hash") != digest or not isinstance(result.get("body_b64"), str):
+        raise RuntimeError("attempt receipt digest readback is incomplete")
+    raw = base64.b64decode(result["body_b64"], validate=True)
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise RuntimeError("exact attempt receipt bytes do not match the journal digest")
+    document = json.loads(raw)
+    if document.get("execution_metadata", {}).get("provider_kind") == "live":
+        raise RuntimeError("fixture receipt falsely claims a live provider kind")
+    return document
+
+
+def _metrics_for(observer: httpx.Client, project_id: str, run_id: str) -> list[dict]:
+    value = _content(_tool(observer, "get_metrics", {"project_id": project_id, "run_id": run_id}))
+    runs = value.get("runs")
+    if not isinstance(runs, list):
+        raise RuntimeError("get_metrics returned no run metrics")
+    matches = [row for row in runs if row.get("run_id") == run_id]
+    if len(matches) != 1 or not isinstance(matches[0].get("attempts"), list):
+        raise RuntimeError("get_metrics omitted the exact run's attempt projection")
+    return matches[0]["attempts"]
+
+
+def _read_claim_export(path: Path, *, project_id: str, root_id: str) -> list[dict]:
+    """Read a bounded read-only export made by the operator's fixed DB hook.
+
+    The fixture never receives a SQL credential and has no SQL client. The
+    hook must emit only the exact root's turn-admission rows joined to their
+    attempt rows, with the schema below.
+    """
+    document = json.loads(path.read_text(encoding="utf-8"))
+    if (not isinstance(document, dict)
+            or document.get("schema") != "q1_turn_claim_export_v1"
+            or document.get("project_id") != project_id
+            or document.get("root_run_id") != root_id
+            or not isinstance(document.get("rows"), list)):
+        raise RuntimeError("operator claim export is missing or outside this exact Q1 root")
+    rows = document["rows"]
+    for row in rows:
+        if (not isinstance(row, dict)
+                or set(row) != {"run_id", "turn", "attempt_id", "state", "turn_counted",
+                                "provider_observed", "receipt_hash", "provider_kind"}
+                or not isinstance(row["run_id"], str)
+                or type(row["turn"]) is not int
+                or not isinstance(row["attempt_id"], str)):
+            raise RuntimeError("operator claim export row does not match the fixed schema")
+    return rows
+
+
+def _wait_claim_export(path: Path, *, project_id: str, root_id: str,
+                       timeout_seconds: int = 60) -> list[dict]:
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        if path.is_file() and not path.is_symlink():
+            try:
+                return _read_claim_export(path, project_id=project_id, root_id=root_id)
+            except (OSError, json.JSONDecodeError):
+                pass  # The operator's atomic export may still be in progress.
+        time.sleep(0.25)
+    raise TimeoutError("fixed operator claim export was not available for this Q1 root")
+
+
+def _verify_claim_rows(path: Path, *, project_id: str, root_id: str,
+                       expected: dict[str, dict[int, tuple[str, str | None]]]) -> None:
+    rows = _wait_claim_export(path, project_id=project_id, root_id=root_id)
+    if len(rows) != sum(len(turns) for turns in expected.values()):
+        raise RuntimeError("raw operator claim export has duplicate or missing run/turn rows")
+    observed = {}
+    for row in rows:
+        key = (row["run_id"], row["turn"])
+        if key in observed:
+            raise RuntimeError("raw operator claim export duplicates a run/turn admission")
+        observed[key] = row
+    for run_id, turns in expected.items():
+        for turn, (expected_state, digest) in turns.items():
+            row = observed.get((run_id, turn))
+            if (not row or row.get("state") != expected_state
+                    or row.get("provider_kind") != "fixture"
+                    or row.get("turn_counted") is not True
+                    or row.get("provider_observed") is not True
+                    or row.get("receipt_hash") != digest):
+                raise RuntimeError("raw operator admission claim does not match fixture receipt evidence")
+
+
+def _task(task_id: str, objective: str, repository: str, branch: str, revision: str) -> dict:
+    return {
+        "task_id": task_id, "objective": objective,
+        "context": ["Fixed deterministic provider-free Q1 qualification fixture."],
+        "repository": repository, "branch": branch, "base_commit": revision,
+        "hydration_mode": "conversation", "allowed_actions": [],
+        "constraints": ["Fixture only; no provider, external side effect, or repository write."],
+        "time_limit_minutes": 1, "deliverable": "Canonical deterministic fixture receipt",
+        "acceptance_criteria": ["Persist the canonical fixture turn receipt."],
+    }
+
+
+def _submit_with_lost_ack(client: httpx.Client, project_id: str, persona: str,
+                          task: dict, key: str) -> dict:
+    transport = client._transport
+    if not isinstance(transport, DropFirstSubmitAck):
+        raise RuntimeError("submit client lacks the controlled ACK-loss transport")
+    try:
+        _tool(client, "submit_task", {"project_id": project_id, "persona": persona,
+            "request_key": key, "task": task})
+    except httpx.ReadError:
+        pass
+    else:
+        raise RuntimeError("first Q1 submit did not lose its deliberately discarded ACK")
+    if not transport.dropped:
+        raise RuntimeError("ACK-loss transport did not observe the root submission")
+    return _content(_tool(client, "submit_task", {"project_id": project_id, "persona": persona,
+        "request_key": key, "task": task}))
+
+
+def _verify_tree(observer: httpx.Client, project_id: str, root_id: str) -> dict:
+    listing = _content(_tool(observer, "list_runs", {"project_id": project_id,
+        "root_run_id": root_id, "limit": 20}))
+    rows = listing.get("items")
+    if not isinstance(rows, list) or listing.get("next_cursor") is not None:
+        raise RuntimeError("Q1 tree did not fit in one bounded observer page")
+    if len(rows) != 3:
+        raise RuntimeError("Q1 project snapshot does not contain exactly A→B→C")
+    by_id = {row.get("run_id"): row for row in rows}
+    if len(by_id) != 3 or root_id not in by_id:
+        raise RuntimeError("Q1 tree contains duplicate or missing logical run IDs")
+    root = by_id[root_id]
+    if (root.get("project_id") != project_id or root.get("parent_run_id") is not None
+            or root.get("root_run_id") != root_id or root.get("origin") != "root_submit"):
+        raise RuntimeError("root lineage does not match the isolated root submission")
+    children = [row for row in rows if row.get("run_id") != root_id]
+    if any(row.get("project_id") != project_id or row.get("root_run_id") != root_id
+           or row.get("origin") != "agent_spawn" for row in children):
+        raise RuntimeError("child lineage escaped its isolated project/root")
+    by_parent = {}
+    for row in children:
+        by_parent.setdefault(row.get("parent_run_id"), []).append(row)
+    if len(by_parent.get(root_id, [])) != 1:
+        raise RuntimeError("root does not have exactly one native child")
+    child_b = by_parent[root_id][0]
+    if len(by_parent.get(child_b.get("run_id"), [])) != 1:
+        raise RuntimeError("B does not have exactly one native child C")
+    child_c = by_parent[child_b["run_id"]][0]
+    if set(by_id) != {root_id, child_b["run_id"], child_c["run_id"]}:
+        raise RuntimeError("unexpected descendant exists in the root tree")
+    if (not root.get("native_run_id") or root.get("native_parent_run_id") is not None
+            or child_b.get("native_parent_run_id") != root.get("native_run_id")
+            or not child_b.get("native_run_id")
+            or child_c.get("native_parent_run_id") != child_b.get("native_run_id")
+            or not child_c.get("native_run_id")):
+        raise RuntimeError("native Hatchet A→B→C parent bindings do not match logical lineage")
+    if any(row.get("domain_state") != "succeeded" for row in rows):
+        raise RuntimeError("one or more Q1 tree nodes did not finish successfully")
+    return {"root": root, "B": child_b, "C": child_c}
+
+
+def _verify_receipts(observer: httpx.Client, project_id: str, nodes: dict[str, dict]) -> dict:
+    expected_turns = {"root": {0, 1}, "B": {0, 1}, "C": {0}}
+    per_run = {}
+    intervals = []
+    for label, row in nodes.items():
+        run_id = row["run_id"]
+        attempts = _metrics_for(observer, project_id, run_id)
+        if len(attempts) != len(expected_turns[label]):
+            raise RuntimeError(f"{label} attempt count does not equal its deterministic turn count")
+        parsed = []
+        for attempt in attempts:
+            if (attempt.get("run_id") != run_id or attempt.get("provider_kind") != "fixture"
+                    or attempt.get("provider_started") is not True
+                    or attempt.get("effective_route_verified") is not True
+                    or not attempt.get("receipt_hash")):
+                raise RuntimeError(f"{label} attempt lacks fixture claim/route/receipt evidence")
+            receipt = _receipt_for_attempt(observer, run_id, attempt["receipt_hash"])
+            metadata = receipt.get("execution_metadata", {})
+            if metadata.get("fixture_turn") not in expected_turns[label]:
+                raise RuntimeError(f"{label} receipt has an unexpected fixture turn number")
+            start = datetime.fromisoformat(metadata["fixture_started_at"].replace("Z", "+00:00"))
+            end = datetime.fromisoformat(metadata["fixture_finished_at"].replace("Z", "+00:00"))
+            if (start.tzinfo is None or end.tzinfo is None or end <= start
+                    or type(metadata.get("fixture_duration_seconds")) not in (int, float)
+                    or metadata["fixture_duration_seconds"] <= 0):
+                raise RuntimeError("fixture attempt interval evidence is malformed")
+            if (metadata.get("provider_process_supervised") is not True
+                    or metadata.get("termination_confirmed") is not True
+                    or metadata.get("provider_exit_code") != 0):
+                raise RuntimeError("fixture child process cleanup evidence is incomplete")
+            intervals.append((start, end, run_id, metadata["fixture_turn"]))
+            parsed.append((metadata["fixture_turn"], receipt, attempt["receipt_hash"]))
+        turns = [turn for turn, _, _ in parsed]
+        if set(turns) != expected_turns[label] or len(turns) != len(set(turns)):
+            raise RuntimeError(f"{label} has duplicate or missing executed-turn claims")
+        per_run[label] = {turn: (receipt, digest) for turn, receipt, digest in parsed}
+    intervals.sort(key=lambda item: item[0])
+    if any(current[0] < prior[1] for prior, current in zip(intervals, intervals[1:])):
+        raise RuntimeError("fixture provider subprocess intervals overlap")
+
+    for parent_label, child_label in (("root", "B"), ("B", "C")):
+        parent_turn = per_run[parent_label][1][0]
+        child_final_hash = nodes[child_label]["receipt_hash"]
+        refs = parent_turn.get("structured_result", {}).get("result_refs")
+        if refs != [{"run_id": nodes[child_label]["run_id"], "digest": child_final_hash}]:
+            raise RuntimeError(f"{parent_label} continuation lacks its exact child receipt digest reference")
+    for label, expected_name in (("root", "A"), ("B", "B"), ("C", "C")):
+        final_turn = max(per_run[label])
+        if per_run[label][final_turn][0].get("result") != f"Fixture node {expected_name} completed":
+            raise RuntimeError(f"{label} receipt does not identify its fixed A→B→C fixture node")
+    expected_claims = {}
+    for label, node in nodes.items():
+        run_id = node["run_id"]
+        expected_claims[run_id] = {
+            turn: ("complete", digest)
+            for turn, (_receipt, digest) in per_run[label].items()
+        }
+    export_path = Path(_env("AUTONOMY_Q1_CLAIM_EXPORT_FILE"))
+    _verify_claim_rows(export_path, project_id=project_id,
+                       root_id=nodes["root"]["run_id"], expected=expected_claims)
+    return {"attempts": len(intervals), "intervals": len(intervals),
+            "receipt_hashes": [nodes[label]["receipt_hash"] for label in nodes],
+            "raw_claim_rows": sum(len(turns) for turns in expected_claims.values())}
+
+
+def _unknown_disposition(observer: httpx.Client, project_id: str, operator: httpx.Client,
+                         persona: str, repository: str, branch: str, revision: str) -> dict:
+    task = _task(str(uuid.uuid4()), "Q1 fixture unknown-after-launch", repository, branch, revision)
+    key = "q1-unknown-" + str(uuid.uuid4())
+    intent_path = Path(_env("AUTONOMY_Q1_EVIDENCE_FILE")).with_name(
+        Path(_env("AUTONOMY_Q1_EVIDENCE_FILE")).name + ".unknown.json")
+    unknown_intent = {"schema": "q1-fixture-unknown-admission-v1", "project_id": project_id,
+        "persona": persona, "request_key": key, "task": task,
+        "state": "prepared", "run_id": None,
+        "created_at": datetime.now(timezone.utc).isoformat()}
+    _atomic_json(intent_path, unknown_intent, exclusive=True)
+    response = _content(_tool(operator, "submit_task", {"project_id": project_id,
+        "persona": persona, "task": task, "request_key": key}))
+    run_id = response.get("run_id")
+    if not isinstance(run_id, str):
+        raise RuntimeError("unknown-disposition fixture admission returned no run ID")
+    unknown_intent.update(state="submitted", run_id=run_id)
+    _atomic_json(intent_path, unknown_intent)
+    deadline = time.monotonic() + 180
+    status = _wait_state(observer, run_id, {"uncertain"}, deadline)
+    tree = _content(_tool(observer, "list_runs", {"project_id": project_id,
+        "root_run_id": run_id, "limit": 20})).get("items")
+    if not isinstance(tree, list) or len(tree) != 1 or tree[0].get("run_id") != run_id:
+        raise RuntimeError("unknown-disposition stimulus created an unexpected descendant")
+    attempts = _metrics_for(observer, project_id, run_id)
+    if (len(attempts) != 1 or attempts[0].get("provider_kind") != "fixture"
+            or attempts[0].get("provider_started") is not True
+            or attempts[0].get("receipt_hash") is not None):
+        raise RuntimeError("unknown disposition did not preserve exactly one unreceipted fixture launch claim")
+    failure = status.get("failure") or {}
+    if failure.get("code") != "native_failure_cleanup_unknown":
+        raise RuntimeError("gateway did not report the unknown post-launch cleanup disposition")
+    export_path = Path(_env("AUTONOMY_Q1_UNKNOWN_CLAIM_EXPORT_FILE"))
+    _verify_claim_rows(export_path, project_id=project_id, root_id=run_id,
+        expected={run_id: {0: ("launched", None)}})
+    return {"run_id": run_id, "state": "uncertain", "provider_claims": 1}
+
+
+def main() -> int:
+    if _env("AUTONOMY_Q1_FIXTURE_ONLY") != "1":
+        raise RuntimeError("set AUTONOMY_Q1_FIXTURE_ONLY=1 for the isolated Q1 fixture driver")
+    base = _env("AUTONOMY_MCP_URL")
+    verify = _env("AUTONOMY_PILOT_TLS_CA_FILE")
+    project_id = _env("AUTONOMY_PILOT_PROJECT_ID")
+    operator_token = _env("AUTONOMY_OPERATOR_TOKEN")
+    observer_token = _env("AUTONOMY_OBSERVER_TOKEN")
+    persona = os.environ.get("AUTONOMY_Q1_FIXTURE_PERSONA", "trace")
+    repository = _env("AUTONOMY_FIXTURE_REPOSITORY")
+    branch = _env("AUTONOMY_FIXTURE_BRANCH")
+    revision = _env("AUTONOMY_FIXTURE_SHA")
+    evidence_path = Path(_env("AUTONOMY_Q1_EVIDENCE_FILE"))
+    claim_export_path = Path(_env("AUTONOMY_Q1_CLAIM_EXPORT_FILE"))
+    unknown_export_path = Path(_env("AUTONOMY_Q1_UNKNOWN_CLAIM_EXPORT_FILE"))
+    restart_unit = _env("AUTONOMY_Q1_RESTART_UNIT")
+    if restart_unit not in RESTART_UNITS:
+        raise RuntimeError("AUTONOMY_Q1_RESTART_UNIT must name a fixed new Q1 fixture unit")
+    if operator_token == observer_token:
+        raise RuntimeError("commissioner and read-only observer credentials must be distinct")
+    if not HEX40.fullmatch(revision):
+        raise RuntimeError("fixture source revision must be a full lowercase commit SHA")
+    unknown_intent_path = evidence_path.with_name(evidence_path.name + ".unknown.json")
+    if any(path.exists() for path in (evidence_path, unknown_intent_path,
+                                      claim_export_path, unknown_export_path)):
+        raise RuntimeError("Q1 evidence/export path already exists; use fresh paths for a fresh run")
+
+    task = _task(str(uuid.uuid4()), "Q1 fixture node A", repository, branch, revision)
+    request_key = "q1-root-" + str(uuid.uuid4())
+    journal = {"schema": "q1-fixture-admission-v1", "project_id": project_id,
+        "persona": persona, "request_key": request_key, "task": task,
+        "state": "prepared", "run_id": None,
+        "created_at": datetime.now(timezone.utc).isoformat()}
+    _atomic_json(evidence_path, journal, exclusive=True)
+
+    submit_transport = DropFirstSubmitAck(verify)
+    with httpx.Client(base_url=base.rstrip("/"), verify=verify, timeout=15,
+                      headers={"Authorization": "Bearer " + operator_token,
+                               "Accept": "application/json"},
+                      transport=submit_transport, trust_env=False) as operator:
+        tools = _rpc(operator, "tools/list").get("tools", [])
+        if not MANDATORY_TOOLS <= {tool.get("name") for tool in tools}:
+            raise RuntimeError("isolated endpoint tools/list lacks a mandatory Q1 commissioning tool")
+        root_response = _submit_with_lost_ack(operator, project_id, persona, task, request_key)
+        root_id = root_response.get("run_id")
+        if not isinstance(root_id, str):
+            raise RuntimeError("same-key Q1 submit replay returned no run ID")
+        journal.update(state="submitted", run_id=root_id,
+                       submit_replay_same_run=True)
+        _atomic_json(evidence_path, journal)
+        changed = dict(task)
+        changed["objective"] = "Q1 fixture changed payload must conflict"
+        conflict = _tool(operator, "submit_task", {"project_id": project_id,
+            "persona": persona, "request_key": request_key, "task": changed}, allow_error=True)
+        error = conflict.get("structuredContent", {}).get("error", {})
+        if not conflict.get("isError") or error.get("code") != "conflict":
+            raise RuntimeError("changed payload with the same idempotency key did not return typed conflict")
+
+    if not submit_transport.dropped:
+        raise RuntimeError("controlled root ACK loss was not observed")
+
+    with httpx.Client(base_url=base.rstrip("/"), verify=verify, timeout=15,
+                      headers={"Authorization": "Bearer " + observer_token,
+                               "Accept": "application/json"}, trust_env=False) as observer:
+        waiting_deadline = time.monotonic() + 120
+        _wait_state(observer, root_id, {"waiting"}, waiting_deadline)
+        _call_restart_hook(restart_unit)
+        nodes = _verify_tree(observer, project_id, root_id)
+        receipt_proof = _verify_receipts(observer, project_id, nodes)
+        root_result = _content(_tool(observer, "get_result", {"run_id": root_id}))
+        if root_result.get("receipt_hash") != nodes["root"].get("receipt_hash"):
+            raise RuntimeError("root result digest differs from its final lineage receipt")
+        with _operator_client(base, verify, operator_token) as operator:
+            replay = _content(_tool(operator, "submit_task", {"project_id": project_id,
+                "persona": persona, "request_key": request_key, "task": task}))
+            if replay.get("run_id") != root_id:
+                raise RuntimeError("completed same-key replay returned a different logical root")
+            unknown = _unknown_disposition(observer, project_id, operator,
+                persona, repository, branch, revision)
+
+    result = {"qualification": "Q1 deterministic fixture only", "result": "pass",
+        "root_run_id": root_id,
+        "native_run_ids": {key: value.get("native_run_id") for key, value in nodes.items()},
+        "lineage_count": len(nodes), "receipt_proof": receipt_proof,
+        "restart_unit": restart_unit, "changed_payload_conflict": True,
+        "same_key_replay_same_run": True, "stable_root_receipt_hash": root_result["receipt_hash"],
+        "unknown_disposition": unknown,
+        "evidence_file": str(evidence_path)}
+    journal.update(state="complete", qualification=result)
+    _atomic_json(evidence_path, journal)
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
+def _operator_client(base: str, verify: str, token: str) -> httpx.Client:
+    """Fresh commissioning transport for the independent unknown stimulus."""
+    return httpx.Client(base_url=base.rstrip("/"), verify=verify, timeout=15,
+        headers={"Authorization": "Bearer " + token, "Accept": "application/json"},
+        trust_env=False)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
