@@ -547,6 +547,60 @@ def _project_run_ids(client: httpx.Client, project_id: str) -> set[str]:
     raise RuntimeError("Q1 project exceeds bounded snapshot limit")
 
 
+def _request_replay_inventory(evidence_path: Path, phase: str, project_id: str,
+                              root_id: str) -> dict:
+    request = {"phase": phase, "project_id": project_id, "root_run_id": root_id,
+               "request_id": str(uuid.uuid4())}
+    target = evidence_path.parent / ("replay-inventory." + phase + ".json")
+    if target.exists():
+        raise RuntimeError("replay inventory target already exists")
+    _atomic_json(evidence_path.parent / "replay-inventory.request.json", request)
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        if target.exists():
+            value = json.loads(target.read_text())
+            if (value.get("schema") != "q1_replay_inventory_v1"
+                    or any(value.get(key) != expected for key, expected in request.items())
+                    or not isinstance(value.get("native_runs"), list)
+                    or not isinstance(value.get("claims"), list)):
+                raise RuntimeError("replay inventory has stale or mismatched scope")
+            return value
+        time.sleep(0.2)
+    raise TimeoutError("fresh trusted replay inventory was not observed")
+
+
+def _assert_selective_restart(before: dict, after: dict) -> None:
+    try:
+        proven = (before["coordinator"]["InvocationID"] != after["coordinator"]["InvocationID"]
+                  and before["coordinator"]["MainPID"] != after["coordinator"]["MainPID"]
+                  and before["agent"]["InvocationID"] == after["agent"]["InvocationID"]
+                  and before["agent"]["MainPID"] == after["agent"]["MainPID"])
+    except (KeyError, TypeError):
+        proven = False
+    if not proven:
+        raise RuntimeError("full process identities do not prove selective coordinator restart")
+
+
+def _assert_replay_unchanged(before: dict, after: dict, nodes: dict) -> None:
+    if any(before.get(key) != after.get(key) for key in ("project_id", "root_run_id")):
+        raise RuntimeError("replay inventory scope changed")
+    logical = {node["run_id"] for node in nodes.values()}
+    expected_native = {node["native_run_id"] for node in nodes.values()}
+    for inventory in (before, after):
+        rows = inventory["native_runs"]
+        ids = [row["native_run_id"] for row in rows]
+        if len(set(ids)) != len(ids):
+            raise RuntimeError("replay inventory repeats a native run")
+        if any(row.get("run_id") not in logical for row in rows):
+            raise RuntimeError("native-only orphan or unmatched logical run in Q1 inventory")
+        coordinators = {row["native_run_id"] for row in rows
+                        if row.get("workflow_name") == "autonomy-coordinator-v1"}
+        if coordinators != expected_native:
+            raise RuntimeError("native coordinator inventory differs from the exact Q1 tree")
+    if before["native_runs"] != after["native_runs"] or before["claims"] != after["claims"]:
+        raise RuntimeError("completed replay changed native inventory or project turn claims")
+
+
 def _verify_tree(observer: httpx.Client, project_id: str, root_id: str, *, baseline_run_ids: set[str]) -> dict:
     listing = _content(_tool(observer, "list_runs", {"project_id": project_id,
         "root_run_id": root_id, "limit": 20}))
@@ -791,6 +845,8 @@ def main() -> int:
         root_result = _content(_tool(observer, "get_result", {"run_id": root_id}))
         if root_result.get("receipt_hash") != nodes["root"].get("receipt_hash"):
             raise RuntimeError("root result digest differs from its final lineage receipt")
+        replay_before = _request_replay_inventory(evidence_path, "before", project_id, root_id)
+        project_before = _project_run_ids(observer, project_id)
         with _operator_client(base, verify, operator_token) as operator:
             replay = _content(_tool(operator, "submit_task", {"project_id": project_id,
                 "persona": persona, "request_key": request_key, "task": task}))
@@ -799,6 +855,14 @@ def main() -> int:
             replay_result = _content(_tool(observer, "get_result", {"run_id": root_id}))
             if replay_result.get("receipt_hash") != root_result["receipt_hash"] or len(_metrics_for(observer, project_id, root_id)) != 2:
                 raise RuntimeError("completed replay changed receipt or executed another root turn")
+            replay_after = _request_replay_inventory(evidence_path, "after", project_id, root_id)
+            _assert_replay_unchanged(replay_before, replay_after, nodes)
+            _assert_selective_restart(worker_slots.get("worker_processes", {}), replay_after.get("worker_processes", {}))
+            if _project_run_ids(observer, project_id) != project_before:
+                raise RuntimeError("completed replay changed the full project run inventory")
+            replay_nodes = _verify_tree(observer, project_id, root_id, baseline_run_ids=baseline_run_ids)
+            if _verify_receipts(observer, project_id, replay_nodes) != receipt_proof:
+                raise RuntimeError("completed replay changed any tree claim or receipt")
             unknown = _unknown_disposition(observer, project_id, operator,
                 persona, repository, branch, revision)
 
@@ -810,6 +874,7 @@ def main() -> int:
         "worker_slots_during_wait": worker_slots,
         "evicted_wait": evicted_wait, "restart_unit": restart_unit, "changed_payload_conflict": True,
         "same_key_replay_same_run": True, "stable_root_receipt_hash": root_result["receipt_hash"],
+        "replay_inventory": {"before": replay_before, "after": replay_after},
         "unknown_disposition": unknown,
         "evidence_file": str(evidence_path)}
     journal.update(state="complete", qualification=result)

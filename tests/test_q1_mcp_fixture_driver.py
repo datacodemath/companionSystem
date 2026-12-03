@@ -203,3 +203,33 @@ def test_receipt_reader_accepts_exact_digest_artifact_and_turn_shapes(receipt_me
         result["receipt_hash"] = "0" * 64
         with pytest.raises(RuntimeError,match="incomplete"):
             driver._receipt_for_attempt(client,"root",digest)
+
+
+@pytest.mark.parametrize('defect', [None, 'orphan', 'extra_claim', 'wrong_coordinator'])
+def test_completed_replay_requires_unchanged_full_native_and_claim_inventories(defect):
+    import copy
+    nodes = {'root': {'run_id': 'logical', 'native_run_id': 'native'}}
+    before = {'project_id': 'project', 'root_run_id': 'logical',
+        'native_runs': [{'run_id': 'logical', 'native_run_id': 'native', 'workflow_name': 'autonomy-coordinator-v1'}],
+        'claims': [{'run_id': 'logical', 'turn': 0, 'attempt_id': 'attempt'}]}
+    after = copy.deepcopy(before)
+    if defect == 'orphan': after['native_runs'].append({'run_id': 'hidden', 'native_run_id': 'orphan'})
+    if defect == 'extra_claim': after['claims'].append({'run_id': 'child', 'turn': 2, 'attempt_id': 'extra'})
+    if defect == 'wrong_coordinator': after['native_runs'][0]['native_run_id'] = 'another'
+    if defect:
+        with pytest.raises(RuntimeError): driver._assert_replay_unchanged(before, after, nodes)
+    else:
+        driver._assert_replay_unchanged(before, after, nodes)
+
+
+@pytest.mark.parametrize('defect', [None, 'same_coordinator', 'agent_restarted', 'missing'])
+def test_selective_restart_requires_both_process_and_invocation_identity(defect):
+    before = {'coordinator': {'MainPID': '1', 'InvocationID': 'c1'}, 'agent': {'MainPID': '2', 'InvocationID': 'a1'}}
+    after = {'coordinator': {'MainPID': '3', 'InvocationID': 'c2'}, 'agent': dict(before['agent'])}
+    if defect == 'same_coordinator': after['coordinator'] = dict(before['coordinator'])
+    if defect == 'agent_restarted': after['agent']['InvocationID'] = 'another'
+    if defect == 'missing': after.pop('agent')
+    if defect:
+        with pytest.raises(RuntimeError): driver._assert_selective_restart(before, after)
+    else:
+        driver._assert_selective_restart(before, after)
