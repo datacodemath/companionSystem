@@ -22,15 +22,14 @@ import httpx
 
 MANDATORY_TOOLS = {"submit_task", "spawn_subtask", "get_run_status", "list_runs",
                    "get_result", "schedule_task", "get_metrics"}
-RESTART_UNITS = {"autonomy-q1-fixture-coordinator.service",
-                 "autonomy-q1-fixture-agent.service"}
+RESTART_UNITS = {"autonomy-q1-fixture-coordinator.service"}
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 TERMINAL = {"succeeded", "partial", "blocked", "failed", "uncertain", "cancelled"}
 
 
 class DropFirstSubmitAck(httpx.BaseTransport):
     """Deliver first submit, consume its response, and lose only that ACK."""
-    def __init__(self, verify: str):
+    def __init__(self, verify: str | bool):
         self.inner = httpx.HTTPTransport(verify=verify, trust_env=False)
         self.dropped = False
 
@@ -157,6 +156,52 @@ def _call_restart_hook(unit: str) -> None:
         raise RuntimeError("fixed Q1 fixture worker restart hook failed")
 
 
+def _wait_evicted_c(observer: httpx.Client, project_id: str, root_id: str,
+                    deadline: float) -> dict:
+    """Observe A and B awaiting their native child while C's fixture process runs."""
+    while time.monotonic() < deadline:
+        listing = _content(_tool(observer, "list_runs", {"project_id": project_id,
+            "root_run_id": root_id, "limit": 20}))
+        rows = listing.get("items", [])
+        by_id = {row.get("run_id"): row for row in rows}
+        root = by_id.get(root_id)
+        if root:
+            b_rows = [row for row in rows if row.get("parent_run_id") == root_id]
+            if len(b_rows) == 1:
+                child_b = b_rows[0]
+                c_rows = [row for row in rows if row.get("parent_run_id") == child_b.get("run_id")]
+                if len(c_rows) == 1:
+                    child_c = c_rows[0]
+                    a_state = root.get("domain_state", root.get("state"))
+                    b_state = child_b.get("domain_state", child_b.get("state"))
+                    active = {"accepted", "queued", "running", "waiting"}
+                    native_match = (root.get("native_run_id") is not None
+                        and child_b.get("native_parent_run_id") == root.get("native_run_id")
+                        and child_b.get("native_run_id") is not None
+                        and child_c.get("native_parent_run_id") == child_b.get("native_run_id"))
+                    c_attempts = _metrics_for(observer, project_id, child_c["run_id"])
+                    c_running = any(a.get("provider_started") is True
+                        and a.get("provider_kind") == "fixture"
+                        and a.get("receipt_hash") is None for a in c_attempts)
+                    a_result = _content(_tool(observer, "get_result", {"run_id": root_id}))
+                    b_result = _content(_tool(observer, "get_result", {"run_id": child_b["run_id"]}))
+                    a_waiting = (a_result.get("task_output", {}).get("status") == "partial"
+                                 and a_result.get("turn") == 0)
+                    b_waiting = (b_result.get("task_output", {}).get("status") == "partial"
+                                 and b_result.get("turn") == 0)
+                    if native_match and a_state in active and b_state in active and c_running and a_waiting and b_waiting:
+                        return {"B_run_id": child_b["run_id"], "C_run_id": child_c["run_id"],
+                            "A_native_run_id": root["native_run_id"],
+                            "B_native_run_id": child_b["native_run_id"],
+                            "C_native_parent_run_id": child_c["native_parent_run_id"],
+                            "A_state": a_state, "B_state": b_state,
+                            "A_partial_turn_committed": True,
+                            "B_partial_turn_committed": True,
+                            "C_fixture_process_started": True}
+        time.sleep(0.2)
+    raise TimeoutError("did not observe A and B awaiting active C before the coordinator restart")
+
+
 def _receipt_for_attempt(observer: httpx.Client, run_id: str, digest: str) -> dict:
     result = _content(_tool(observer, "get_result", {"run_id": run_id, "digest": digest}))
     if result.get("receipt_hash") != digest or not isinstance(result.get("body_b64"), str):
@@ -249,7 +294,7 @@ def _task(task_id: str, objective: str, repository: str, branch: str, revision: 
         "repository": repository, "branch": branch, "base_commit": revision,
         "hydration_mode": "conversation", "allowed_actions": [],
         "constraints": ["Fixture only; no provider, external side effect, or repository write."],
-        "time_limit_minutes": 1, "deliverable": "Canonical deterministic fixture receipt",
+        "time_limit_minutes": 2, "deliverable": "Canonical deterministic fixture receipt",
         "acceptance_criteria": ["Persist the canonical fixture turn receipt."],
     }
 
@@ -480,9 +525,10 @@ def main() -> int:
     with httpx.Client(base_url=base.rstrip("/"), verify=verify, timeout=15,
                       headers={"Authorization": "Bearer " + observer_token,
                                "Accept": "application/json"}, trust_env=False) as observer:
-        waiting_deadline = time.monotonic() + 120
-        _wait_state(observer, root_id, {"waiting"}, waiting_deadline)
+        evicted_wait = _wait_evicted_c(observer, project_id, root_id,
+                                       time.monotonic() + 150)
         _call_restart_hook(restart_unit)
+        _wait_state(observer, root_id, {"succeeded"}, time.monotonic() + 180)
         nodes = _verify_tree(observer, project_id, root_id)
         receipt_proof = _verify_receipts(observer, project_id, nodes)
         root_result = _content(_tool(observer, "get_result", {"run_id": root_id}))
@@ -500,7 +546,7 @@ def main() -> int:
         "root_run_id": root_id,
         "native_run_ids": {key: value.get("native_run_id") for key, value in nodes.items()},
         "lineage_count": len(nodes), "receipt_proof": receipt_proof,
-        "restart_unit": restart_unit, "changed_payload_conflict": True,
+        "evicted_wait": evicted_wait, "restart_unit": restart_unit, "changed_payload_conflict": True,
         "same_key_replay_same_run": True, "stable_root_receipt_hash": root_result["receipt_hash"],
         "unknown_disposition": unknown,
         "evidence_file": str(evidence_path)}
