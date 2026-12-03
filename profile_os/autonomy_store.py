@@ -1483,6 +1483,11 @@ class PostgresAutonomyService:
                          (value.run_id,value.turn,json.dumps(output_data),receipt_ref,output_hash,json.dumps(children)))
             conn.execute("UPDATE autonomy_runs SET intent_state='ready' WHERE parent_run_id=%s AND spawn_turn=%s AND intent_state='accepted'",(value.run_id,value.turn))
             conn.execute("UPDATE autonomy_turn_capabilities SET committed_at=now() WHERE run_id=%s AND turn=%s AND committed_at IS NULL",(value.run_id,value.turn))
+            if children:
+                # The committed partial turn has handed execution to native
+                # children. A continuation's trusted start changes this back
+                # to running; engine RUNNING alone does not mean model work.
+                conn.execute("UPDATE autonomy_runs SET state='waiting' WHERE run_id=%s", (value.run_id,))
             if checkpoint_outcome and checkpoint_outcome.get("status")=="conflict":
                 return CommitTurnOutcome([],outcome=checkpoint_outcome,output_override=output_data)
             return CommitTurnOutcome(children,outcome=checkpoint_outcome)
@@ -1662,11 +1667,19 @@ class PostgresAutonomyService:
 
     def _queue_snapshot(self, project_id: str) -> dict[str, Any]:
         with self.connect() as conn:
-            rows = conn.execute("SELECT run_id,state,priority,accepted_at,admission_closed,native_run_id FROM autonomy_runs WHERE project_id=%s ORDER BY accepted_at,run_id", (project_id,)).fetchall()
+            rows = conn.execute("""SELECT r.run_id,r.state,r.priority,r.accepted_at,r.admission_closed,r.native_run_id,
+                EXISTS (SELECT 1 FROM autonomy_runs c WHERE c.parent_run_id=r.run_id
+                    AND c.state NOT IN ('succeeded','partial','blocked','failed','cancelled','uncertain')) AS children_pending
+                FROM autonomy_runs r WHERE r.project_id=%s ORDER BY r.accepted_at,r.run_id""", (project_id,)).fetchall()
         records = [self._row_dict(row) for row in rows]
         # Native observations are restricted to IDs already present in this
         # authorized project snapshot; failures degrade to unknown health.
         for record in records:
+            # Terminal history contributes counts, but cannot occupy an
+            # execution slot. Do not fetch its native/worker history on every
+            # live queue poll as the project grows.
+            if record.get("state") in {"succeeded","partial","blocked","failed","cancelled","uncertain"}:
+                continue
             native_id = record.get("native_run_id")
             if not native_id or self.status_observer is None:
                 continue
@@ -1715,7 +1728,15 @@ class PostgresAutonomyService:
                     return {"digest":digest,"attempt_id":str(attempt_id),"receipt_hash":digest,
                         "body_b64":base64.b64encode(raw).decode(),"media_type":"application/json"}
                 value=self._row_dict(turn); output=value["task_output"] if isinstance(value["task_output"],dict) else json.loads(value["task_output"])
-                return {"digest":digest,"task_output":output,"receipt_hash":value["receipt_ref"],"turn":value["turn"]}
+                result={"digest":digest,"task_output":output,"receipt_hash":value["receipt_ref"],"turn":value["turn"]}
+                receipt=conn.execute("SELECT attempt_id,body FROM autonomy_attempt_receipts WHERE run_id=%s AND receipt_hash=%s",(run_id,digest)).fetchone()
+                if receipt:
+                    raw=bytes(receipt["body"] if isinstance(receipt,dict) else receipt[1])
+                    if hashlib.sha256(raw).hexdigest()!=digest:
+                        raise GatewayError("unavailable","stored attempt receipt failed its digest check")
+                    result.update(body_b64=base64.b64encode(raw).decode(),media_type="application/json",
+                        attempt_id=str(receipt["attempt_id"] if isinstance(receipt,dict) else receipt[0]))
+                return result
             result = conn.execute("SELECT task_output,receipt_hash,receipt FROM autonomy_results WHERE run_id=%s", (run_id,)).fetchone()
             turn=None if result else conn.execute("SELECT task_output,receipt_ref,turn FROM autonomy_turns WHERE run_id=%s ORDER BY turn DESC LIMIT 1",(run_id,)).fetchone()
         if result:

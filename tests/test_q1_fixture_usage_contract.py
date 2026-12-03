@@ -39,3 +39,25 @@ def test_q1_fixture_receipt_is_ingestible_by_gateway(service, monkeypatch):
     assert persisted[0]["tokens_out"]["reason"] == "not_applicable"
     assert persisted[0]["quota"][0]["consumed"]["reason"] == "not_applicable"
     assert usage[0]["source"] == "q1_fixture"
+
+
+def test_committed_turn_keeps_exact_receipt_bytes_available(service):
+    from types import SimpleNamespace
+    from test_autonomy_store import bound_usage_receipt, CanonicalTaskInput, task, _MODULE
+    svc, connect, _ = service
+    run = admit(svc, "turn-receipt-readback")
+    aid = str(uuid4()); now = datetime.now(timezone.utc)
+    _document, raw, digest = bound_usage_receipt([], "turn-session")
+    svc.start_attempt({"attempt_id": aid, "run_id": run["run_id"], "turn": 0, "attempt_no": 1,
+        "observed_profile": "trace", "profile_mode": "conversation", "hydration_mode": "conversation",
+        "sandbox_id": "receipt-readback", "started_at": now, "cleanup_state": "prepared"})
+    with connect() as conn:
+        conn.execute("INSERT INTO autonomy_attempt_receipts(attempt_id,run_id,receipt_hash,body) VALUES(%s,%s,%s,%s)", (aid,run["run_id"],digest,raw))
+    canonical = CanonicalTaskInput.model_validate(task())
+    output = _MODULE.TaskOutput(task_id=canonical.task_id,status=_MODULE.TaskStatus.DONE,
+        summary="Recorded fixture output",evidence=[{"description":"receipt","reference":digest,"verified":True}])
+    value = SimpleNamespace(run_id=run["run_id"],root_run_id=run["run_id"],project_id="garden",task_id=canonical.task_id,depth=0,turn=0)
+    svc.commit_turn(value, canonical, output, digest)
+    readback = svc.get_result("owner",run["run_id"],digest)
+    assert base64.b64decode(readback["body_b64"],validate=True) == raw
+    assert readback["receipt_hash"] == digest and readback["task_output"]["status"] == "done"

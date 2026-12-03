@@ -204,6 +204,8 @@ def test_committed_partial_turn_delivers_only_explicit_handoff_artifacts(service
     children=svc.commit_turn(SimpleNamespace(run_id=root["run_id"],root_run_id=root["run_id"],
         project_id="garden",task_id=root["task_id"],depth=0,turn=1),parsed_parent,output,"c"*64)
     child_ref=next(item for item in children if item["run_id"]==child["run_id"])
+    status=svc.get_run_status("owner",root["run_id"])
+    assert status["state"]=="waiting" and status["waiting_reason"]=="children"
     assert child_ref["result_refs"]==[{"run_id":root["run_id"],"digest":digest}]
     envelope=SimpleNamespace(project_id="garden",task_id=child["task_id"],run_id=child["run_id"],
         root_run_id=root["run_id"],depth=1,turn=0,result_refs=child_ref["result_refs"])
