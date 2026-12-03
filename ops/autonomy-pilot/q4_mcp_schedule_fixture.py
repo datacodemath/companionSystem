@@ -1,37 +1,248 @@
 """Bounded Q4 native scheduling qualification harness.
 
-Default mode is a dry run. Live mode is restricted to an explicitly opted-in
-synthetic garden project and requires distinct operator and observer tokens.
-Passing occurrence checks alone is not a Q4 pass: native restart/misfire
-history and dispatch-deadline evidence must also be captured.
+Default mode is a read-only dry run. Live mode is restricted to an explicitly
+opted-in synthetic garden project (Limo/workbench) with private HTTPS + CA,
+distinct operator and observer tokens, an explicit approved model/effort route,
+a durable fsynced mutation journal, and genuine native-engine fire/restart
+evidence.
+
+Passing occurrence checks alone is NOT a Q4 pass: genuine native-engine fire
+history and restart/misfire evidence validated against exact schedule IDs,
+native trigger/run IDs, metadata, task events, and cryptographic digests are
+required. Never fabricate a positive record.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
 import os
 from pathlib import Path
+import sys
 import time
+from typing import Any, Callable
+from urllib.parse import urlsplit
 import uuid
 
 import httpx
 
-CHECKER = Path("/home/agent/work/autonomy-v1-foundation/repo/ops/autonomy-v1/schedule_occurrence_checks.py")
-NATIVE_REQUIRED = {"restart_observed", "misfire_policy_observed", "native_fire_history_ref"}
+FIXTURE_REPOSITORY = "fixture/synthetic-garden"
+FIXTURE_BRANCH = "main"
+FIXTURE_BASE_COMMIT = "0" * 40
+FIXTURE_OBJECTIVE = "Q4 synthetic schedule fixture; no provider or creative work"
+FIXTURE_HYDRATION_MODE = "workbench"
+FIXTURE_ALLOWED_PERSONAS = frozenset({"limo"})
+PERSONA_REQUIRED_HYDRATION = {"limo": "workbench"}
 
 
-def _checker():
-    spec = importlib.util.spec_from_file_location("schedule_occurrence_checks", CHECKER)
+def _load_sibling(module_name: str, filename: str) -> Any:
+    path = Path(__file__).resolve().with_name(filename)
+    spec = importlib.util.spec_from_file_location(module_name, path)
     if spec is None or spec.loader is None:
-        raise RuntimeError("canonical schedule occurrence checker is unavailable")
+        raise RuntimeError(f"Q4 support module {filename} is unavailable")
     module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
     spec.loader.exec_module(module)
     return module
 
 
-def _rpc(client: httpx.Client, method: str, params: dict | None = None):
-    packet = {"jsonrpc": "2.0", "id": str(uuid.uuid4()), "method": method}
+def _checker(explicit_path: str | Path | None = None) -> Any:
+    """Load the portable occurrence checker without hardcoded host paths."""
+    checks_mod = _load_sibling("q4_schedule_checks", "q4_schedule_checks.py")
+    return checks_mod.load_occurrence_checker(explicit_path)
+
+
+def _journal_module() -> Any:
+    return _load_sibling("q4_journal", "q4_journal.py")
+
+
+def _native_evidence_module() -> Any:
+    return _load_sibling("q4_native_evidence", "q4_native_evidence.py")
+
+
+class Q4LiveConfig:
+    """Validated immutable configuration for one bounded Q4 live fixture run."""
+
+    __slots__ = (
+        "mcp_url",
+        "ca_file",
+        "project_id",
+        "persona",
+        "hydration_mode",
+        "model",
+        "reasoning_effort",
+        "operator_token",
+        "observer_token",
+        "native_evidence_file",
+        "journal_file",
+        "dispatch_deadline_seconds",
+        "observation_timeout_seconds",
+        "max_retries",
+    )
+
+    def __init__(
+        self,
+        *,
+        mcp_url: str,
+        ca_file: str,
+        project_id: str,
+        persona: str,
+        hydration_mode: str,
+        model: str,
+        reasoning_effort: str,
+        operator_token: str,
+        observer_token: str,
+        native_evidence_file: Path,
+        journal_file: Path,
+        dispatch_deadline_seconds: int = 120,
+        observation_timeout_seconds: int = 180,
+        max_retries: int = 3,
+    ) -> None:
+        self.mcp_url = mcp_url
+        self.ca_file = ca_file
+        self.project_id = project_id
+        self.persona = persona
+        self.hydration_mode = hydration_mode
+        self.model = model
+        self.reasoning_effort = reasoning_effort
+        self.operator_token = operator_token
+        self.observer_token = observer_token
+        self.native_evidence_file = native_evidence_file
+        self.journal_file = journal_file
+        self.dispatch_deadline_seconds = dispatch_deadline_seconds
+        self.observation_timeout_seconds = observation_timeout_seconds
+        self.max_retries = max_retries
+
+
+def validate_https_endpoint(url: str) -> str:
+    parsed = urlsplit(url)
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise RuntimeError("AUTONOMY_MCP_URL must be a private HTTPS URL without credentials or query")
+    return url
+
+
+def validate_live_config(environ: dict[str, str] | None = None) -> Q4LiveConfig:
+    """Validate canonical fixture scope, HTTPS/CA, auth separation, and explicit route before any mutation."""
+    env_map = os.environ if environ is None else environ
+    if env_map.get("AUTONOMY_Q4_FIXTURE_ONLY") != "1":
+        raise RuntimeError("live scheduling requires AUTONOMY_Q4_FIXTURE_ONLY=1")
+
+    required = (
+        "AUTONOMY_MCP_URL",
+        "AUTONOMY_PILOT_TLS_CA_FILE",
+        "AUTONOMY_Q4_GARDEN_PROJECT_ID",
+        "AUTONOMY_Q4_FIXTURE_PERSONA",
+        "AUTONOMY_Q4_MODEL",
+        "AUTONOMY_Q4_REASONING_EFFORT",
+        "AUTONOMY_Q4_OPERATOR_TOKEN",
+        "AUTONOMY_Q4_OBSERVER_TOKEN",
+        "AUTONOMY_Q4_NATIVE_EVIDENCE_FILE",
+        "AUTONOMY_Q4_JOURNAL_FILE",
+    )
+    vals = {key: env_map.get(key, "").strip() for key in required}
+    missing = [key for key, value in vals.items() if not value]
+    if missing:
+        raise RuntimeError(
+            "Q4 fixture opt-in, HTTPS/CA, garden project, persona, explicit route, "
+            f"distinct tokens, journal, and native evidence are required (missing: {', '.join(missing)})"
+        )
+
+    mcp_url = validate_https_endpoint(vals["AUTONOMY_MCP_URL"])
+    ca_path = Path(vals["AUTONOMY_PILOT_TLS_CA_FILE"])
+    if not ca_path.is_file() or ca_path.stat().st_size == 0:
+        raise RuntimeError("AUTONOMY_PILOT_TLS_CA_FILE must be an existing non-empty private CA file")
+
+    if vals["AUTONOMY_Q4_OPERATOR_TOKEN"] == vals["AUTONOMY_Q4_OBSERVER_TOKEN"]:
+        raise RuntimeError("Q4 operator and observer tokens must be distinct")
+
+    persona = vals["AUTONOMY_Q4_FIXTURE_PERSONA"].lower()
+    if persona not in FIXTURE_ALLOWED_PERSONAS:
+        raise RuntimeError(
+            f"Q4 fixture persona {persona!r} is outside the approved synthetic fixture role scope"
+        )
+    hydration_mode = env_map.get("AUTONOMY_Q4_HYDRATION_MODE", FIXTURE_HYDRATION_MODE).strip().lower()
+    expected_mode = PERSONA_REQUIRED_HYDRATION[persona]
+    if hydration_mode != expected_mode:
+        raise RuntimeError(
+            f"Q4 fixture TaskInput hydration_mode {hydration_mode!r} does not match {persona}/{expected_mode}"
+        )
+
+    model = vals["AUTONOMY_Q4_MODEL"]
+    effort = vals["AUTONOMY_Q4_REASONING_EFFORT"]
+    if len(model) > 128 or len(effort) > 32:
+        raise RuntimeError("explicit model/reasoning_effort route exceeds canonical bounds")
+    allowed_routes_raw = env_map.get("AUTONOMY_Q4_ALLOWED_ROUTES", "").strip()
+    if allowed_routes_raw:
+        try:
+            allowed_routes = json.loads(allowed_routes_raw)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError("AUTONOMY_Q4_ALLOWED_ROUTES must be valid JSON") from exc
+        if not isinstance(allowed_routes, list) or {"model": model, "reasoning_effort": effort} not in allowed_routes:
+            raise RuntimeError("requested Q4 model/effort route is not in AUTONOMY_Q4_ALLOWED_ROUTES")
+
+    repo_override = env_map.get("AUTONOMY_Q4_REPOSITORY", "").strip()
+    if repo_override and repo_override != FIXTURE_REPOSITORY:
+        raise RuntimeError("Q4 fixture refuses arbitrary repository/workspace overrides")
+
+    try:
+        deadline_seconds = int(env_map.get("AUTONOMY_Q4_DISPATCH_DEADLINE_SECONDS", "120"))
+    except ValueError as exc:
+        raise RuntimeError("AUTONOMY_Q4_DISPATCH_DEADLINE_SECONDS must be an integer") from exc
+    if not 1 <= deadline_seconds <= 300:
+        raise RuntimeError("Q4 dispatch deadline must be between 1 and 300 seconds")
+
+    try:
+        obs_timeout = int(env_map.get("AUTONOMY_Q4_OBSERVATION_TIMEOUT_SECONDS", "180"))
+    except ValueError as exc:
+        raise RuntimeError("AUTONOMY_Q4_OBSERVATION_TIMEOUT_SECONDS must be an integer") from exc
+    if not 1 <= obs_timeout <= 600:
+        raise RuntimeError("Q4 observation timeout must be between 1 and 600 seconds")
+
+    return Q4LiveConfig(
+        mcp_url=mcp_url,
+        ca_file=str(ca_path),
+        project_id=vals["AUTONOMY_Q4_GARDEN_PROJECT_ID"],
+        persona=persona,
+        hydration_mode=hydration_mode,
+        model=model,
+        reasoning_effort=effort,
+        operator_token=vals["AUTONOMY_Q4_OPERATOR_TOKEN"],
+        observer_token=vals["AUTONOMY_Q4_OBSERVER_TOKEN"],
+        native_evidence_file=Path(vals["AUTONOMY_Q4_NATIVE_EVIDENCE_FILE"]),
+        journal_file=Path(vals["AUTONOMY_Q4_JOURNAL_FILE"]),
+        dispatch_deadline_seconds=deadline_seconds,
+        observation_timeout_seconds=obs_timeout,
+    )
+
+
+def build_fixture_task(config: Q4LiveConfig, *, task_id: str | None = None) -> dict[str, Any]:
+    """Construct the fixed synthetic TaskInput matching Limo/workbench and explicit route."""
+    tid = task_id or str(uuid.uuid4())
+    return {
+        "task_id": tid,
+        "parent_id": None,
+        "objective": FIXTURE_OBJECTIVE,
+        "repository": FIXTURE_REPOSITORY,
+        "branch": FIXTURE_BRANCH,
+        "base_commit": FIXTURE_BASE_COMMIT,
+        "hydration_mode": config.hydration_mode,
+        "model": config.model,
+        "reasoning_effort": config.reasoning_effort,
+        "deliverable": "synthetic bounded receipt",
+        "acceptance_criteria": ["exercise native scheduling only"],
+    }
+
+
+def _rpc(client: httpx.Client, method: str, params: dict | None = None) -> dict[str, Any]:
+    packet: dict[str, Any] = {"jsonrpc": "2.0", "id": str(uuid.uuid4()), "method": method}
     if params is not None:
         packet["params"] = params
     response = client.post(str(client.base_url).rstrip("/"), json=packet)
@@ -42,48 +253,71 @@ def _rpc(client: httpx.Client, method: str, params: dict | None = None):
     return body["result"]
 
 
-def _call(client, name: str, arguments: dict, *, allow_error: bool = False) -> dict:
+def _call(client: Any, name: str, arguments: dict, *, allow_error: bool = False) -> dict[str, Any]:
     result = _rpc(client, "tools/call", {"name": name, "arguments": arguments})
     if result.get("isError") and not allow_error:
         raise RuntimeError(f"MCP {name} failed")
     return result.get("structuredContent") or {}
 
 
-def _dry_run(now: datetime | None = None) -> dict:
+def _dry_run(now: datetime | None = None) -> dict[str, Any]:
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None:
         raise ValueError("now must be timezone aware")
-    at = now.astimezone(timezone.utc).replace(second=0, microsecond=0) + timedelta(minutes=1, seconds=1)
-    return {"mode": "dry_run", "fixture_only": True,
-            "one_shot": {"at": at.isoformat().replace("+00:00", "Z")},
-            "cron": {"cron": "* * * * *", "timezone": "UTC"},
-            "required": ["duplicate schedule_id", "one one-shot", "two cron occurrences",
-                         "disable and full-minute dispatch-deadline observation",
-                         "native restart/misfire history"],
-            "passed": False}
+    at = _checker().next_once_at(now.astimezone(timezone.utc))
+    return {
+        "mode": "dry_run",
+        "fixture_only": True,
+        "hydration_mode": FIXTURE_HYDRATION_MODE,
+        "persona": "limo",
+        "one_shot": {"at": at.isoformat().replace("+00:00", "Z")},
+        "cron": {"cron": "* * * * *", "timezone": "UTC"},
+        "required": [
+            "duplicate schedule_id",
+            "one one-shot",
+            "two cron occurrences",
+            "disable and full-minute dispatch-deadline observation",
+            "native restart/misfire history",
+        ],
+        "passed": False,
+    }
 
 
-def qualify(rows: list[dict], *, once_schedule_id: str, cron_schedule_id: str,
-            once_at: datetime, disabled_at: datetime, observation_end: datetime,
-            dispatch_deadline_seconds: int, native_evidence: dict) -> dict:
-    """Combine canonical occurrence checks with independently captured engine evidence."""
-    occurrence = _checker().verify_occurrences(rows, once_schedule_id=once_schedule_id,
-        cron_schedule_id=cron_schedule_id, once_at=once_at, disabled_at=disabled_at,
-        observation_end=observation_end, dispatch_deadline_seconds=dispatch_deadline_seconds)
-    native_ok = (isinstance(native_evidence, dict)
-        and native_evidence.get("source") == "native_engine_fire_history"
-        and native_evidence.get("fixture_only") is True
-        and native_evidence.get("restart_observed") is True
-        and native_evidence.get("misfire_policy_observed") is True
-        and isinstance(native_evidence.get("native_fire_history_ref"), str)
-        and bool(native_evidence["native_fire_history_ref"].strip()))
-    checks = occurrence["checks"] + [{"name": "native_restart_misfire_evidence", "passed": native_ok,
-        "detail": "native fire history and restart/misfire evidence present" if native_ok else
-                  "native-engine restart/misfire history is missing or not fixture-scoped"}]
+def qualify(
+    rows: list[dict[str, Any]],
+    *,
+    once_schedule_id: str,
+    cron_schedule_id: str,
+    once_at: datetime,
+    disabled_at: datetime,
+    observation_end: datetime,
+    dispatch_deadline_seconds: int,
+    native_evidence: dict[str, Any],
+) -> dict[str, Any]:
+    """Combine portable canonical occurrence checks with strict native-engine evidence validation."""
+    occurrence = _checker().verify_occurrences(
+        rows,
+        once_schedule_id=once_schedule_id,
+        cron_schedule_id=cron_schedule_id,
+        once_at=once_at,
+        disabled_at=disabled_at,
+        observation_end=observation_end,
+        dispatch_deadline_seconds=dispatch_deadline_seconds,
+    )
+    native = _native_evidence_module().validate_native_evidence(
+        native_evidence,
+        rows=rows,
+        once_schedule_id=once_schedule_id,
+        cron_schedule_id=cron_schedule_id,
+        once_at=once_at,
+        disabled_at=disabled_at,
+        dispatch_deadline_seconds=dispatch_deadline_seconds,
+    )
+    checks = list(occurrence["checks"]) + list(native["checks"])
     return {"passed": all(row["passed"] for row in checks), "checks": checks}
 
 
-def _utc(value) -> datetime:
+def _utc(value: Any) -> datetime:
     if isinstance(value, datetime):
         parsed = value
     elif isinstance(value, str):
@@ -95,13 +329,13 @@ def _utc(value) -> datetime:
     return parsed.astimezone(timezone.utc)
 
 
-def _schedule_rows(observer, project_id: str, schedule_ids: set[str]) -> list[dict]:
-    """Use list_runs for candidate IDs, then status for native schedule fields."""
-    rows = []
+def _schedule_rows(observer: Any, project_id: str, schedule_ids: set[str]) -> list[dict[str, Any]]:
+    """Use list_runs for candidate IDs, then get_run_status for native schedule fields."""
+    rows: list[dict[str, Any]] = []
     cursor = None
     cursors: set[str] = set()
     for _ in range(10):  # at most 1,000 project rows in this bounded fixture
-        arguments = {"project_id": project_id, "limit": 100}
+        arguments: dict[str, Any] = {"project_id": project_id, "limit": 100}
         if cursor:
             arguments["cursor"] = cursor
         listing = _call(observer, "list_runs", arguments)
@@ -110,8 +344,6 @@ def _schedule_rows(observer, project_id: str, schedule_ids: set[str]) -> list[di
             raise RuntimeError("observer list_runs returned no item list")
         for item in items:
             run_id = item.get("run_id") if isinstance(item, dict) else None
-            # The native occurrence adapter gives scheduled roots this stable
-            # task ID shape. Filter before status calls to keep polling small.
             if not isinstance(run_id, str) or item.get("task_id") != "schedule-" + run_id:
                 continue
             status = _call(observer, "get_run_status", {"run_id": run_id})
@@ -121,13 +353,18 @@ def _schedule_rows(observer, project_id: str, schedule_ids: set[str]) -> list[di
                 raise RuntimeError("schedule occurrence escaped the qualified project")
             nominal = status.get("occurrence_at")
             accepted = status.get("accepted_at")
-            # started_at is the trusted logical dispatch/start observation. A
-            # not-yet-dispatched occurrence is retained as None and fails closed.
             dispatched = status.get("started_at")
-            rows.append({"schedule_id": status["schedule_id"], "run_id": run_id,
-                         "nominal_at": _utc(nominal).isoformat().replace("+00:00", "Z") if nominal else None,
-                         "accepted_at": _utc(accepted).isoformat().replace("+00:00", "Z") if accepted else None,
-                         "dispatched_at": _utc(dispatched).isoformat().replace("+00:00", "Z") if dispatched else None})
+            rows.append(
+                {
+                    "schedule_id": status["schedule_id"],
+                    "run_id": run_id,
+                    "nominal_at": _utc(nominal).isoformat().replace("+00:00", "Z") if nominal else None,
+                    "accepted_at": _utc(accepted).isoformat().replace("+00:00", "Z") if accepted else None,
+                    "dispatched_at": _utc(dispatched).isoformat().replace("+00:00", "Z")
+                    if dispatched
+                    else None,
+                }
+            )
         cursor = listing.get("next_cursor")
         if not cursor:
             return rows
@@ -137,104 +374,282 @@ def _schedule_rows(observer, project_id: str, schedule_ids: set[str]) -> list[di
     raise RuntimeError("observer list_runs exceeded the 1,000-row Q4 fixture bound")
 
 
-def _wait_for_occurrences(observer, project_id: str, once_id: str, cron_id: str,
-                          deadline: float) -> list[dict]:
-    latest = []
-    while time.monotonic() < deadline:
+def _wait_for_occurrences(
+    observer: Any,
+    project_id: str,
+    once_id: str,
+    cron_id: str,
+    deadline_monotonic: float,
+    *,
+    monotonic: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> list[dict[str, Any]]:
+    latest: list[dict[str, Any]] = []
+    while monotonic() < deadline_monotonic:
         latest = _schedule_rows(observer, project_id, {once_id, cron_id})
         once_count = sum(row["schedule_id"] == once_id for row in latest)
         cron_count = sum(row["schedule_id"] == cron_id for row in latest)
         if once_count >= 1 and cron_count >= 2 and all(row["dispatched_at"] for row in latest):
             return latest
-        time.sleep(1)
-    raise TimeoutError("one-shot and two dispatched cron occurrences were not observed before the bounded deadline")
+        sleep(1)
+    raise TimeoutError(
+        "one-shot and two dispatched cron occurrences were not observed before the bounded deadline"
+    )
 
 
-def _live() -> dict:
-    if os.environ.get("AUTONOMY_Q4_FIXTURE_ONLY") != "1":
-        raise RuntimeError("live scheduling requires AUTONOMY_Q4_FIXTURE_ONLY=1")
-    required = ("AUTONOMY_MCP_URL", "AUTONOMY_PILOT_TLS_CA_FILE", "AUTONOMY_Q4_GARDEN_PROJECT_ID",
-                "AUTONOMY_Q4_FIXTURE_PERSONA", "AUTONOMY_Q4_OPERATOR_TOKEN", "AUTONOMY_Q4_OBSERVER_TOKEN",
-                "AUTONOMY_Q4_NATIVE_EVIDENCE_FILE")
-    env = {key: os.environ.get(key, "").strip() for key in required}
-    if any(not value for value in env.values()):
-        raise RuntimeError("Q4 fixture opt-in, garden project, separate tokens and native evidence are required")
-    if env["AUTONOMY_Q4_OPERATOR_TOKEN"] == env["AUTONOMY_Q4_OBSERVER_TOKEN"]:
-        raise RuntimeError("Q4 operator and observer tokens must be distinct")
-    ca = env["AUTONOMY_PILOT_TLS_CA_FILE"]
-    base = env["AUTONOMY_MCP_URL"]
-    project = env["AUTONOMY_Q4_GARDEN_PROJECT_ID"]
-    persona = env["AUTONOMY_Q4_FIXTURE_PERSONA"]
-    op_headers = {"Authorization": "Bearer " + env["AUTONOMY_Q4_OPERATOR_TOKEN"]}
-    read_headers = {"Authorization": "Bearer " + env["AUTONOMY_Q4_OBSERVER_TOKEN"]}
-    task_id = str(uuid.uuid4())
-    task = {"task_id": task_id, "parent_id": None,
-            "objective": "Q4 synthetic schedule fixture; no provider or creative work",
-            "repository": "fixture/synthetic-garden", "branch": "main", "base_commit": "0" * 40,
-            "hydration_mode": "conversation", "deliverable": "synthetic bounded receipt",
-            "acceptance_criteria": ["exercise native scheduling only"]}
-    now = datetime.now(timezone.utc)
-    plan = _dry_run(now)
-    once_at = plan["one_shot"]["at"]
-    with httpx.Client(base_url=base, headers=op_headers, verify=ca, timeout=15, trust_env=False) as operator:
-        tool_names = {row.get("name") for row in _rpc(operator, "tools/list").get("tools", [])}
-        if not {"schedule_task", "disable_schedule"} <= tool_names:
-            raise RuntimeError("Q4 MCP endpoint lacks native schedule operations")
-        common = {"project_id": project, "persona": persona, "task": task}
-        one = _call(operator, "schedule_task", {**common, "when": {"at": once_at},
-                         "request_key": "q4-once-" + task_id})
-        cron_args = {**common, "when": {"cron": "* * * * *", "timezone": "UTC"},
-                     "request_key": "q4-cron-" + task_id}
-        cron = _call(operator, "schedule_task", cron_args)
-        replay = _call(operator, "schedule_task", cron_args)
-        if not cron.get("schedule_id") or replay.get("schedule_id") != cron["schedule_id"]:
-            raise RuntimeError("idempotent cron creation did not return the same schedule_id")
-        once_id, cron_id = one.get("schedule_id"), cron["schedule_id"]
-        if not once_id:
-            raise RuntimeError("one-shot schedule response omitted schedule_id")
-        disable_key = "q4-disable-" + task_id
-        disabled = False
+def _default_client_factory(base_url: str, token: str, ca_file: str) -> httpx.Client:
+    return httpx.Client(
+        base_url=base_url,
+        headers={"Authorization": "Bearer " + token},
+        verify=ca_file,
+        timeout=15,
+        trust_env=False,
+    )
+
+
+def _scope_descriptor(config: Q4LiveConfig) -> dict[str, Any]:
+    return {
+        "mcp_url": config.mcp_url,
+        "project_id": config.project_id,
+        "persona": config.persona,
+        "hydration_mode": config.hydration_mode,
+        "requested_route": {
+            "model": config.model,
+            "reasoning_effort": config.reasoning_effort,
+        },
+    }
+
+
+def _reconcile_schedule_create(
+    operator: Any,
+    journal: Any,
+    kind: str,
+    common: dict[str, Any],
+) -> dict[str, Any]:
+    """Durably journal intent BEFORE calling schedule_task and reconcile on lost ACK."""
+    slot = journal.state[kind]
+    if slot["schedule_id"]:
+        return {
+            "schedule_id": slot["schedule_id"],
+            "native_trigger_id": slot.get("native_trigger_id"),
+            "next_fire_at": slot.get("next_fire_at"),
+        }
+    last_exc: Exception | None = None
+    while journal.state[kind]["attempts"] < journal.state["max_retries"]:
+        recorded = journal.begin_schedule_create(kind)
         try:
-            # Reconnect observer independently after schedule writes. list_runs
-            # omits schedule_id/occurrence_at by contract, so status readback for
-            # each project run supplies those exact binding fields.
-            with httpx.Client(base_url=base, headers=read_headers, verify=ca,
-                              timeout=15, trust_env=False) as observer:
-                deadline_seconds = int(os.environ.get("AUTONOMY_Q4_DISPATCH_DEADLINE_SECONDS", "120"))
-                if not 1 <= deadline_seconds <= 300:
-                    raise RuntimeError("Q4 dispatch deadline must be between 1 and 300 seconds")
-                before_disable = _wait_for_occurrences(observer, project, once_id, cron_id,
-                    time.monotonic() + 180)
-            disabled_at = datetime.now(timezone.utc)
-            _call(operator, "disable_schedule", {"schedule_id": cron_id, "request_key": disable_key})
-            disabled = True
-            observation_end = _checker().required_observation_end(disabled_at, deadline_seconds)
-            while datetime.now(timezone.utc) < observation_end:
-                with httpx.Client(base_url=base, headers=read_headers, verify=ca,
-                                  timeout=15, trust_env=False) as observer:
-                    after_disable = _schedule_rows(observer, project, {once_id, cron_id})
-                time.sleep(min(1, max(0.05, (observation_end - datetime.now(timezone.utc)).total_seconds())))
-            native_path = Path(env["AUTONOMY_Q4_NATIVE_EVIDENCE_FILE"])
+            response = _call(
+                operator,
+                "schedule_task",
+                {
+                    **common,
+                    "when": recorded["when"],
+                    "request_key": recorded["request_key"],
+                },
+            )
+            journal.record_schedule_created(
+                kind,
+                schedule_id=response.get("schedule_id", ""),
+                native_trigger_id=response.get("native_trigger_id"),
+                next_fire_at=response.get("next_fire_at"),
+            )
+            return response
+        except Exception as exc:
+            last_exc = exc
+            journal.record_error(f"schedule_create_{kind}", exc, slot=kind)
+            if journal.state[kind]["attempts"] >= journal.state["max_retries"]:
+                raise
+    assert last_exc is not None
+    raise last_exc
+
+
+def _reconcile_disable(
+    operator: Any,
+    journal: Any,
+    schedule_id: str,
+    *,
+    now_utc: Callable[[], datetime],
+) -> datetime:
+    """Durably journal disable intent BEFORE calling disable_schedule; only disables own schedules."""
+    if journal.state["disable"]["completed"] and journal.state["disable"]["disabled_at"]:
+        return _utc(journal.state["disable"]["disabled_at"])
+    last_exc: Exception | None = None
+    while journal.state["disable"]["attempts"] < journal.state["max_retries"]:
+        recorded = journal.begin_disable(schedule_id)
+        try:
+            disabled_at = now_utc()
+            _call(
+                operator,
+                "disable_schedule",
+                {"schedule_id": schedule_id, "request_key": recorded["request_key"]},
+            )
+            journal.record_disabled(disabled_at)
+            return disabled_at
+        except Exception as exc:
+            last_exc = exc
+            journal.record_error("disable_schedule", exc, slot="disable")
+            if journal.state["disable"]["attempts"] >= journal.state["max_retries"]:
+                raise
+    assert last_exc is not None
+    raise last_exc
+
+
+def run_live_fixture(
+    config: Q4LiveConfig,
+    *,
+    client_factory: Callable[[str, str, str], Any] = _default_client_factory,
+    now_utc: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    monotonic: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Execute or resume a bounded Q4 live fixture run using a durable fsynced journal."""
+    journal_mod = _journal_module()
+    scope = _scope_descriptor(config)
+
+    # Pre-mutation read-only verification of operator & observer capabilities and project scope.
+    with client_factory(config.mcp_url, config.operator_token, config.ca_file) as operator:
+        op_tools = {row.get("name") for row in _rpc(operator, "tools/list").get("tools", [])}
+        if not {"schedule_task", "disable_schedule"} <= op_tools:
+            raise RuntimeError("Q4 MCP operator endpoint lacks native schedule operations")
+
+    with client_factory(config.mcp_url, config.observer_token, config.ca_file) as observer:
+        obs_tools = {row.get("name") for row in _rpc(observer, "tools/list").get("tools", [])}
+        if not {"list_runs", "get_run_status", "get_project"} <= obs_tools:
+            raise RuntimeError("Q4 MCP observer endpoint lacks required read-only operations")
+        project_info = _call(observer, "get_project", {"project_id": config.project_id})
+        if project_info.get("project_id") != config.project_id:
+            raise RuntimeError("observer could not verify canonical fixture project scope")
+        if project_info.get("state") not in {None, "active"}:
+            raise RuntimeError("canonical fixture project is not active")
+
+    if config.journal_file.exists():
+        journal = journal_mod.Q4MutationJournal.load(config.journal_file, expected_scope=scope)
+    else:
+        plan = _dry_run(now_utc())
+        task = build_fixture_task(config)
+        journal = journal_mod.Q4MutationJournal.create(
+            config.journal_file,
+            scope=scope,
+            task_template=task,
+            once_when=plan["one_shot"],
+            cron_when=plan["cron"],
+            max_retries=config.max_retries,
+        )
+
+    common = {
+        "project_id": config.project_id,
+        "persona": config.persona,
+        "task": journal.state["task_template"],
+    }
+    once_at_str = journal.state["once"]["when"]["at"]
+
+    with client_factory(config.mcp_url, config.operator_token, config.ca_file) as operator:
+        try:
+            once = _reconcile_schedule_create(operator, journal, "once", common)
+            cron = _reconcile_schedule_create(operator, journal, "cron", common)
+            once_id = once["schedule_id"]
+            cron_id = cron["schedule_id"]
+
+            if not journal.state["cron"]["replay_verified"]:
+                journal.begin_cron_replay()
+                replay = _call(
+                    operator,
+                    "schedule_task",
+                    {
+                        **common,
+                        "when": journal.state["cron"]["when"],
+                        "request_key": journal.state["cron"]["request_key"],
+                    },
+                )
+                journal.record_cron_replayed(replay.get("schedule_id", ""))
+
+            if not journal.state["disable"]["completed"]:
+                journal.set_phase("observing")
+                with client_factory(config.mcp_url, config.observer_token, config.ca_file) as observer:
+                    before_disable = _wait_for_occurrences(
+                        observer,
+                        config.project_id,
+                        once_id,
+                        cron_id,
+                        monotonic() + config.observation_timeout_seconds,
+                        monotonic=monotonic,
+                        sleep=sleep,
+                    )
+                journal.record_evidence(pre_disable_occurrences=before_disable)
+            else:
+                before_disable = list(journal.state["evidence"]["pre_disable_occurrences"])
+
+            disabled_at = _reconcile_disable(operator, journal, cron_id, now_utc=now_utc)
+            observation_end = _checker().required_observation_end(
+                disabled_at, config.dispatch_deadline_seconds
+            )
+            journal.set_phase("post_disable_observing")
+            after_disable: list[dict[str, Any]] = []
+            while True:
+                with client_factory(config.mcp_url, config.observer_token, config.ca_file) as observer:
+                    after_disable = _schedule_rows(observer, config.project_id, {once_id, cron_id})
+                remaining = (observation_end - now_utc()).total_seconds()
+                if remaining <= 0:
+                    break
+                sleep(min(1.0, max(0.05, remaining)))
+
+            journal.record_evidence(
+                post_disable_occurrences=after_disable,
+                observation_end=observation_end.isoformat().replace("+00:00", "Z"),
+            )
             try:
-                native_evidence = json.loads(native_path.read_text(encoding="utf-8"))
+                native_evidence = json.loads(config.native_evidence_file.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError) as exc:
                 raise RuntimeError("native restart/misfire evidence file is unavailable") from exc
-            qualified = qualify(after_disable, once_schedule_id=once_id, cron_schedule_id=cron_id,
-                once_at=_utc(once_at), disabled_at=disabled_at, observation_end=observation_end,
-                dispatch_deadline_seconds=deadline_seconds, native_evidence=native_evidence)
-            return {"mode": "live_fixture", "fixture_only": True, "task_id": task_id,
-                    "once_schedule_id": once_id, "cron_schedule_id": cron_id,
-                    "once_at": once_at, "disabled_at": disabled_at.isoformat().replace("+00:00", "Z"),
-                    "observation_end": observation_end.isoformat().replace("+00:00", "Z"),
-                    "pre_disable_occurrences": before_disable, "occurrences": after_disable,
-                    "qualification": qualified, "passed": qualified["passed"]}
-        except BaseException:
-            if not disabled:
+
+            qualified = qualify(
+                after_disable,
+                once_schedule_id=once_id,
+                cron_schedule_id=cron_id,
+                once_at=_utc(once_at_str),
+                disabled_at=disabled_at,
+                observation_end=observation_end,
+                dispatch_deadline_seconds=config.dispatch_deadline_seconds,
+                native_evidence=native_evidence,
+            )
+            journal.record_evidence(qualification=qualified)
+            return {
+                "mode": "live_fixture",
+                "fixture_only": True,
+                "journal_file": str(config.journal_file),
+                "task_id": journal.state["task_template"]["task_id"],
+                "once_schedule_id": once_id,
+                "cron_schedule_id": cron_id,
+                "once_at": once_at_str,
+                "disabled_at": disabled_at.isoformat().replace("+00:00", "Z"),
+                "observation_end": observation_end.isoformat().replace("+00:00", "Z"),
+                "pre_disable_occurrences": before_disable,
+                "occurrences": after_disable,
+                "qualification": qualified,
+                "passed": qualified["passed"],
+            }
+        except BaseException as original_exc:
+            journal.record_error("run_live_fixture", original_exc)
+            cron_id = journal.state["cron"].get("schedule_id")
+            if (
+                cron_id
+                and cron_id in journal.state["created_schedule_ids"]
+                and not journal.state["disable"]["completed"]
+            ):
                 try:
-                    _call(operator, "disable_schedule", {"schedule_id": cron_id, "request_key": disable_key})
-                except Exception as disable_error:
-                    raise RuntimeError("Q4 failed and the created cron schedule could not be disabled") from disable_error
+                    _reconcile_disable(operator, journal, cron_id, now_utc=now_utc)
+                except Exception as cleanup_exc:
+                    journal.record_error("cleanup_disable_schedule", cleanup_exc, slot="disable")
+                    if hasattr(original_exc, "add_note"):
+                        original_exc.add_note(
+                            f"cleanup also failed to disable cron schedule {cron_id}: {cleanup_exc}"
+                        )
             raise
+
+
+def _live() -> dict[str, Any]:
+    config = validate_live_config()
+    return run_live_fixture(config)
 
 
 def main() -> int:
