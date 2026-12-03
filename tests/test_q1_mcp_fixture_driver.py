@@ -186,3 +186,20 @@ def test_baseline_must_prove_exact_active_worker_slots_before_commissioning(tmp_
         "project_id": "p", "workers": rows}))
     with pytest.raises(RuntimeError, match="exactly the fixed"):
         driver._read_worker_baseline(path, project_id="p")
+
+
+@pytest.mark.parametrize("receipt_metadata", [False, True])
+def test_receipt_reader_accepts_exact_digest_artifact_and_turn_shapes(receipt_metadata):
+    import base64, hashlib
+    raw = b'{"execution_metadata":{"provider_kind":"fixture"}}'
+    digest = hashlib.sha256(raw).hexdigest()
+    result = {"digest":digest,"body_b64":base64.b64encode(raw).decode(),"media_type":"application/json"}
+    if receipt_metadata:
+        result.update(receipt_hash=digest,turn=0)
+    def respond(request):
+        return httpx.Response(200,json={"result":{"structuredContent":result}})
+    with httpx.Client(base_url="https://example.invalid/mcp",transport=httpx.MockTransport(respond)) as client:
+        assert driver._receipt_for_attempt(client,"root",digest)["execution_metadata"]["provider_kind"] == "fixture"
+        result["receipt_hash"] = "0" * 64
+        with pytest.raises(RuntimeError,match="incomplete"):
+            driver._receipt_for_attempt(client,"root",digest)

@@ -408,7 +408,11 @@ def _wait_evicted_c(observer: httpx.Client, project_id: str, root_id: str,
 
 def _receipt_for_attempt(observer: httpx.Client, run_id: str, digest: str) -> dict:
     result = _content(_tool(observer, "get_result", {"run_id": run_id, "digest": digest}))
-    if result.get("receipt_hash") != digest or not isinstance(result.get("body_b64"), str):
+    # Final receipts may also be exposed as immutable artifacts. Both wire
+    # shapes identify the exact bytes by digest; an optional receipt_hash must
+    # agree rather than being required on the generic artifact shape.
+    if (result.get("digest") != digest or result.get("receipt_hash") not in (None, digest)
+            or not isinstance(result.get("body_b64"), str)):
         raise RuntimeError("attempt receipt digest readback is incomplete")
     raw = base64.b64decode(result["body_b64"], validate=True)
     if hashlib.sha256(raw).hexdigest() != digest:
