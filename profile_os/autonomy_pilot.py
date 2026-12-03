@@ -35,6 +35,9 @@ AT_TRACE_OBJECTIVE={"brief":"Complete one new short two-voice audio-scene commis
 LEGAL_PROFILE_MODES=frozenset({"conversation","editor","actor","workbench"})
 DEFAULT_ROLE_MODES={"trace":"conversation","rook":"conversation","noctambulo":"conversation",
     "cobre":"editor","rita":"editor","faro":"editor"}
+_ORCHESTRATION_FIXTURE_PROJECT = "autonomy_orchestration_fixture_v1"
+_Q1_ROOT_OBJECTIVE = "Q1 fixture node A"
+_Q1_ROOT_CONTEXT = "Fixed deterministic provider-free Q1 qualification fixture."
 
 
 def bootstrap_canonical_project(project_registry:Any,catalog_path:str|Path,*,
@@ -266,14 +269,40 @@ def _worker_grants(settings: Any) -> dict[tuple[str,str], WorkerGrant]:
     return result
 
 
+def _native_ack_fault_scope(service: PostgresAutonomyService, project_id: str, task_id: str) -> bool:
+    # Version 1 is seeded from the approved canonical project, before any task
+    # can author checkpoints. Read the immutable task actually admitted to it.
+    with service.connect() as conn:
+        row = conn.execute("""
+            SELECT 1 FROM autonomy_projects p
+            JOIN autonomy_project_versions v USING (project_id)
+            JOIN autonomy_tasks t USING (project_id)
+            WHERE p.project_id=%s AND t.task_id=%s
+              AND p.active AND p.environment='pilot'
+              AND v.version=1 AND v.authored_by_run IS NULL
+              AND v.checkpoint->>'canonical_project_name'=%s
+              AND t.parent_task_id IS NULL AND t.canonical_input->>'task_id'=t.task_id
+              AND t.canonical_input->>'objective'=%s AND t.canonical_input->'context'=%s::jsonb
+              AND t.canonical_input->'allowed_actions'='[]'::jsonb
+        """, (project_id, task_id, _ORCHESTRATION_FIXTURE_PROJECT,
+              _Q1_ROOT_OBJECTIVE, json.dumps([_Q1_ROOT_CONTEXT]))).fetchone()
+    return row is not None
+
+
 def build_isolated_pilot(*, service: PostgresAutonomyService, hatchet: Any,
         canonical_task_model: Any, canonical_output_model: Any, settings: Any,
-        worker_grants: dict, start_outbox_dispatcher: bool = True):
+        worker_grants: dict, start_outbox_dispatcher: bool = True,
+        native_ack_fault_file: Path | None = None):
     """Construct the isolated app using one service for all three HTTP surfaces."""
     coordinator=hatchet.workflow(name=COORDINATOR_WORKFLOW_NAME,input_validator=CoordinatorInput)
     native=PinnedHatchetAdapter(hatchet,coordinator,CoordinatorInput,
         schedule_entry_name=SCHEDULE_ENTRY_WORKFLOW,
         cleanup_verifier=service.verify_subtree_cleanup)
+    if native_ack_fault_file is not None:
+        from .autonomy_native_ack_fault import install_native_ack_fault
+        install_native_ack_fault(native, fault_file=native_ack_fault_file,
+            namespace=native_ack_fault_file.parent,
+            scope_check=lambda project_id, task_id: _native_ack_fault_scope(service, project_id, task_id))
     service.native_adapter=native
     # Status observation is bounded and read-only; it is deliberately wired
     # to the same configured Hatchet client used by the isolated pilot.
@@ -304,9 +333,11 @@ def build_from_env():
     service.closeout_adapter=PrivateCloseoutAdapter.from_env()
     grants=_worker_grants(settings)
     hatchet=_hatchet_client()
+    fault_file=os.environ.get("AUTONOMY_PILOT_NATIVE_ACK_FAULT_FILE", "").strip()
     return build_isolated_pilot(service=service,hatchet=hatchet,
         canonical_task_model=task_model,canonical_output_model=output_model,
-        settings=settings,worker_grants=grants)
+        settings=settings,worker_grants=grants,
+        native_ack_fault_file=Path(fault_file) if fault_file else None)
 
 
 def build_schedule_worker_from_env():
