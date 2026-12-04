@@ -285,7 +285,9 @@ def main(argv=None):
             journal.append("root1_verified_after_restart", {"run_id": root1["run_id"], "receipt_hash": result["receipt_hash"], "version": version, "restart_evidence_sha256": restart_hash})
             current = call(observer, "get_project", {"project_id": project})
             prior = call(observer, "get_project", {"project_id": project, "version": version})
-            if prior.get("version") != version or prior.get("checkpoint", {}).get("prior_receipt_hash") != result["receipt_hash"]:
+            prior_cp = prior.get("checkpoint") or {}
+            prior_cp_receipt = prior_cp.get("receipt_hash") or prior_cp.get("prior_receipt_hash")
+            if prior.get("version") != version or prior_cp_receipt != result["receipt_hash"]:
                 raise RuntimeError("Q5 exact previous version/receipt readback mismatch")
             body = {"project_id": project, "persona": persona,
                     "task": task(route, objective="Q5 architect continuation; assess checkpoint and delegate one bounded child",
@@ -308,7 +310,10 @@ def main(argv=None):
             raise RuntimeError("architect terminal receipt is absent")
         receipt_view = call(observer, "get_result", {"run_id": root2["run_id"], "digest": digest})
         try:
-            receipt = json.loads(__import__("base64").b64decode(receipt_view["body_b64"], validate=True))
+            receipt_raw = __import__("base64").b64decode(receipt_view["body_b64"], validate=True)
+            if hashlib.sha256(receipt_raw).hexdigest() != digest:
+                raise ValueError("architect receipt digest mismatch")
+            receipt = json.loads(receipt_raw)
         except Exception as exc:
             raise RuntimeError("architect terminal receipt bytes are unavailable") from exc
         continuity = receipt.get("structured_result", {}).get("continuity") or {}
@@ -317,11 +322,22 @@ def main(argv=None):
             raise RuntimeError("architect receipt does not bind the exact prior receipt and joined child result")
         listing = call(observer, "list_runs", {"project_id": project, "root_run_id": root2["run_id"]})
         children = [row for row in listing.get("items", []) if row.get("parent_run_id") == root2["run_id"]]
-        if not any(row.get("run_id") == continuity["child_run_id"] for row in children):
-            raise RuntimeError("native logical tree has no child bound to the architect receipt")
+        if len(children) != 1 or children[0].get("run_id") != continuity["child_run_id"]:
+            raise RuntimeError("native logical tree has no unique child bound to the architect receipt")
         child_status = call(observer, "get_run_status", {"run_id": continuity["child_run_id"]})
         if child_status.get("state") != "succeeded":
             raise RuntimeError("architect child is not terminal succeeded")
+        child_res = call(observer, "get_result", {"run_id": continuity["child_run_id"]})
+        child_digest = child_res.get("receipt_hash")
+        if child_digest != continuity["child_result_digest"]:
+            raise RuntimeError("architect child terminal receipt hash differs from architect record")
+        child_view = call(observer, "get_result", {"run_id": continuity["child_run_id"], "digest": child_digest})
+        try:
+            child_raw = __import__("base64").b64decode(child_view.get("body_b64", ""), validate=True)
+            if hashlib.sha256(child_raw).hexdigest() != child_digest:
+                raise ValueError("child receipt digest mismatch")
+        except Exception as exc:
+            raise RuntimeError("architect child terminal receipt bytes failed digest verification") from exc
         artifact_pairs = [(continuity["prior_run_id"], continuity["prior_receipt_hash"]), (root2["run_id"], digest)]
         refs = sorted({ref for _, ref in artifact_pairs})
         already_raced = any(e["kind"] == "checkpoint_race_completed" for e in journal.rows)
@@ -334,15 +350,21 @@ def main(argv=None):
             race_args = []
             for side in ("left", "right"):
                 body = {"project_id": project, "expected_version": live["version"],
-                    "checkpoint": {"race_candidate": side, "root1_receipt": refs[0], "root2_receipt": refs[1]},
+                    "checkpoint": {"race_candidate": side,
+                                   "root1_receipt": continuity["prior_receipt_hash"],
+                                   "root2_receipt": digest,
+                                   "child_receipt": child_digest},
                     "open_questions": ["Resolve the checkpoint race winner without losing either candidate receipt."],
                     "next_action": "review winning checkpoint and preserved receipts", "state": "active",
                     "artifact_refs": refs, "request_key": f"q5-race-{root2['run_id']}-{side}"}
                 journal.append("checkpoint_race_intent", body)
                 race_args.append(body)
 
+            gate = __import__("threading").Barrier(2)
+
             def race_one(body):
                 with httpx.Client(base_url=url, headers=headers, verify=str(ca), timeout=20, trust_env=False) as client:
+                    gate.wait(timeout=10)
                     return call_allow_error(client, "checkpoint_project", body)
             with ThreadPoolExecutor(max_workers=2) as pool:
                 outcomes = list(pool.map(race_one, race_args))
@@ -351,6 +373,8 @@ def main(argv=None):
             if len(successes) != 1 or len(conflicts) != 1:
                 raise RuntimeError("Q5 expected_version race did not yield exactly one success and one conflict")
             winner = call(observer, "get_project", {"project_id": project})
+            if winner.get("version") != live["version"] + 1:
+                raise RuntimeError("Q5 checkpoint race winner version did not advance by exactly one")
             if not set(refs) <= set(winner.get("artifact_refs") or []):
                 raise RuntimeError("winning checkpoint lost one or more terminal receipt artifacts")
             journal.append("checkpoint_race_completed", {"version": winner["version"],
