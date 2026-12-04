@@ -187,6 +187,31 @@ def verify_occurrences(
         _check("no_early_dispatch", not early, "ok" if not early else f"early: {early}")
     )
 
+    inverted = [r["run_id"] for r in parsed if r["dispatched_at"] < r["accepted_at"]]
+    checks.append(
+        _check(
+            "accepted_before_dispatched",
+            not inverted,
+            "ok" if not inverted else f"dispatched before accepted: {inverted}",
+        )
+    )
+
+    late_dispatch = [
+        r["run_id"]
+        for r in parsed
+        if r["accepted_at"] > r["nominal_at"] + timedelta(seconds=dispatch_deadline_seconds)
+        or r["dispatched_at"] > r["nominal_at"] + timedelta(seconds=dispatch_deadline_seconds)
+        or r["accepted_at"] > utc_obs_end
+        or r["dispatched_at"] > utc_obs_end
+    ]
+    checks.append(
+        _check(
+            "within_dispatch_deadline",
+            not late_dispatch,
+            "ok" if not late_dispatch else f"outside deadline/observation window: {late_dispatch}",
+        )
+    )
+
     post_disable = [r["run_id"] for r in parsed if r["accepted_at"] > utc_disabled_at]
     checks.append(
         _check(

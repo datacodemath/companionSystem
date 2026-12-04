@@ -3,17 +3,15 @@
 Default mode is a read-only dry run. Live mode is restricted to an explicitly
 opted-in synthetic garden project (Limo/workbench) with private HTTPS + CA,
 distinct operator and observer tokens, an explicit approved model/effort route,
-a durable fsynced mutation journal, and genuine native-engine fire/restart
-evidence.
+an exclusively locked durable fsynced mutation journal, and genuine native-engine
+fire/restart evidence with trusted operator provenance.
 
 Passing occurrence checks alone is NOT a Q4 pass: genuine native-engine fire
-history and restart/misfire evidence validated against exact schedule IDs,
-native trigger/run IDs, metadata, task events, and cryptographic digests are
-required. Never fabricate a positive record.
+history, confirmed trigger disablement, complete pagination, and trusted operator
+restart/misfire provenance are required. Never fabricate a positive record.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
@@ -51,6 +49,10 @@ def _checker(explicit_path: str | Path | None = None) -> Any:
     """Load the portable occurrence checker without hardcoded host paths."""
     checks_mod = _load_sibling("q4_schedule_checks", "q4_schedule_checks.py")
     return checks_mod.load_occurrence_checker(explicit_path)
+
+
+def _bundled_checks() -> Any:
+    return _load_sibling("q4_schedule_checks", "q4_schedule_checks.py")
 
 
 def _journal_module() -> Any:
@@ -277,7 +279,7 @@ def _dry_run(now: datetime | None = None) -> dict[str, Any]:
             "one one-shot",
             "two cron occurrences",
             "disable and full-minute dispatch-deadline observation",
-            "native restart/misfire history",
+            "native restart/misfire history with trusted operator provenance",
         ],
         "passed": False,
     }
@@ -293,6 +295,7 @@ def qualify(
     observation_end: datetime,
     dispatch_deadline_seconds: int,
     native_evidence: dict[str, Any],
+    expected_bindings: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Combine portable canonical occurrence checks with strict native-engine evidence validation."""
     occurrence = _checker().verify_occurrences(
@@ -304,6 +307,23 @@ def qualify(
         observation_end=observation_end,
         dispatch_deadline_seconds=dispatch_deadline_seconds,
     )
+    checks = list(occurrence["checks"])
+    existing_names = {c["name"] for c in checks}
+    # Ensure strict timing bounds (accepted <= dispatched, within dispatch deadline) even if an external checker is loaded.
+    if not {"accepted_before_dispatched", "within_dispatch_deadline"} <= existing_names:
+        extra = _bundled_checks().verify_occurrences(
+            rows,
+            once_schedule_id=once_schedule_id,
+            cron_schedule_id=cron_schedule_id,
+            once_at=once_at,
+            disabled_at=disabled_at,
+            observation_end=observation_end,
+            dispatch_deadline_seconds=dispatch_deadline_seconds,
+        )
+        for c in extra["checks"]:
+            if c["name"] not in existing_names:
+                checks.append(c)
+
     native = _native_evidence_module().validate_native_evidence(
         native_evidence,
         rows=rows,
@@ -312,8 +332,9 @@ def qualify(
         once_at=once_at,
         disabled_at=disabled_at,
         dispatch_deadline_seconds=dispatch_deadline_seconds,
+        expected_bindings=expected_bindings,
     )
-    checks = list(occurrence["checks"]) + list(native["checks"])
+    checks.extend(native["checks"])
     return {"passed": all(row["passed"] for row in checks), "checks": checks}
 
 
@@ -420,13 +441,46 @@ def _scope_descriptor(config: Q4LiveConfig) -> dict[str, Any]:
     }
 
 
+def _try_readonly_reconcile(
+    journal: Any,
+    kind: str,
+    reconciler: Callable[[str, str], dict[str, Any] | None] | None,
+    *,
+    via: str,
+) -> dict[str, Any] | None:
+    """Attempt bounded READ-ONLY reconciliation by durable request_key/autonomy_command_id."""
+    if reconciler is None:
+        return None
+    request_key = journal.state[kind]["request_key"]
+    recovered = reconciler(kind, request_key)
+    if not isinstance(recovered, dict) or not recovered.get("schedule_id"):
+        return None
+    journal.record_schedule_created(
+        kind,
+        schedule_id=recovered["schedule_id"],
+        native_trigger_id=recovered.get("native_trigger_id"),
+        next_fire_at=recovered.get("next_fire_at"),
+        reconciled_via=via,
+    )
+    return {
+        "schedule_id": journal.state[kind]["schedule_id"],
+        "native_trigger_id": journal.state[kind].get("native_trigger_id"),
+        "next_fire_at": journal.state[kind].get("next_fire_at"),
+    }
+
+
 def _reconcile_schedule_create(
     operator: Any,
     journal: Any,
     kind: str,
     common: dict[str, Any],
+    *,
+    reconciler: Callable[[str, str], dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
-    """Durably journal intent BEFORE calling schedule_task and reconcile on lost ACK."""
+    """Durably journal intent BEFORE calling schedule_task and reconcile read-only on lost ACK.
+
+    Bounded mutation attempts NEVER prevent read-only reconciliation on resume.
+    """
     slot = journal.state[kind]
     if slot["schedule_id"]:
         return {
@@ -434,6 +488,19 @@ def _reconcile_schedule_create(
             "native_trigger_id": slot.get("native_trigger_id"),
             "next_fire_at": slot.get("next_fire_at"),
         }
+
+    # If a previous attempt was made and ACK was lost, reconcile read-only FIRST.
+    if slot["attempts"] > 0:
+        recovered = _try_readonly_reconcile(journal, kind, reconciler, via="readonly_resume_reconciler")
+        if recovered is not None:
+            return recovered
+
+    if slot["attempts"] >= journal.state["max_retries"]:
+        raise RuntimeError(
+            f"Q4 journal retry budget already exhausted for {kind} ({journal.state['max_retries']} attempts); "
+            "read-only reconciliation did not find a committed schedule"
+        )
+
     last_exc: Exception | None = None
     while journal.state[kind]["attempts"] < journal.state["max_retries"]:
         recorded = journal.begin_schedule_create(kind)
@@ -457,10 +524,17 @@ def _reconcile_schedule_create(
         except Exception as exc:
             last_exc = exc
             journal.record_error(f"schedule_create_{kind}", exc, slot=kind)
+            # Attempt read-only reconciliation immediately after a lost ACK before retrying!
+            recovered = _try_readonly_reconcile(
+                journal, kind, reconciler, via="readonly_post_error_reconciler"
+            )
+            if recovered is not None:
+                return recovered
             if journal.state[kind]["attempts"] >= journal.state["max_retries"]:
                 raise
-    assert last_exc is not None
-    raise last_exc
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError(f"Q4 schedule creation for {kind} could not complete within retry budget")
 
 
 def _reconcile_disable(
@@ -470,39 +544,72 @@ def _reconcile_disable(
     *,
     now_utc: Callable[[], datetime],
 ) -> datetime:
-    """Durably journal disable intent BEFORE calling disable_schedule; only disables own schedules."""
-    if journal.state["disable"]["completed"] and journal.state["disable"]["disabled_at"]:
-        return _utc(journal.state["disable"]["disabled_at"])
+    """Persist requested_at BEFORE RPC, derive confirmed disabled_at ONLY AFTER server commit."""
+    if journal.state["disable"]["completed"] and journal.state["disable"].get("confirmed_at"):
+        return _utc(journal.state["disable"]["confirmed_at"])
+    if journal.state["disable"]["attempts"] >= journal.state["max_retries"]:
+        journal.mark_cleanup_status(
+            "unknown",
+            note="disable retry budget already exhausted; refusing noisy retry",
+            schedule_id=schedule_id,
+        )
+        raise RuntimeError(
+            f"Q4 journal disable retry budget already exhausted ({journal.state['max_retries']} attempts)"
+        )
     last_exc: Exception | None = None
     while journal.state["disable"]["attempts"] < journal.state["max_retries"]:
-        recorded = journal.begin_disable(schedule_id)
+        requested_at = now_utc()
+        recorded = journal.begin_disable(schedule_id, requested_at=requested_at)
         try:
-            disabled_at = now_utc()
-            _call(
+            response = _call(
                 operator,
                 "disable_schedule",
                 {"schedule_id": schedule_id, "request_key": recorded["request_key"]},
             )
-            journal.record_disabled(disabled_at)
-            return disabled_at
+            post_rpc_now = now_utc()
+            server_ts = response.get("disabled_at") or response.get("committed_at")
+            if server_ts is not None:
+                confirmed_at = max(_utc(server_ts), post_rpc_now)
+            else:
+                confirmed_at = max(requested_at, post_rpc_now)
+            journal.record_disabled(confirmed_at)
+            return confirmed_at
         except Exception as exc:
             last_exc = exc
             journal.record_error("disable_schedule", exc, slot="disable")
             if journal.state["disable"]["attempts"] >= journal.state["max_retries"]:
                 raise
-    assert last_exc is not None
-    raise last_exc
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("Q4 disable_schedule could not complete within retry budget")
+
+
+def build_default_readonly_reconciler(
+    environ: dict[str, str] | None = None,
+) -> Callable[[str, str], dict[str, Any] | None] | None:
+    """Build a bounded read-only Hatchet reconciler if Hatchet TLS env vars are configured."""
+    env = os.environ if environ is None else environ
+    if not env.get("HATCHET_SERVER_URL", "").strip() or not env.get("HATCHET_CLIENT_TOKEN", "").strip():
+        return None
+    ev_mod = _native_evidence_module()
+    hatchet = ev_mod.build_authenticated_hatchet_client(env)
+
+    def _reconcile(kind: str, request_key: str) -> dict[str, Any] | None:
+        return ev_mod.reconcile_schedule_by_command_id(hatchet, kind=kind, command_id=request_key)
+
+    return _reconcile
 
 
 def run_live_fixture(
     config: Q4LiveConfig,
     *,
     client_factory: Callable[[str, str, str], Any] = _default_client_factory,
+    reconciler: Callable[[str, str], dict[str, Any] | None] | None = None,
     now_utc: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     monotonic: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
-    """Execute or resume a bounded Q4 live fixture run using a durable fsynced journal."""
+    """Execute or resume a bounded Q4 live fixture run using an exclusively locked fsynced journal."""
     journal_mod = _journal_module()
     scope = _scope_descriptor(config)
 
@@ -536,120 +643,174 @@ def run_live_fixture(
             max_retries=config.max_retries,
         )
 
-    common = {
-        "project_id": config.project_id,
-        "persona": config.persona,
-        "task": journal.state["task_template"],
-    }
-    once_at_str = journal.state["once"]["when"]["at"]
+    with journal:
+        common = {
+            "project_id": config.project_id,
+            "persona": config.persona,
+            "task": journal.state["task_template"],
+        }
+        once_at_str = journal.state["once"]["when"]["at"]
 
-    with client_factory(config.mcp_url, config.operator_token, config.ca_file) as operator:
-        try:
-            once = _reconcile_schedule_create(operator, journal, "once", common)
-            cron = _reconcile_schedule_create(operator, journal, "cron", common)
-            once_id = once["schedule_id"]
-            cron_id = cron["schedule_id"]
-
-            if not journal.state["cron"]["replay_verified"]:
-                journal.begin_cron_replay()
-                replay = _call(
-                    operator,
-                    "schedule_task",
-                    {
-                        **common,
-                        "when": journal.state["cron"]["when"],
-                        "request_key": journal.state["cron"]["request_key"],
-                    },
-                )
-                journal.record_cron_replayed(replay.get("schedule_id", ""))
-
-            if not journal.state["disable"]["completed"]:
-                journal.set_phase("observing")
-                with client_factory(config.mcp_url, config.observer_token, config.ca_file) as observer:
-                    before_disable = _wait_for_occurrences(
-                        observer,
-                        config.project_id,
-                        once_id,
-                        cron_id,
-                        monotonic() + config.observation_timeout_seconds,
-                        monotonic=monotonic,
-                        sleep=sleep,
-                    )
-                journal.record_evidence(pre_disable_occurrences=before_disable)
-            else:
-                before_disable = list(journal.state["evidence"]["pre_disable_occurrences"])
-
-            disabled_at = _reconcile_disable(operator, journal, cron_id, now_utc=now_utc)
-            observation_end = _checker().required_observation_end(
-                disabled_at, config.dispatch_deadline_seconds
-            )
-            journal.set_phase("post_disable_observing")
-            after_disable: list[dict[str, Any]] = []
-            while True:
-                with client_factory(config.mcp_url, config.observer_token, config.ca_file) as observer:
-                    after_disable = _schedule_rows(observer, config.project_id, {once_id, cron_id})
-                remaining = (observation_end - now_utc()).total_seconds()
-                if remaining <= 0:
-                    break
-                sleep(min(1.0, max(0.05, remaining)))
-
-            journal.record_evidence(
-                post_disable_occurrences=after_disable,
-                observation_end=observation_end.isoformat().replace("+00:00", "Z"),
-            )
+        with client_factory(config.mcp_url, config.operator_token, config.ca_file) as operator:
             try:
-                native_evidence = json.loads(config.native_evidence_file.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
-                raise RuntimeError("native restart/misfire evidence file is unavailable") from exc
+                once = _reconcile_schedule_create(
+                    operator, journal, "once", common, reconciler=reconciler
+                )
+                cron = _reconcile_schedule_create(
+                    operator, journal, "cron", common, reconciler=reconciler
+                )
+                once_id = once["schedule_id"]
+                cron_id = cron["schedule_id"]
 
-            qualified = qualify(
-                after_disable,
-                once_schedule_id=once_id,
-                cron_schedule_id=cron_id,
-                once_at=_utc(once_at_str),
-                disabled_at=disabled_at,
-                observation_end=observation_end,
-                dispatch_deadline_seconds=config.dispatch_deadline_seconds,
-                native_evidence=native_evidence,
-            )
-            journal.record_evidence(qualification=qualified)
-            return {
-                "mode": "live_fixture",
-                "fixture_only": True,
-                "journal_file": str(config.journal_file),
-                "task_id": journal.state["task_template"]["task_id"],
-                "once_schedule_id": once_id,
-                "cron_schedule_id": cron_id,
-                "once_at": once_at_str,
-                "disabled_at": disabled_at.isoformat().replace("+00:00", "Z"),
-                "observation_end": observation_end.isoformat().replace("+00:00", "Z"),
-                "pre_disable_occurrences": before_disable,
-                "occurrences": after_disable,
-                "qualification": qualified,
-                "passed": qualified["passed"],
-            }
-        except BaseException as original_exc:
-            journal.record_error("run_live_fixture", original_exc)
-            cron_id = journal.state["cron"].get("schedule_id")
-            if (
-                cron_id
-                and cron_id in journal.state["created_schedule_ids"]
-                and not journal.state["disable"]["completed"]
-            ):
-                try:
-                    _reconcile_disable(operator, journal, cron_id, now_utc=now_utc)
-                except Exception as cleanup_exc:
-                    journal.record_error("cleanup_disable_schedule", cleanup_exc, slot="disable")
-                    if hasattr(original_exc, "add_note"):
-                        original_exc.add_note(
-                            f"cleanup also failed to disable cron schedule {cron_id}: {cleanup_exc}"
+                if not journal.state["cron"]["replay_verified"]:
+                    journal.begin_cron_replay()
+                    replay = _call(
+                        operator,
+                        "schedule_task",
+                        {
+                            **common,
+                            "when": journal.state["cron"]["when"],
+                            "request_key": journal.state["cron"]["request_key"],
+                        },
+                    )
+                    journal.record_cron_replayed(replay.get("schedule_id", ""))
+
+                if not journal.state["disable"]["completed"]:
+                    journal.set_phase("observing")
+                    with client_factory(config.mcp_url, config.observer_token, config.ca_file) as observer:
+                        before_disable = _wait_for_occurrences(
+                            observer,
+                            config.project_id,
+                            once_id,
+                            cron_id,
+                            monotonic() + config.observation_timeout_seconds,
+                            monotonic=monotonic,
+                            sleep=sleep,
                         )
-            raise
+                    journal.record_evidence(pre_disable_occurrences=before_disable)
+                else:
+                    before_disable = list(journal.state["evidence"]["pre_disable_occurrences"])
+
+                disabled_at = _reconcile_disable(operator, journal, cron_id, now_utc=now_utc)
+                observation_end = _checker().required_observation_end(
+                    disabled_at, config.dispatch_deadline_seconds
+                )
+                journal.set_phase("post_disable_observing")
+                after_disable: list[dict[str, Any]] = []
+                while True:
+                    with client_factory(config.mcp_url, config.observer_token, config.ca_file) as observer:
+                        after_disable = _schedule_rows(observer, config.project_id, {once_id, cron_id})
+                    remaining = (observation_end - now_utc()).total_seconds()
+                    if remaining <= 0:
+                        break
+                    sleep(min(1.0, max(0.05, remaining)))
+
+                journal.record_evidence(
+                    post_disable_occurrences=after_disable,
+                    observation_end=observation_end.isoformat().replace("+00:00", "Z"),
+                )
+                try:
+                    native_evidence = json.loads(
+                        config.native_evidence_file.read_text(encoding="utf-8")
+                    )
+                except (OSError, json.JSONDecodeError) as exc:
+                    raise RuntimeError("native restart/misfire evidence file is unavailable") from exc
+
+                expected_bindings: dict[str, str] = {}
+                if journal.state["once"].get("native_trigger_id"):
+                    expected_bindings["once_native_trigger_id"] = journal.state["once"]["native_trigger_id"]
+                if journal.state["cron"].get("native_trigger_id"):
+                    expected_bindings["cron_native_trigger_id"] = journal.state["cron"]["native_trigger_id"]
+
+                qualified = qualify(
+                    after_disable,
+                    once_schedule_id=once_id,
+                    cron_schedule_id=cron_id,
+                    once_at=_utc(once_at_str),
+                    disabled_at=disabled_at,
+                    observation_end=observation_end,
+                    dispatch_deadline_seconds=config.dispatch_deadline_seconds,
+                    native_evidence=native_evidence,
+                    expected_bindings=expected_bindings or None,
+                )
+                journal.record_evidence(qualification=qualified)
+                return {
+                    "mode": "live_fixture",
+                    "fixture_only": True,
+                    "journal_file": str(config.journal_file),
+                    "task_id": journal.state["task_template"]["task_id"],
+                    "once_schedule_id": once_id,
+                    "cron_schedule_id": cron_id,
+                    "once_at": once_at_str,
+                    "disable_requested_at": journal.state["disable"].get("requested_at"),
+                    "disabled_at": disabled_at.isoformat().replace("+00:00", "Z"),
+                    "observation_end": observation_end.isoformat().replace("+00:00", "Z"),
+                    "pre_disable_occurrences": before_disable,
+                    "occurrences": after_disable,
+                    "qualification": qualified,
+                    "passed": qualified["passed"],
+                }
+            except BaseException as original_exc:
+                journal.record_error("run_live_fixture", original_exc)
+                cron_id = journal.state["cron"].get("schedule_id")
+                # If cron create was attempted and all ACKs were lost, attempt read-only reconciliation!
+                if not cron_id and journal.state["cron"]["attempts"] > 0:
+                    try:
+                        recovered = _try_readonly_reconcile(
+                            journal, "cron", reconciler, via="readonly_cleanup_reconciler"
+                        )
+                        if recovered:
+                            cron_id = recovered["schedule_id"]
+                    except Exception as rec_exc:
+                        journal.record_error("cleanup_readonly_reconcile", rec_exc, slot="cron")
+                    if not cron_id:
+                        journal.mark_cleanup_status(
+                            "unknown",
+                            note="cron create ACK lost and schedule_id unrecovered; operator read-only reconciliation required",
+                        )
+
+                if (
+                    cron_id
+                    and cron_id in journal.state["created_schedule_ids"]
+                    and not journal.state["disable"]["completed"]
+                ):
+                    if journal.state["disable"]["attempts"] >= journal.state["max_retries"]:
+                        journal.mark_cleanup_status(
+                            "unknown",
+                            note="disable retry budget exhausted; skipping noisy repeat call",
+                            schedule_id=cron_id,
+                            native_trigger_id=journal.state["cron"].get("native_trigger_id"),
+                        )
+                    else:
+                        journal.mark_cleanup_status(
+                            "pending",
+                            note="disabling journal-owned cron schedule after failure",
+                            schedule_id=cron_id,
+                            native_trigger_id=journal.state["cron"].get("native_trigger_id"),
+                        )
+                        try:
+                            _reconcile_disable(operator, journal, cron_id, now_utc=now_utc)
+                        except Exception as cleanup_exc:
+                            journal.record_error(
+                                "cleanup_disable_schedule", cleanup_exc, slot="disable"
+                            )
+                            journal.mark_cleanup_status(
+                                "unknown",
+                                note=f"cleanup disable failed: {cleanup_exc}",
+                                schedule_id=cron_id,
+                                native_trigger_id=journal.state["cron"].get("native_trigger_id"),
+                            )
+                            if hasattr(original_exc, "add_note"):
+                                original_exc.add_note(
+                                    f"cleanup also failed to disable cron schedule {cron_id}: {cleanup_exc}"
+                                )
+                raise
 
 
 def _live() -> dict[str, Any]:
     config = validate_live_config()
-    return run_live_fixture(config)
+    reconciler = build_default_readonly_reconciler()
+    return run_live_fixture(config, reconciler=reconciler)
 
 
 def main() -> int:

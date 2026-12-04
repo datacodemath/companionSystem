@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import base64
-from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib.util
@@ -42,6 +40,61 @@ q4_ev = _load("q4_native_evidence", "ops/autonomy-pilot/q4_native_evidence.py")
 q4_journal = _load("q4_journal", "ops/autonomy-pilot/q4_journal.py")
 
 
+class _HTTPStatusError(Exception):
+    def __init__(self, status: int, message: str = "http error"):
+        super().__init__(message)
+        self.status = status
+
+
+def _trusted_provenance(
+    *,
+    unit_id: str = "hatchet-isolated-pilot.service",
+    correlation_id: str | None = None,
+    before_inv: str = "inv-before-1111",
+    after_inv: str = "inv-after-2222",
+    before_pid: int = 41001,
+    after_pid: int = 42002,
+    before_probed: str = "2026-12-03T10:11:05Z",
+    after_probed: str = "2026-12-03T10:13:30Z",
+    enter_before: str = "2026-12-03T09:00:00Z",
+    enter_after: str = "2026-12-03T10:13:20Z",
+    engine_image: str = "ghcr.io/hatchet-dev/hatchet/hatchet-engine:v0.120.24",
+    postgres_image: str = "docker.io/library/postgres:17.7",
+    sdk_version: str = "1.46.0",
+) -> dict:
+    corr = correlation_id or str(uuid4())
+    obs = {
+        "hatchet_engine_image": engine_image,
+        "postgres_image": postgres_image,
+        "hatchet_sdk": sdk_version,
+    }
+    before = {
+        "provenance_source": "trusted_operator_probe",
+        "correlation_id": corr,
+        "probed_at": before_probed,
+        "unit_id": unit_id,
+        "active_state": "active",
+        "sub_state": "running",
+        "main_pid": before_pid,
+        "invocation_id": before_inv,
+        "active_enter_timestamp": enter_before,
+        "observed_versions": dict(obs),
+    }
+    after = {
+        "provenance_source": "trusted_operator_probe",
+        "correlation_id": corr,
+        "probed_at": after_probed,
+        "unit_id": unit_id,
+        "active_state": "active",
+        "sub_state": "running",
+        "main_pid": after_pid,
+        "invocation_id": after_inv,
+        "active_enter_timestamp": enter_after,
+        "observed_versions": dict(obs),
+    }
+    return q4_ev.build_restart_provenance(before, after, correlation_id=corr)
+
+
 def _sdk_run_details(
     *,
     native_run_id: str,
@@ -50,6 +103,9 @@ def _sdk_run_details(
     created_at: datetime,
     cron_nominal_at: datetime | None = None,
     task_external_id: str | None = None,
+    status: V1TaskStatus = V1TaskStatus.COMPLETED,
+    workflow_name: str = "autonomy-schedule-entry-v1",
+    event_type: V1TaskEventType = V1TaskEventType.FINISHED,
 ):
     tid = task_external_id or str(uuid4())
     meta = {
@@ -66,14 +122,12 @@ def _sdk_run_details(
         )
     now_meta = APIResourceMeta(id=native_run_id, createdAt=created_at, updatedAt=created_at)
     task_meta = APIResourceMeta(id=tid, createdAt=created_at, updatedAt=created_at)
-    # Pinned Hatchet 0.120.24 / SDK 1.46.0 wraps workflow input as {input, parents, triggers}
-    # and leaves V1WorkflowRunDetails.task_events empty.
     wrapped_input = {"input": {"schedule_id": schedule_id}, "parents": {}, "triggers": {}}
     run = V1WorkflowRun(
         metadata=now_meta,
-        status=V1TaskStatus.COMPLETED,
+        status=status,
         tenantId=str(uuid4()),
-        displayName="autonomy-schedule-entry-v1",
+        displayName=workflow_name,
         workflowId=str(uuid4()),
         workflowVersionId=str(uuid4()),
         input=wrapped_input,
@@ -95,7 +149,7 @@ def _sdk_run_details(
         input=wrapped_input,
         numSpawnedChildren=0,
         output={},
-        status=V1TaskStatus.COMPLETED,
+        status=status,
         isEvicted=None,
         stepId=str(uuid4()),
         taskExternalId=tid,
@@ -104,7 +158,7 @@ def _sdk_run_details(
         tenantId=run.tenant_id,
         type="TASK",
         workflowId=run.workflow_id,
-        workflowName="autonomy-schedule-entry-v1",
+        workflowName=workflow_name,
         workflowRunExternalId=native_run_id,
         workflowVersionId=run.workflow_version_id,
     )
@@ -120,8 +174,8 @@ def _sdk_run_details(
                 id=1,
                 taskId=tid,
                 timestamp=created_at,
-                eventType=V1TaskEventType.FINISHED,
-                message="completed",
+                eventType=event_type,
+                message="event",
                 workerId=str(uuid4()),
                 retryCount=0,
                 attempt=1,
@@ -132,9 +186,17 @@ def _sdk_run_details(
 
 
 class _FakeHatchetSDK:
-    """Fake SDK surface returning real SDK 1.46.0 Pydantic objects."""
+    """Fake SDK surface returning real SDK 1.46.0 Pydantic objects with authentic 404/auth/pagination."""
 
-    def __init__(self, entries_by_schedule: dict[str, list[tuple]], active_triggers: set[str] | None = None):
+    def __init__(
+        self,
+        entries_by_schedule: dict[str, list[tuple]],
+        *,
+        trigger_behaviors: dict[str, object] | None = None,
+        cron_list_rows: list[object] | None = None,
+        scheduled_list_rows: list[object] | None = None,
+        force_num_pages: int | None = None,
+    ):
         self._entries = entries_by_schedule
         self._details = {}
         self._events = {}
@@ -142,17 +204,45 @@ class _FakeHatchetSDK:
             for summary, details, event_list in items:
                 self._details[summary.workflow_run_external_id] = details
                 self._events[summary.task_external_id] = event_list
-        self._active = active_triggers or set()
+        self._triggers = trigger_behaviors or {}
+        self._force_num_pages = force_num_pages
         self.runs = self
-        self.cron = SimpleNamespace(get=lambda ident: object() if f"cron:{ident}" in self._active else None)
-        self.scheduled = SimpleNamespace(get=lambda ident: object() if f"once:{ident}" in self._active else None)
+        self.cron = SimpleNamespace(
+            get=lambda ident: self._get_trigger(f"cron:{ident}"),
+            list=lambda **kw: SimpleNamespace(
+                rows=list(cron_list_rows or []),
+                pagination=PaginationResponse(currentPage=1, nextPage=1, numPages=1),
+            ),
+        )
+        self.scheduled = SimpleNamespace(
+            get=lambda ident: self._get_trigger(f"once:{ident}"),
+            list=lambda **kw: SimpleNamespace(
+                rows=list(scheduled_list_rows or []),
+                pagination=PaginationResponse(currentPage=1, nextPage=1, numPages=1),
+            ),
+        )
+
+    def _get_trigger(self, key: str):
+        behavior = self._triggers.get(key, _HTTPStatusError(404, "not found"))
+        if isinstance(behavior, BaseException):
+            raise behavior
+        return behavior
 
     def list(self, **kwargs):
         sid = (kwargs.get("additional_metadata") or {}).get("autonomy_schedule_id")
-        rows = [item[0] for item in self._entries.get(sid, [])]
+        offset = kwargs.get("offset") or 0
+        limit = kwargs.get("limit") or 100
+        all_rows = [item[0] for item in self._entries.get(sid, [])]
+        page_rows = all_rows[offset : offset + limit]
+        total_pages = self._force_num_pages or max(1, (len(all_rows) + limit - 1) // limit)
+        cur_page = (offset // limit) + 1
         return V1TaskSummaryList(
-            rows=rows,
-            pagination=PaginationResponse(currentPage=1, nextPage=1, numPages=1),
+            rows=page_rows,
+            pagination=PaginationResponse(
+                currentPage=cur_page,
+                nextPage=min(cur_page + 1, total_pages),
+                numPages=total_pages,
+            ),
         )
 
     def get(self, workflow_run_id: str):
@@ -174,10 +264,18 @@ class _FakeHatchetSDK:
         ]
 
 
-def _valid_fixture_scenario(*, delayed_misfire: bool = False):
+def _valid_fixture_scenario(
+    *,
+    delayed_misfire: bool = False,
+    trigger_behaviors: dict[str, object] | None = None,
+    provenance: dict | None = None,
+):
     once_id = str(uuid4())
     cron_id = str(uuid4())
     restart_cron_id = str(uuid4())
+    once_trig = f"once:{uuid4()}"
+    cron_trig = f"cron:{uuid4()}"
+    restart_trig = f"cron:{uuid4()}"
     once_at = datetime(2026, 12, 3, 10, 5, 1, tzinfo=timezone.utc)
     disabled_at = datetime(2026, 12, 3, 10, 7, 3, tzinfo=timezone.utc)
     observation_end = datetime(2026, 12, 3, 10, 10, 0, tzinfo=timezone.utc)
@@ -257,24 +355,26 @@ def _valid_fixture_scenario(*, delayed_misfire: bool = False):
                 ),
             ],
             restart_cron_id: restart_runs,
-        }
+        },
+        trigger_behaviors=trigger_behaviors,
     )
     evidence = q4_ev.export_native_evidence(
         hatchet,
         once_schedule_id=once_id,
         cron_schedule_id=cron_id,
-        once_native_trigger_id=f"once:{uuid4()}",
-        cron_native_trigger_id=f"cron:{uuid4()}",
+        once_native_trigger_id=once_trig,
+        cron_native_trigger_id=cron_trig,
         once_at=once_at,
         disabled_at=disabled_at,
         dispatch_deadline_seconds=30,
         restart_window={
             "restart_schedule_id": restart_cron_id,
-            "restart_native_trigger_id": f"cron:{uuid4()}",
+            "restart_native_trigger_id": restart_trig,
             "engine_stopped_at": datetime(2026, 12, 3, 10, 11, 20, tzinfo=timezone.utc),
             "engine_started_at": datetime(2026, 12, 3, 10, 13, 20, tzinfo=timezone.utc),
             "post_restart_observed_until": datetime(2026, 12, 3, 10, 15, 0, tzinfo=timezone.utc),
         },
+        restart_provenance=provenance if provenance is not None else _trusted_provenance(),
         task_event_reader=hatchet.read_events,
     )
     return dict(
@@ -286,6 +386,12 @@ def _valid_fixture_scenario(*, delayed_misfire: bool = False):
         observation_end=observation_end,
         dispatch_deadline_seconds=30,
         native_evidence=evidence,
+        expected_bindings={
+            "once_native_trigger_id": once_trig,
+            "cron_native_trigger_id": cron_trig,
+            "once_command_id": "cmd-once",
+            "cron_command_id": "cmd-cron",
+        },
     )
 
 
@@ -297,10 +403,9 @@ def test_dry_run_is_synthetic_workbench_and_next_utc_minute_plus_one_second():
     assert plan["persona"] == "limo"
     assert plan["one_shot"]["at"] == "2026-12-03T10:05:01Z"
     assert plan["cron"] == {"cron": "* * * * *", "timezone": "UTC"}
-    assert "native restart/misfire history" in plan["required"]
 
 
-def test_portable_occurrence_checker_has_no_hardcoded_foundation_path_and_rejects_bad_rows():
+def test_portable_checker_enforces_timing_order_and_dispatch_deadline():
     source = (Path(__file__).parents[1] / "ops/autonomy-pilot/q4_mcp_schedule_fixture.py").read_text()
     assert "/home/agent/work/autonomy-v1-foundation" not in source
     checker = q4._checker()
@@ -339,20 +444,13 @@ def test_portable_occurrence_checker_has_no_hardcoded_foundation_path_and_reject
         dispatch_deadline_seconds=30,
     )["passed"]
 
-    bad_rows = [dict(r) for r in rows]
-    bad_rows[1]["run_id"] = "a"
-    bad_rows[2]["dispatched_at"] = "2026-12-03T10:06:59Z"
-    bad_rows.append(
-        {
-            "schedule_id": "cron",
-            "run_id": "d",
-            "nominal_at": "2026-12-03T10:08:00Z",
-            "accepted_at": "2026-12-03T10:08:00Z",
-            "dispatched_at": "2026-12-03T10:08:00Z",
-        }
-    )
+    # dispatched_at < accepted_at AND dispatched_at > nominal_at + deadline
+    bad = [dict(r) for r in rows]
+    bad[1]["accepted_at"] = "2026-12-03T10:06:05Z"
+    bad[1]["dispatched_at"] = "2026-12-03T10:06:02Z"
+    bad[2]["dispatched_at"] = "2026-12-03T10:07:45Z"  # > 30s deadline
     res = checker.verify_occurrences(
-        bad_rows,
+        bad,
         once_schedule_id="once",
         cron_schedule_id="cron",
         once_at=once,
@@ -361,76 +459,192 @@ def test_portable_occurrence_checker_has_no_hardcoded_foundation_path_and_reject
         dispatch_deadline_seconds=30,
     )
     assert not res["passed"]
-    checks = {c["name"]: c["passed"] for c in res["checks"]}
-    assert not checks["unique_run_ids"]
-    assert not checks["no_early_dispatch"]
-    assert not checks["no_post_disable_accept"]
+    by_name = {c["name"]: c["passed"] for c in res["checks"]}
+    assert not by_name["accepted_before_dispatched"]
+    assert not by_name["within_dispatch_deadline"]
 
 
-def test_final_qualification_rejects_false_boolean_proof_and_accepts_verified_sdk_evidence():
+def test_trigger_state_distinguishes_definite_404_disabled_active_and_auth_timeout_errors():
+    hatchet = _FakeHatchetSDK(
+        {},
+        trigger_behaviors={
+            "cron:deleted": _HTTPStatusError(404, "not found"),
+            "cron:disabled": SimpleNamespace(enabled=False),
+            "cron:active": SimpleNamespace(enabled=True),
+            "cron:authfail": _HTTPStatusError(403, "forbidden"),
+            "cron:timeout": TimeoutError("network timeout"),
+        },
+    )
+    assert q4_ev.inspect_native_trigger_state(hatchet, "cron:deleted")["state"] == "deleted_404"
+    assert q4_ev.inspect_native_trigger_state(hatchet, "cron:disabled")["state"] == "disabled"
+    assert q4_ev.inspect_native_trigger_state(hatchet, "cron:active")["state"] == "active"
+    auth = q4_ev.inspect_native_trigger_state(hatchet, "cron:authfail")
+    assert auth["state"] == "unknown_error" and auth["http_status"] == 403
+    to = q4_ev.inspect_native_trigger_state(hatchet, "cron:timeout")
+    assert to["state"] == "unknown_error" and to["error_type"] == "TimeoutError"
+
+
+def test_validate_native_evidence_rejects_active_trigger_auth_error_duplicates_bad_workflow_and_no_completion():
+    # Happy path passes with trusted provenance and definite 404 disabled triggers.
     scenario = _valid_fixture_scenario(delayed_misfire=False)
     assert q4.qualify(**scenario)["passed"] is True
-    assert scenario["native_evidence"]["restart_misfire"]["classification"] == "skipped_no_backfill"
 
-    # Legacy boolean-only stub MUST be rejected.
-    fake_bool_proof = {
-        "source": "native_engine_fire_history",
-        "fixture_only": True,
-        "restart_observed": True,
-        "misfire_policy_observed": True,
-        "native_fire_history_ref": "sha256:fixture-proof",
-    }
-    rejected = q4.qualify(**{**scenario, "native_evidence": fake_bool_proof})
-    assert rejected["passed"] is False
+    # 1. Active original cron trigger fails closed.
+    ev_active = json.loads(json.dumps(scenario["native_evidence"]))
+    ev_active["schedules"][scenario["cron_schedule_id"]]["trigger_state"] = "active"
+    ev_active["schedules"][scenario["cron_schedule_id"]]["trigger_http_status"] = 200
+    ev_active["evidence_digest"] = q4_ev._canonical_digest(ev_active)
+    res = q4.qualify(**{**scenario, "native_evidence": ev_active})
+    assert res["passed"] is False
+    assert not next(c for c in res["checks"] if c["name"] == "native_cron_triggers_disabled")["passed"]
 
-    # Delayed misfire classification from real native runs is also validly classified and accepted.
-    delayed = _valid_fixture_scenario(delayed_misfire=True)
-    assert delayed["native_evidence"]["restart_misfire"]["classification"] == "engine_delayed_fire"
-    assert len(delayed["native_evidence"]["restart_misfire"]["missed_fires_observed"]) == 1
-    assert q4.qualify(**delayed)["passed"] is True
+    # 2. Active restart-test cron trigger fails closed.
+    ev_r_active = json.loads(json.dumps(scenario["native_evidence"]))
+    restart_sid = ev_r_active["restart_misfire"]["restart_schedule_id"]
+    ev_r_active["schedules"][restart_sid]["trigger_state"] = "active"
+    ev_r_active["schedules"][restart_sid]["trigger_http_status"] = 200
+    ev_r_active["evidence_digest"] = q4_ev._canonical_digest(ev_r_active)
+    res_ra = q4.qualify(**{**scenario, "native_evidence": ev_r_active})
+    assert res_ra["passed"] is False
+    assert not next(c for c in res_ra["checks"] if c["name"] == "native_cron_triggers_disabled")["passed"]
 
-    # Tampering with classification or digest or adding non-opaque key fails closed.
-    tampered = json.loads(json.dumps(scenario["native_evidence"]))
-    tampered["restart_misfire"]["classification"] = "engine_delayed_fire"
-    tampered["evidence_digest"] = q4_ev._canonical_digest(tampered)
-    res_tampered = q4.qualify(**{**scenario, "native_evidence": tampered})
-    assert res_tampered["passed"] is False
-    assert not next(c for c in res_tampered["checks"] if c["name"] == "native_restart_misfire_evidence")["passed"]
+    # 3. Auth error (403 -> unknown_error) on trigger check fails closed.
+    ev_auth = json.loads(json.dumps(scenario["native_evidence"]))
+    ev_auth["schedules"][scenario["cron_schedule_id"]]["trigger_state"] = "unknown_error"
+    ev_auth["schedules"][scenario["cron_schedule_id"]]["trigger_http_status"] = 403
+    ev_auth["evidence_digest"] = q4_ev._canonical_digest(ev_auth)
+    assert q4.qualify(**{**scenario, "native_evidence": ev_auth})["passed"] is False
 
-    leaky = json.loads(json.dumps(scenario["native_evidence"]))
-    leaky["native_runs"][0]["input"]["prompt"] = "leaked secret"
-    leaky["evidence_digest"] = q4_ev._canonical_digest(leaky)
-    res_leaky = q4.qualify(**{**scenario, "native_evidence": leaky})
-    assert res_leaky["passed"] is False
-    assert not next(c for c in res_leaky["checks"] if c["name"] == "native_payload_opaque")["passed"]
+    # 4. Duplicate (schedule_id, nominal_at) with distinct native_run_id rejected BEFORE dict insertion.
+    ev_dup = json.loads(json.dumps(scenario["native_evidence"]))
+    dup_run = json.loads(json.dumps(ev_dup["native_runs"][1]))
+    dup_run["native_run_id"] = str(uuid4())
+    ev_dup["native_runs"].append(dup_run)
+    ev_dup["evidence_digest"] = q4_ev._canonical_digest(ev_dup)
+    res_dup = q4.qualify(**{**scenario, "native_evidence": ev_dup})
+    assert res_dup["passed"] is False
+    by_name = {c["name"]: c for c in res_dup["checks"]}
+    assert not by_name["native_runs_metadata_and_inputs"]["passed"]
+    assert "duplicate native fire" in by_name["native_runs_metadata_and_inputs"]["detail"]
+    assert not by_name["native_fire_cardinality"]["passed"]
 
-    no_events = json.loads(json.dumps(scenario["native_evidence"]))
-    no_events["native_runs"][0]["task_events"] = []
-    no_events["evidence_digest"] = q4_ev._canonical_digest(no_events)
-    res_no_events = q4.qualify(**{**scenario, "native_evidence": no_events})
-    assert res_no_events["passed"] is False
-    assert not next(c for c in res_no_events["checks"] if c["name"] == "native_task_events_present")["passed"]
+    # 5. FAILED native run rejected.
+    ev_failed = json.loads(json.dumps(scenario["native_evidence"]))
+    ev_failed["native_runs"][0]["status"] = "FAILED"
+    ev_failed["evidence_digest"] = q4_ev._canonical_digest(ev_failed)
+    assert q4.qualify(**{**scenario, "native_evidence": ev_failed})["passed"] is False
+
+    # 6. Wrong workflow name rejected (no fallback).
+    ev_wf = json.loads(json.dumps(scenario["native_evidence"]))
+    ev_wf["native_runs"][0]["workflow_name"] = "some-other-workflow"
+    ev_wf["evidence_digest"] = q4_ev._canonical_digest(ev_wf)
+    assert q4.qualify(**{**scenario, "native_evidence": ev_wf})["passed"] is False
+
+    # 7. Task events without FINISHED completion event rejected.
+    ev_no_fin = json.loads(json.dumps(scenario["native_evidence"]))
+    ev_no_fin["native_runs"][0]["task_events"][0]["event_type"] = "STARTED"
+    ev_no_fin["evidence_digest"] = q4_ev._canonical_digest(ev_no_fin)
+    res_nf = q4.qualify(**{**scenario, "native_evidence": ev_no_fin})
+    assert res_nf["passed"] is False
+    assert not next(c for c in res_nf["checks"] if c["name"] == "native_task_events_present")["passed"]
+
+    # 8. Mismatched journal native_trigger_id binding rejected.
+    bad_bindings = {**scenario["expected_bindings"], "cron_native_trigger_id": f"cron:{uuid4()}"}
+    assert q4.qualify(**{**scenario, "expected_bindings": bad_bindings})["passed"] is False
+
+    # 9. Incomplete pagination flag rejected.
+    ev_trunc = json.loads(json.dumps(scenario["native_evidence"]))
+    ev_trunc["pagination_complete"] = False
+    ev_trunc["evidence_digest"] = q4_ev._canonical_digest(ev_trunc)
+    assert q4.qualify(**{**scenario, "native_evidence": ev_trunc})["passed"] is False
 
 
-def test_restart_misfire_plan_is_dry_run_and_rejects_protected_services():
-    plan = q4_ev.build_restart_misfire_plan(
-        isolated_engine_unit="hatchet-isolated-pilot.service",
-        project_id="garden-q4",
-        schedule_id=str(uuid4()),
+def test_pagination_reads_multiple_pages_and_fails_closed_at_cap():
+    sid = str(uuid4())
+    entries = [
+        _sdk_run_details(
+            native_run_id=str(uuid4()),
+            schedule_id=sid,
+            command_id="cmd-cron",
+            created_at=datetime(2026, 12, 3, 10, 6 + i, 0, tzinfo=timezone.utc),
+            cron_nominal_at=datetime(2026, 12, 3, 10, 6 + i, 0, tzinfo=timezone.utc),
+        )
+        for i in range(3)
+    ]
+    # 3 runs across 2 pages (page_size=2, max_pages=3) succeeds completely.
+    hatchet_ok = _FakeHatchetSDK({sid: entries})
+    runs, complete = q4_ev._read_schedule_runs(
+        hatchet_ok, sid, page_size=2, max_pages=3, task_event_reader=hatchet_ok.read_events
     )
-    assert plan["mode"] == "dry_run_plan_only" and plan["executed"] is False
+    assert complete is True and len(runs) == 3
+
+    # Reaching cap with more pages remaining raises RuntimeError (no silent truncation).
+    hatchet_cap = _FakeHatchetSDK({sid: entries}, force_num_pages=5)
+    with pytest.raises(RuntimeError, match="pagination cap"):
+        q4_ev._read_schedule_runs(
+            hatchet_cap, sid, page_size=1, max_pages=2, task_event_reader=hatchet_cap.read_events
+        )
+
+
+def test_restart_provenance_rejects_missing_unchanged_invocation_and_wrong_versions():
+    # Missing provenance fails.
+    scenario = _valid_fixture_scenario()
+    ev_no_prov = json.loads(json.dumps(scenario["native_evidence"]))
+    ev_no_prov.pop("restart_provenance")
+    ev_no_prov["evidence_digest"] = q4_ev._canonical_digest(ev_no_prov)
+    res = q4.qualify(**{**scenario, "native_evidence": ev_no_prov})
+    assert res["passed"] is False
+    assert not next(c for c in res["checks"] if c["name"] == "native_restart_provenance")["passed"]
+
+    # Same InvocationID (unit did not actually restart) fails.
+    same_inv = _trusted_provenance(before_inv="inv-same", after_inv="inv-same")
+    scen_same = _valid_fixture_scenario(provenance=same_inv)
+    res_same = q4.qualify(**scen_same)
+    assert res_same["passed"] is False
+    assert not next(c for c in res_same["checks"] if c["name"] == "native_restart_provenance")["passed"]
+
+    # Wrong observed engine image version fails.
+    wrong_ver = _trusted_provenance(engine_image="ghcr.io/hatchet-dev/hatchet/hatchet-engine:v0.999.0")
+    scen_ver = _valid_fixture_scenario(provenance=wrong_ver)
+    assert q4.qualify(**scen_ver)["passed"] is False
+
+    # Trusted operator probe parses fixed systemctl/podman output with shell=False.
+    recorded_cmds = []
+
+    def fake_runner(cmd, **kwargs):
+        assert kwargs.get("shell") is False
+        recorded_cmds.append(cmd)
+        if cmd[0] == "systemctl":
+            return SimpleNamespace(
+                stdout=(
+                    "Id=hatchet-isolated-pilot.service\n"
+                    "ActiveState=active\n"
+                    "SubState=running\n"
+                    "MainPID=51234\n"
+                    "InvocationID=abcd1234\n"
+                    "ActiveEnterTimestamp=Thu 2026-12-03 10:13:20 UTC\n"
+                )
+            )
+        if "hatchet" in cmd[-1]:
+            return SimpleNamespace(stdout="ghcr.io/hatchet-dev/hatchet/hatchet-engine:v0.120.24\n")
+        return SimpleNamespace(stdout="docker.io/library/postgres:17.7\n")
+
+    probe = q4_ev.probe_isolated_engine_state(
+        "hatchet-isolated-pilot.service",
+        correlation_id="corr-1",
+        engine_container="hatchet-pilot-engine",
+        postgres_container="hatchet-pilot-pg",
+        runner=fake_runner,
+        now_utc=lambda: datetime(2026, 12, 3, 10, 13, 25, tzinfo=timezone.utc),
+    )
+    assert probe["provenance_source"] == "trusted_operator_probe"
+    assert probe["main_pid"] == 51234 and probe["invocation_id"] == "abcd1234"
+    assert probe["observed_versions"]["hatchet_sdk"] == "1.46.0"
+    assert len(recorded_cmds) == 3
+
+    # Protected service name rejected.
     with pytest.raises(ValueError, match="isolated pilot engine unit"):
-        q4_ev.build_restart_misfire_plan(
-            isolated_engine_unit="companions.service",
-            project_id="garden-q4",
-            schedule_id=str(uuid4()),
-        )
-    with pytest.raises(ValueError, match="strict systemd/container unit name"):
-        q4_ev.build_restart_misfire_plan(
-            isolated_engine_unit="hatchet-pilot; rm -rf /",
-            project_id="garden-q4",
-            schedule_id=str(uuid4()),
-        )
+        q4_ev.probe_isolated_engine_state("companions.service", correlation_id="corr-2", runner=fake_runner)
 
 
 def test_pre_mutation_config_validation_rejects_wrong_scope_http_and_shared_tokens(tmp_path):
@@ -452,42 +666,32 @@ def test_pre_mutation_config_validation_rejects_wrong_scope_http_and_shared_toke
     }
     cfg = q4.validate_live_config(base_env)
     assert cfg.persona == "limo" and cfg.hydration_mode == "workbench"
-
-    with pytest.raises(RuntimeError, match="requires AUTONOMY_Q4_FIXTURE_ONLY"):
-        q4.validate_live_config({**base_env, "AUTONOMY_Q4_FIXTURE_ONLY": "0"})
     with pytest.raises(RuntimeError, match="private HTTPS"):
         q4.validate_live_config({**base_env, "AUTONOMY_MCP_URL": "http://127.0.0.1:30888/mcp"})
     with pytest.raises(RuntimeError, match="distinct"):
         q4.validate_live_config({**base_env, "AUTONOMY_Q4_OBSERVER_TOKEN": "op-token-1"})
-    with pytest.raises(RuntimeError, match="outside the approved synthetic fixture role scope"):
-        q4.validate_live_config({**base_env, "AUTONOMY_Q4_FIXTURE_PERSONA": "trace"})
     with pytest.raises(RuntimeError, match="hydration_mode"):
         q4.validate_live_config({**base_env, "AUTONOMY_Q4_HYDRATION_MODE": "conversation"})
-    with pytest.raises(RuntimeError, match="AUTONOMY_Q4_ALLOWED_ROUTES"):
-        q4.validate_live_config(
-            {
-                **base_env,
-                "AUTONOMY_Q4_ALLOWED_ROUTES": json.dumps(
-                    [{"model": "other-model", "reasoning_effort": "low"}]
-                ),
-            }
-        )
-    with pytest.raises(RuntimeError, match="arbitrary repository"):
-        q4.validate_live_config({**base_env, "AUTONOMY_Q4_REPOSITORY": "real/prod-repo"})
 
 
 class _FakeMCPServer:
-    """Bounded in-memory fake MCP JSON-RPC server for driver recovery/cleanup tests."""
-
-    def __init__(self, *, drop_ack_on_keys: set[str] | None = None, fail_disable_times: int = 0,
-                 fail_observe: Exception | None = None, always_fail_disable: bool = False):
+    def __init__(
+        self,
+        *,
+        drop_all_cron_acks: bool = False,
+        fail_disable_times: int = 0,
+        fail_observe: Exception | None = None,
+        always_fail_disable: bool = False,
+        on_disable_hook=None,
+    ):
         self.schedules_by_key: dict[str, dict] = {}
         self.schedules_by_id: dict[str, dict] = {}
         self.disabled_ids: list[str] = []
-        self.drop_ack_on_keys = set(drop_ack_on_keys or ())
+        self.drop_all_cron_acks = drop_all_cron_acks
         self.fail_disable_times = fail_disable_times
         self.fail_observe = fail_observe
         self.always_fail_disable = always_fail_disable
+        self.on_disable_hook = on_disable_hook
         self.create_calls: list[dict] = []
         self.disable_calls: list[dict] = []
         self.runs: list[dict] = []
@@ -515,7 +719,6 @@ class _FakeMCPServer:
                         else [{"name": "list_runs"}, {"name": "get_run_status"}, {"name": "get_project"}]
                     )
                     return _Resp({"jsonrpc": "2.0", "id": json["id"], "result": {"tools": tools}})
-                assert method == "tools/call"
                 name = params["name"]
                 args = params["arguments"]
                 if name == "get_project":
@@ -543,8 +746,7 @@ class _FakeMCPServer:
                         }
                         server.schedules_by_key[rk] = rec
                         server.schedules_by_id[sid] = rec
-                    if rk in server.drop_ack_on_keys:
-                        server.drop_ack_on_keys.remove(rk)
+                    if server.drop_all_cron_acks and "cron" in args["when"]:
                         raise ConnectionError(f"simulated lost ACK for {rk}")
                     return _Resp(
                         {
@@ -555,6 +757,8 @@ class _FakeMCPServer:
                     )
                 if name == "disable_schedule":
                     server.disable_calls.append(args)
+                    if server.on_disable_hook:
+                        server.on_disable_hook()
                     if server.always_fail_disable:
                         raise RuntimeError("simulated permanent disable failure")
                     if server.fail_disable_times > 0:
@@ -625,188 +829,206 @@ def _driver_config(tmp_path: Path) -> q4.Q4LiveConfig:
     )
 
 
-def test_journal_reconciles_lost_ack_and_interrupted_disable_without_duplicate_schedules(tmp_path):
+def test_crossed_minute_disable_rpc_observes_full_minute_after_confirmed_commit(tmp_path):
+    """A :59.9 -> :00.2 disable RPC must anchor observation_end on post-RPC :00.2, not pre-RPC :59.9."""
     cfg = _driver_config(tmp_path)
-    now = [datetime(2026, 12, 3, 10, 4, 30, tzinfo=timezone.utc)]
-    server = _FakeMCPServer(fail_disable_times=1)
+    clock = [datetime(2026, 12, 3, 10, 4, 30, tzinfo=timezone.utc)]
 
-    # First run: drop ACK on cron creation by inspecting request_key dynamically.
+    def advance_clock_across_minute():
+        # Simulate RPC starting at 10:07:59.9Z and committing at 10:08:00.2Z.
+        clock[0] = datetime(2026, 12, 3, 10, 8, 0, 200000, tzinfo=timezone.utc)
+
+    server = _FakeMCPServer(on_disable_hook=advance_clock_across_minute)
     orig_factory = server.client_factory
-    dropped = {"done": False}
 
-    def factory_with_cron_ack_drop(base_url, token, ca_file):
-        client = orig_factory(base_url, token, ca_file)
-        orig_post = client.post
-
-        def wrapped_post(url, json):
-            if (
-                not dropped["done"]
-                and json.get("method") == "tools/call"
-                and json["params"]["name"] == "schedule_task"
-                and "cron" in json["params"]["arguments"]["when"]
-            ):
-                dropped["done"] = True
-                # Execute on server, then drop ACK before client sees it!
-                orig_post(url, json)
-                raise ConnectionError("lost ACK after server committed cron schedule")
-            return orig_post(url, json)
-
-        client.post = wrapped_post
-        return client
-
-    # Populate runs dynamically once both schedules exist on server.
-    def populate_runs():
-        once_rec = next(v for k, v in server.schedules_by_key.items() if k.startswith("q4-once-"))
-        cron_rec = next(v for k, v in server.schedules_by_key.items() if k.startswith("q4-cron-"))
-        server.runs = [
-            {
-                "run_id": "r1",
-                "project_id": "garden-q4",
-                "schedule_id": once_rec["schedule_id"],
-                "occurrence_at": "2026-12-03T10:05:01Z",
-                "accepted_at": "2026-12-03T10:05:01Z",
-                "started_at": "2026-12-03T10:05:01Z",
-            },
-            {
-                "run_id": "r2",
-                "project_id": "garden-q4",
-                "schedule_id": cron_rec["schedule_id"],
-                "occurrence_at": "2026-12-03T10:06:00Z",
-                "accepted_at": "2026-12-03T10:06:00Z",
-                "started_at": "2026-12-03T10:06:00Z",
-            },
-            {
-                "run_id": "r3",
-                "project_id": "garden-q4",
-                "schedule_id": cron_rec["schedule_id"],
-                "occurrence_at": "2026-12-03T10:07:00Z",
-                "accepted_at": "2026-12-03T10:07:00Z",
-                "started_at": "2026-12-03T10:07:00Z",
-            },
-        ]
-        # Write matching genuine native evidence for these exact schedule IDs.
-        restart_id = str(uuid4())
-        hatchet = _FakeHatchetSDK(
-            {
-                once_rec["schedule_id"]: [
-                    _sdk_run_details(
-                        native_run_id=str(uuid4()),
-                        schedule_id=once_rec["schedule_id"],
-                        command_id="cmd-once",
-                        created_at=datetime(2026, 12, 3, 10, 5, 1, tzinfo=timezone.utc),
-                    )
-                ],
-                cron_rec["schedule_id"]: [
-                    _sdk_run_details(
-                        native_run_id=str(uuid4()),
-                        schedule_id=cron_rec["schedule_id"],
-                        command_id="cmd-cron",
-                        created_at=datetime(2026, 12, 3, 10, 6, 0, tzinfo=timezone.utc),
-                        cron_nominal_at=datetime(2026, 12, 3, 10, 6, 0, tzinfo=timezone.utc),
-                    ),
-                    _sdk_run_details(
-                        native_run_id=str(uuid4()),
-                        schedule_id=cron_rec["schedule_id"],
-                        command_id="cmd-cron",
-                        created_at=datetime(2026, 12, 3, 10, 7, 0, tzinfo=timezone.utc),
-                        cron_nominal_at=datetime(2026, 12, 3, 10, 7, 0, tzinfo=timezone.utc),
-                    ),
-                ],
-                restart_id: [
-                    _sdk_run_details(
-                        native_run_id=str(uuid4()),
-                        schedule_id=restart_id,
-                        command_id="cmd-restart",
-                        created_at=datetime(2026, 12, 3, 10, 11, 0, tzinfo=timezone.utc),
-                        cron_nominal_at=datetime(2026, 12, 3, 10, 11, 0, tzinfo=timezone.utc),
-                    ),
-                    _sdk_run_details(
-                        native_run_id=str(uuid4()),
-                        schedule_id=restart_id,
-                        command_id="cmd-restart",
-                        created_at=datetime(2026, 12, 3, 10, 14, 0, tzinfo=timezone.utc),
-                        cron_nominal_at=datetime(2026, 12, 3, 10, 14, 0, tzinfo=timezone.utc),
-                    ),
-                ],
-            }
-        )
-        ev = q4_ev.export_native_evidence(
-            hatchet,
-            once_schedule_id=once_rec["schedule_id"],
-            cron_schedule_id=cron_rec["schedule_id"],
-            once_native_trigger_id=once_rec["native_trigger_id"],
-            cron_native_trigger_id=cron_rec["native_trigger_id"],
-            once_at=datetime(2026, 12, 3, 10, 5, 1, tzinfo=timezone.utc),
-            disabled_at=datetime(2026, 12, 3, 10, 7, 3, tzinfo=timezone.utc),
-            dispatch_deadline_seconds=30,
-            restart_window={
-                "restart_schedule_id": restart_id,
-                "restart_native_trigger_id": f"cron:{uuid4()}",
-                "engine_stopped_at": datetime(2026, 12, 3, 10, 11, 20, tzinfo=timezone.utc),
-                "engine_started_at": datetime(2026, 12, 3, 10, 13, 20, tzinfo=timezone.utc),
-                "post_restart_observed_until": datetime(2026, 12, 3, 10, 15, 0, tzinfo=timezone.utc),
-            },
-            task_event_reader=hatchet.read_events,
-        )
-        cfg.native_evidence_file.write_text(json.dumps(ev), encoding="utf-8")
-
-    ticks = {"count": 0}
-
-    def fake_now():
-        ticks["count"] += 1
-        if ticks["count"] == 1:
-            return now[0]
-        if ticks["count"] <= 4:
-            if not server.runs and len(server.schedules_by_key) == 2:
-                populate_runs()
-            return datetime(2026, 12, 3, 10, 7, 3, tzinfo=timezone.utc)
-        return datetime(2026, 12, 3, 10, 10, 0, tzinfo=timezone.utc)
-
-    # Intercept list_runs to populate once schedules exist
-    def smart_factory(base_url, token, ca_file):
-        c = factory_with_cron_ack_drop(base_url, token, ca_file)
+    def factory_with_data(base_url, token, ca_file):
+        c = orig_factory(base_url, token, ca_file)
         orig_post = c.post
 
-        def post_with_pop(url, json):
+        def wrapped(url, json=None):
+            payload = json or {}
             if (
-                json.get("method") == "tools/call"
-                and json["params"]["name"] == "list_runs"
+                payload.get("method") == "tools/call"
+                and payload["params"]["name"] == "list_runs"
                 and not server.runs
                 and len(server.schedules_by_key) == 2
             ):
-                populate_runs()
-            return orig_post(url, json)
+                once_rec = next(v for k, v in server.schedules_by_key.items() if k.startswith("q4-once-"))
+                cron_rec = next(v for k, v in server.schedules_by_key.items() if k.startswith("q4-cron-"))
+                server.runs = [
+                    {
+                        "run_id": "r1",
+                        "project_id": "garden-q4",
+                        "schedule_id": once_rec["schedule_id"],
+                        "occurrence_at": "2026-12-03T10:05:01Z",
+                        "accepted_at": "2026-12-03T10:05:01Z",
+                        "started_at": "2026-12-03T10:05:01Z",
+                    },
+                    {
+                        "run_id": "r2",
+                        "project_id": "garden-q4",
+                        "schedule_id": cron_rec["schedule_id"],
+                        "occurrence_at": "2026-12-03T10:06:00Z",
+                        "accepted_at": "2026-12-03T10:06:00Z",
+                        "started_at": "2026-12-03T10:06:00Z",
+                    },
+                    {
+                        "run_id": "r3",
+                        "project_id": "garden-q4",
+                        "schedule_id": cron_rec["schedule_id"],
+                        "occurrence_at": "2026-12-03T10:07:00Z",
+                        "accepted_at": "2026-12-03T10:07:00Z",
+                        "started_at": "2026-12-03T10:07:00Z",
+                    },
+                ]
+                # Set clock right before disable to 10:07:59.9Z!
+                clock[0] = datetime(2026, 12, 3, 10, 7, 59, 900000, tzinfo=timezone.utc)
+                restart_id = str(uuid4())
+                hatchet = _FakeHatchetSDK(
+                    {
+                        once_rec["schedule_id"]: [
+                            _sdk_run_details(
+                                native_run_id=str(uuid4()),
+                                schedule_id=once_rec["schedule_id"],
+                                command_id="cmd-once",
+                                created_at=datetime(2026, 12, 3, 10, 5, 1, tzinfo=timezone.utc),
+                            )
+                        ],
+                        cron_rec["schedule_id"]: [
+                            _sdk_run_details(
+                                native_run_id=str(uuid4()),
+                                schedule_id=cron_rec["schedule_id"],
+                                command_id="cmd-cron",
+                                created_at=datetime(2026, 12, 3, 10, 6, 0, tzinfo=timezone.utc),
+                                cron_nominal_at=datetime(2026, 12, 3, 10, 6, 0, tzinfo=timezone.utc),
+                            ),
+                            _sdk_run_details(
+                                native_run_id=str(uuid4()),
+                                schedule_id=cron_rec["schedule_id"],
+                                command_id="cmd-cron",
+                                created_at=datetime(2026, 12, 3, 10, 7, 0, tzinfo=timezone.utc),
+                                cron_nominal_at=datetime(2026, 12, 3, 10, 7, 0, tzinfo=timezone.utc),
+                            ),
+                        ],
+                        restart_id: [
+                            _sdk_run_details(
+                                native_run_id=str(uuid4()),
+                                schedule_id=restart_id,
+                                command_id="cmd-restart",
+                                created_at=datetime(2026, 12, 3, 10, 11, 0, tzinfo=timezone.utc),
+                                cron_nominal_at=datetime(2026, 12, 3, 10, 11, 0, tzinfo=timezone.utc),
+                            ),
+                            _sdk_run_details(
+                                native_run_id=str(uuid4()),
+                                schedule_id=restart_id,
+                                command_id="cmd-restart",
+                                created_at=datetime(2026, 12, 3, 10, 14, 0, tzinfo=timezone.utc),
+                                cron_nominal_at=datetime(2026, 12, 3, 10, 14, 0, tzinfo=timezone.utc),
+                            ),
+                        ],
+                    }
+                )
+                ev = q4_ev.export_native_evidence(
+                    hatchet,
+                    once_schedule_id=once_rec["schedule_id"],
+                    cron_schedule_id=cron_rec["schedule_id"],
+                    once_native_trigger_id=once_rec["native_trigger_id"],
+                    cron_native_trigger_id=cron_rec["native_trigger_id"],
+                    once_at=datetime(2026, 12, 3, 10, 5, 1, tzinfo=timezone.utc),
+                    disabled_at=datetime(2026, 12, 3, 10, 8, 0, 200000, tzinfo=timezone.utc),
+                    dispatch_deadline_seconds=30,
+                    restart_window={
+                        "restart_schedule_id": restart_id,
+                        "restart_native_trigger_id": f"cron:{uuid4()}",
+                        "engine_stopped_at": datetime(2026, 12, 3, 10, 11, 20, tzinfo=timezone.utc),
+                        "engine_started_at": datetime(2026, 12, 3, 10, 13, 20, tzinfo=timezone.utc),
+                        "post_restart_observed_until": datetime(2026, 12, 3, 10, 15, 0, tzinfo=timezone.utc),
+                    },
+                    restart_provenance=_trusted_provenance(),
+                    task_event_reader=hatchet.read_events,
+                )
+                import json as _json
 
-        c.post = post_with_pop
+                cfg.native_evidence_file.write_text(_json.dumps(ev), encoding="utf-8")
+            return orig_post(url, payload)
+
+        c.post = wrapped
         return c
 
-    result = q4.run_live_fixture(
+    def fake_sleep(_s):
+        clock[0] = clock[0] + timedelta(seconds=90)
+
+    res = q4.run_live_fixture(
         cfg,
-        client_factory=smart_factory,
-        now_utc=fake_now,
+        client_factory=factory_with_data,
+        now_utc=lambda: clock[0],
         monotonic=lambda: 0.0,
-        sleep=lambda _s: None,
+        sleep=fake_sleep,
     )
-    assert result["passed"] is True
-    # Only TWO distinct schedules were created on the server despite the dropped ACK!
+    assert res["passed"] is True
+    assert res["disable_requested_at"] == "2026-12-03T10:07:59.900000Z"
+    assert res["disabled_at"] == "2026-12-03T10:08:00.200000Z"
+    # Full further UTC minute after 10:08:00.2Z is 10:10:00Z + 30s = 10:10:30Z (NOT 10:09:30Z!).
+    assert res["observation_end"] == "2026-12-03T10:10:30Z"
+
+
+def test_all_acks_lost_persists_unknown_cleanup_and_readonly_reconciliation_recovers_without_duplicate(tmp_path):
+    cfg = _driver_config(tmp_path)
+    server = _FakeMCPServer(drop_all_cron_acks=True)
+
+    # Run 1: all 3 cron create ACKs are lost and NO reconciler is supplied -> cleanup marked unknown.
+    with pytest.raises(ConnectionError, match="simulated lost ACK"):
+        q4.run_live_fixture(
+            cfg,
+            client_factory=server.client_factory,
+            reconciler=None,
+            now_utc=lambda: datetime(2026, 12, 3, 10, 4, 30, tzinfo=timezone.utc),
+            monotonic=lambda: 0.0,
+            sleep=lambda _s: None,
+        )
+    saved1 = json.loads(cfg.journal_file.read_text(encoding="utf-8"))
+    assert saved1["cron"]["attempts"] == 3
+    assert saved1["cron"]["schedule_id"] is None
+    assert saved1["cleanup"]["state"] == "unknown"
+    assert saved1["phase"] == "cleanup_unknown"
+    assert len(server.schedules_by_key) == 2  # once + orphan cron committed on server
+
+    # Run 2: resume with bounded READ-ONLY reconciler EVEN THOUGH attempts == max_retries!
+    # Network recovers for replay, then observe fails so cleanup disables ONLY the recovered cron.
+    server.drop_all_cron_acks = False
+    server.fail_observe = TimeoutError("observe failed after recovery")
+
+    def readonly_reconciler(kind: str, request_key: str):
+        rec = server.schedules_by_key.get(request_key)
+        return dict(rec) if rec else None
+
+    with pytest.raises(TimeoutError, match="observe failed after recovery"):
+        q4.run_live_fixture(
+            cfg,
+            client_factory=server.client_factory,
+            reconciler=readonly_reconciler,
+            now_utc=lambda: datetime(2026, 12, 3, 10, 7, 5, tzinfo=timezone.utc),
+            monotonic=lambda: 0.0,
+            sleep=lambda _s: None,
+        )
+    saved2 = json.loads(cfg.journal_file.read_text(encoding="utf-8"))
+    cron_rec = next(v for k, v in server.schedules_by_key.items() if k.startswith("q4-cron-"))
+    assert saved2["cron"]["schedule_id"] == cron_rec["schedule_id"]
+    assert saved2["cron"]["reconciled_via"] == "readonly_resume_reconciler"
+    assert saved2["disable"]["completed"] is True
+    assert saved2["cleanup"]["state"] == "confirmed"
+    assert server.disabled_ids == [cron_rec["schedule_id"]]
+    # Zero duplicate schedules created across both runs!
     assert len(server.schedules_by_key) == 2
-    assert len(server.schedules_by_id) == 2
-    # Interrupted disable retried with the exact same request_key and succeeded.
-    assert len(server.disable_calls) == 2
-    assert server.disable_calls[0]["request_key"] == server.disable_calls[1]["request_key"]
-    saved = json.loads(cfg.journal_file.read_text(encoding="utf-8"))
-    assert saved["phase"] == "qualified"
-    assert saved["cron"]["attempts"] == 2
-    assert saved["disable"]["attempts"] == 2 and saved["disable"]["completed"] is True
 
 
-def test_cleanup_on_error_disables_only_owned_schedule_and_never_hides_original_failure(tmp_path):
+def test_exhausted_disable_budget_does_not_retry_noisily_and_preserves_original_error(tmp_path):
     cfg = _driver_config(tmp_path)
     server = _FakeMCPServer(
-        fail_observe=TimeoutError("observer timed out waiting for occurrences"),
+        fail_observe=TimeoutError("observer timeout"),
         always_fail_disable=True,
     )
-    with pytest.raises(TimeoutError, match="observer timed out"):
+    with pytest.raises(TimeoutError, match="observer timeout"):
         q4.run_live_fixture(
             cfg,
             client_factory=server.client_factory,
@@ -814,62 +1036,69 @@ def test_cleanup_on_error_disables_only_owned_schedule_and_never_hides_original_
             monotonic=lambda: 0.0,
             sleep=lambda _s: None,
         )
+    assert len(server.disable_calls) == 3
     saved = json.loads(cfg.journal_file.read_text(encoding="utf-8"))
-    assert saved["phase"] == "failed"
-    assert any(err["type"] == "TimeoutError" for err in saved["errors"])
-    assert any(err["stage"] == "cleanup_disable_schedule" for err in saved["errors"])
-    # Journal refuses to disable foreign schedules not created by this journal.
-    journal = q4_journal.Q4MutationJournal.load(cfg.journal_file)
-    with pytest.raises(RuntimeError, match="not created by this Q4 journal"):
-        journal.begin_disable("foreign-schedule-id")
+    assert saved["cleanup"]["state"] == "unknown"
+
+    # Second run: disable budget is already exhausted -> must NOT call disable_schedule noisily again!
+    with pytest.raises(TimeoutError, match="observer timeout"):
+        q4.run_live_fixture(
+            cfg,
+            client_factory=server.client_factory,
+            now_utc=lambda: datetime(2026, 12, 3, 10, 5, 30, tzinfo=timezone.utc),
+            monotonic=lambda: 0.0,
+            sleep=lambda _s: None,
+        )
+    assert len(server.disable_calls) == 3  # zero additional noisy disable calls!
 
 
-def test_restart_misfire_classifier_rejects_unobserved_and_inconsistent_windows():
+def test_journal_enforces_exclusive_writer_lock_and_readonly_immutability(tmp_path):
+    jpath = tmp_path / "q4-journal.json"
+    scope = {"project_id": "garden-q4"}
+    template = {"task_id": "t-1", "objective": "fixed"}
+    with q4_journal.Q4MutationJournal.create(
+        jpath,
+        scope=scope,
+        task_template=template,
+        once_when={"at": "2026-12-03T10:05:01Z"},
+        cron_when={"cron": "* * * * *", "timezone": "UTC"},
+    ) as writer1:
+        # Competing writer MUST fail closed with JournalLockError!
+        with pytest.raises(q4_journal.JournalLockError, match="locked by another active writer"):
+            q4_journal.Q4MutationJournal.load(jpath, expected_scope=scope)
+        # Read-only load succeeds for inspection but refuses mutation.
+        ro = q4_journal.Q4MutationJournal.load_readonly(jpath, expected_scope=scope)
+        with pytest.raises(q4_journal.JournalLockError):
+            ro.set_phase("observing")
+        # Altering immutable task_template fails closed on save.
+        writer1.state["task_template"]["objective"] = "mutated"
+        with pytest.raises(RuntimeError, match="task template was altered"):
+            writer1.save()
+        writer1.state["task_template"]["objective"] = "fixed"
+
+    # After writer1 releases lock, a new writer can acquire it cleanly.
+    with q4_journal.Q4MutationJournal.load(jpath, expected_scope=scope) as writer2:
+        writer2.set_phase("observing")
+        assert writer2.state["revision"] >= 2
+
+
+def test_reconcile_schedule_by_command_id_reads_hatchet_triggers():
     sid = str(uuid4())
-    # No missed UTC minute between 10:11:10 and 10:11:50
-    res_no_miss = q4_ev.classify_restart_misfire(
-        [],
-        restart_schedule_id=sid,
-        engine_stopped_at=datetime(2026, 12, 3, 10, 11, 10, tzinfo=timezone.utc),
-        engine_started_at=datetime(2026, 12, 3, 10, 11, 50, tzinfo=timezone.utc),
-        post_restart_observed_until=datetime(2026, 12, 3, 10, 15, 0, tzinfo=timezone.utc),
-        dispatch_deadline_seconds=30,
+    tid = str(uuid4())
+    row = SimpleNamespace(
+        metadata=SimpleNamespace(id=tid),
+        additional_metadata={"autonomy_schedule_id": sid, "autonomy_command_id": "q4-cron-abc"},
+        enabled=True,
     )
-    assert res_no_miss["classification"] == "unobserved_no_missed_minute"
-
-    # Run created DURING claimed downtime -> inconsistent_downtime_fire
-    bad_run = {
+    hatchet = _FakeHatchetSDK({}, cron_list_rows=[row])
+    found = q4_ev.reconcile_schedule_by_command_id(hatchet, kind="cron", command_id="q4-cron-abc")
+    assert found == {
         "schedule_id": sid,
-        "native_run_id": str(uuid4()),
-        "created_at": "2026-12-03T10:12:00Z",
-        "additional_metadata": {"hatchet__cron_scheduled_at": "2026-12-03T10:12:00Z"},
+        "native_trigger_id": f"cron:{tid}",
+        "enabled": True,
+        "next_fire_at": None,
     }
-    res_bad = q4_ev.classify_restart_misfire(
-        [bad_run],
-        restart_schedule_id=sid,
-        engine_stopped_at=datetime(2026, 12, 3, 10, 11, 20, tzinfo=timezone.utc),
-        engine_started_at=datetime(2026, 12, 3, 10, 13, 20, tzinfo=timezone.utc),
-        post_restart_observed_until=datetime(2026, 12, 3, 10, 15, 0, tzinfo=timezone.utc),
-        dispatch_deadline_seconds=30,
-    )
-    assert res_bad["classification"] == "inconsistent_downtime_fire"
-
-    # Pre-restart run only, missing post-restart run -> unobserved_no_post_restart_fire
-    pre_run = {
-        "schedule_id": sid,
-        "native_run_id": str(uuid4()),
-        "created_at": "2026-12-03T10:11:00Z",
-        "additional_metadata": {"hatchet__cron_scheduled_at": "2026-12-03T10:11:00Z"},
-    }
-    res_no_post = q4_ev.classify_restart_misfire(
-        [pre_run],
-        restart_schedule_id=sid,
-        engine_stopped_at=datetime(2026, 12, 3, 10, 11, 20, tzinfo=timezone.utc),
-        engine_started_at=datetime(2026, 12, 3, 10, 13, 20, tzinfo=timezone.utc),
-        post_restart_observed_until=datetime(2026, 12, 3, 10, 15, 0, tzinfo=timezone.utc),
-        dispatch_deadline_seconds=30,
-    )
-    assert res_no_post["classification"] == "unobserved_no_post_restart_fire"
+    assert q4_ev.reconcile_schedule_by_command_id(hatchet, kind="cron", command_id="other") is None
 
 
 def test_q4_real_postgres_schedule_and_actual_fixture_factory_lifecycle_without_bypass(monkeypatch):

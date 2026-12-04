@@ -94,3 +94,64 @@ Root independently ran the real PostgreSQL wrapper outside the contributor sandb
 Command: `python3 /home/agent/work/autonomy-v1-foundation/repo/ops/autonomy-v1/run_gateway_tests.py --q4-handoff tests/test_q4_mcp_schedule_fixture.py`
 
 Root result: **9 passed**, 4 SDK deprecation warnings, 12.99 seconds. Private diagnostic `foundation/test-evidence-private/gateway-yvl_803e.log`. This proves the component PostgreSQL/lifecycle integration, not real native scheduling or operational Q4. The native schedule/restart/misfire gate remains pending.
+
+## Q4 Audit Remediation (Rita Findings) — 2026-12-04
+
+All 5 audit remediation areas are implemented and tested in `gateway` (no core store/hatchet/MCP edits; `task-system` remains at `02712862dfeeb270eb81350569a19d2d2b6be40f`):
+
+1. **Strict native evidence validation (`ops/autonomy-pilot/q4_native_evidence.py`, schema `q4.native_evidence.v2`)**:
+   - `inspect_native_trigger_state()` treats ONLY an authenticated definite HTTP `404` as `deleted_404` (or `enabled=False` as `disabled`); auth (401/403), timeout, 5xx, or transport errors return `unknown_error` and fail closed.
+   - `validate_native_evidence()` requires BOTH the original cron AND restart-test cron triggers to be `deleted_404` or `disabled`, matches `native_trigger_id` and `autonomy_command_id` against exact journal bindings, requires actual `workflow_name == "autonomy-schedule-entry-v1"` (no fallback), requires `status == "COMPLETED"`, requires `FINISHED` task events from `TaskApi.v1_task_event_list`, rejects duplicate `(schedule_id, nominal_at)` before dict insertion, enforces exact `1 once + 2 consecutive cron` cardinality parity, and paginates completely up to bounded caps (hitting cap while pages remain raises `RuntimeError` rather than truncating).
+2. **Authoritative disable timing & timing bounds (`q4_mcp_schedule_fixture.py`, `q4_schedule_checks.py`)**:
+   - `_reconcile_disable()` records `disable.requested_at` before RPC and derives `disabled_at` / `confirmed_at` ONLY AFTER server commit so a `:59.9 -> :00.2` RPC observes a FULL further UTC minute + dispatch deadline.
+   - `verify_occurrences()` and `qualify()` enforce `accepted_at <= dispatched_at` and `within_dispatch_deadline` (no fire admitted/dispatched outside `nominal_at + dispatch_deadline_seconds` or `observation_end`).
+3. **Trusted operator restart/misfire provenance (`q4_native_evidence.py`)**:
+   - Implemented fixed read-only `probe_isolated_engine_state()` (`systemctl show` + `podman/docker inspect`, `shell=False`, strict isolated-unit allow-guard rejecting protected services) and `validate_restart_provenance()` verifying distinct `InvocationID`, positive `MainPID`, `ActiveState=active`, `ActiveEnterTimestamp` bracketed against `engine_stopped_at`/`engine_started_at`, matching `correlation_id`, and observed `0.120.24` / `17.7` / `1.46.0` versions. Missing or untrusted provenance fails qualification.
+4. **All-ACK-loss read-only reconciliation & orphan cleanup (`q4_mcp_schedule_fixture.py`, `q4_native_evidence.py`)**:
+   - Added bounded read-only `reconcile_schedule_by_command_id()` hook and wired `reconciler` into `_reconcile_schedule_create()` and error cleanup. Bounded mutation retry exhaustion NEVER blocks read-only reconciliation on resume and never hits `assert last_exc is not None`. Persists `cleanup.state` (`pending`/`unknown`/`confirmed`), skips noisy repeat disable calls when the disable budget is already exhausted, disables ONLY journal-owned schedules, and always preserves the original error.
+5. **Exclusive per-journal writer lock (`q4_journal.py`)**:
+   - `Q4MutationJournal.create()` and `.load()` acquire a non-blocking exclusive `fcntl.flock` on `<journal>.lock` (competing writers fail closed with `JournalLockError`; locks are never bypassed or reset). `load_readonly()` refuses mutation, and immutable identity/template fields are verified before every atomic+fsynced `save()`.
+
+### Focused Local Test Results (Post-Remediation)
+- **Gateway unit/SDK/driver tests** (`.venv/bin/python -m pytest -q tests/test_q4_mcp_schedule_fixture.py`): **12 passed, 1 skipped** (`12.29s`; real-PG test skipped in network-isolated sandbox when `AUTONOMY_TEST_DATABASE_URL` is unset — NOT counted as passed).
+- **Task-system Q4 factory tests** (`.venv/bin/python -m pytest -q ... test_q4_fixture_factory.py`): **4 passed** (`0.68s`).
+- **Dry-run CLIs**: `q4_mcp_schedule_fixture.py` and `q4_native_evidence.py` both exited `0` in read-only dry-run mode.
+
+### Root Operational Commands (Integrator-Owned)
+1. Re-verify real PostgreSQL lifecycle suite outside the network-isolated sandbox (expect **13 passed, 0 skipped**):
+   ```bash
+   python3 /home/agent/work/autonomy-v1-foundation/repo/ops/autonomy-v1/run_gateway_tests.py \
+     --q4-handoff tests/test_q4_mcp_schedule_fixture.py
+   ```
+2. On the **NEW isolated pilot** (outside any attempt sandbox), capture trusted operator restart provenance and export digest-bound native evidence:
+   ```bash
+   # Before stopping isolated pilot engine:
+   AUTONOMY_Q4_FIXTURE_ONLY=1 .venv/bin/python ops/autonomy-pilot/q4_native_evidence.py \
+     --probe-unit --correlation-id "$CORR_ID" \
+     --isolated-engine-unit "$ISOLATED_ENGINE_UNIT" \
+     --engine-container "$ISOLATED_ENGINE_CONTAINER" \
+     --postgres-container "$ISOLATED_PG_CONTAINER" \
+     --output "$BEFORE_PROBE_JSON"
+
+   # After restarting isolated pilot engine and disabling the restart-test cron:
+   AUTONOMY_Q4_FIXTURE_ONLY=1 .venv/bin/python ops/autonomy-pilot/q4_native_evidence.py \
+     --probe-unit --correlation-id "$CORR_ID" \
+     --isolated-engine-unit "$ISOLATED_ENGINE_UNIT" \
+     --engine-container "$ISOLATED_ENGINE_CONTAINER" \
+     --postgres-container "$ISOLATED_PG_CONTAINER" \
+     --output "$AFTER_PROBE_JSON"
+
+   # Export authenticated native fire history + task events + provenance:
+   AUTONOMY_Q4_FIXTURE_ONLY=1 .venv/bin/python ops/autonomy-pilot/q4_native_evidence.py \
+     --export --correlation-id "$CORR_ID" \
+     --before-probe "$BEFORE_PROBE_JSON" --after-probe "$AFTER_PROBE_JSON" \
+     --once-schedule-id "$ONCE_SID" --cron-schedule-id "$CRON_SID" \
+     --once-native-trigger-id "$ONCE_TRIG" --cron-native-trigger-id "$CRON_TRIG" \
+     --once-at "$ONCE_AT" --disabled-at "$DISABLED_AT" \
+     --restart-schedule-id "$RESTART_SID" --restart-native-trigger-id "$RESTART_TRIG" \
+     --engine-stopped-at "$STOPPED_AT" --engine-started-at "$STARTED_AT" \
+     --post-restart-observed-until "$OBS_UNTIL" \
+     --output "$NATIVE_EVIDENCE_JSON"
+   ```
+
+**Native Q4 remains UNQUALIFIED** until root executes both the real-PG suite and the isolated pilot live run.

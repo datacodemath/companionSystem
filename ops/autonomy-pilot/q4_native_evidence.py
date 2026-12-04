@@ -1,4 +1,4 @@
-"""Bounded authenticated Hatchet native-history reader, exporter, and validator for Q4.
+"""Bounded authenticated Hatchet native-history reader, exporter, operator probe, and validator for Q4.
 
 Pinned compatibility:
 - Hatchet engine: 0.120.24
@@ -8,11 +8,17 @@ Pinned compatibility:
 On this pinned engine:
 - Native workflow input is wrapped as ``{"input": {...}, "parents": {...}, "triggers": {...}}``.
 - ``V1WorkflowRunDetails.task_events`` is empty; actual task events are read via
-  ``TaskApi(api_client).v1_task_event_list(task.task_external_id, offset=0, limit=100)``.
+  ``TaskApi(api_client).v1_task_event_list(task.task_external_id, offset=..., limit=100)``.
 - Metadata keys ``autonomy_schedule_id``, ``autonomy_command_id``, and reserved
   ``hatchet__cron_scheduled_at`` / ``hatchet__cron_expression`` / ``hatchet__cron_name``
   are verified directly against SDK responses rather than caller assertions.
-- Native payloads must remain opaque (IDs, states, digests, deadlines only).
+- Trigger deletion is accepted ONLY on an authenticated definite HTTP 404 (or explicit
+  ``enabled=False``); auth/timeout/5xx errors are recorded as ``unknown_error`` and fail closed.
+- Native run and task-event reads paginate completely up to bounded caps; hitting a cap
+  with remaining pages fails closed rather than silently truncating history.
+- Restart/misfire qualification requires trusted operator before/after unit provenance
+  (isolated unit ID, InvocationID change, PID/ActiveEnterTimestamp, observed engine/PG/SDK
+  versions, and fresh correlation ID) paired with authenticated native fire history.
 
 Default CLI mode is read-only / dry-run. Never executes arbitrary shell commands.
 """
@@ -27,21 +33,25 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import time
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
-EVIDENCE_SCHEMA_VERSION = "q4.native_evidence.v1"
+EVIDENCE_SCHEMA_VERSION = "q4.native_evidence.v2"
 EXPECTED_PINS = {
     "hatchet_engine": "0.120.24",
     "postgres": "17.7",
     "hatchet_sdk": "1.46.0",
 }
 SCHEDULE_ENTRY_WORKFLOW = "autonomy-schedule-entry-v1"
-MAX_RUNS_PER_SCHEDULE = 100
-MAX_TASK_EVENTS = 100
+PAGE_SIZE = 100
+MAX_PAGES_PER_SCHEDULE = 10
+MAX_TOTAL_RUNS_PER_SCHEDULE = PAGE_SIZE * MAX_PAGES_PER_SCHEDULE
+MAX_TASK_EVENT_PAGES = 10
 VALID_MISFIRE_CLASSIFICATIONS = frozenset({"skipped_no_backfill", "engine_delayed_fire"})
+DISABLED_TRIGGER_STATES = frozenset({"deleted_404", "disabled"})
 FORBIDDEN_PAYLOAD_KEYS = frozenset(
     {
         "prompt",
@@ -133,6 +143,53 @@ def _status_str(value: Any) -> str:
     return str(raw) if raw is not None else "UNKNOWN"
 
 
+def _http_status_from_exception(exc: BaseException) -> int | None:
+    status = getattr(exc, "status", None)
+    if type(status) is int:
+        return status
+    response = getattr(exc, "response", None)
+    code = getattr(response, "status_code", None)
+    if type(code) is int:
+        return code
+    return None
+
+
+def _is_definite_404(exc: BaseException) -> bool:
+    if _http_status_from_exception(exc) == 404:
+        return True
+    try:
+        from hatchet_sdk.clients.rest.exceptions import NotFoundException
+
+        if isinstance(exc, NotFoundException):
+            return True
+    except ImportError:
+        pass
+    return False
+
+
+def _validate_isolated_unit_name(unit_name: str) -> str:
+    unit = unit_name.strip()
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._@-]{2,80}", unit):
+        raise ValueError("isolated_engine_unit must be a strict systemd/container unit name")
+    lowered = unit.lower().removesuffix(".service")
+    if lowered in FORBIDDEN_ISOLATED_TARGETS or not any(
+        marker in lowered for marker in ("isolated", "pilot", "q4", "hatchet")
+    ):
+        raise ValueError(
+            "restart procedure is restricted to a dedicated isolated pilot engine unit"
+        )
+    return unit
+
+
+def _validate_container_name(name: str, label: str) -> str:
+    cleaned = name.strip()
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{1,80}", cleaned):
+        raise ValueError(f"{label} must be a strict container name")
+    if cleaned.lower() in FORBIDDEN_ISOLATED_TARGETS:
+        raise ValueError(f"{label} must target an isolated pilot container, not a protected service")
+    return cleaned
+
+
 def _validate_hatchet_tenant_jwt(token: str, expected_tenant_id: str) -> None:
     try:
         parts = token.split(".")
@@ -192,6 +249,221 @@ def build_authenticated_hatchet_client(environ: dict[str, str] | None = None) ->
     return Hatchet(config=config)
 
 
+def probe_isolated_engine_state(
+    unit_name: str,
+    *,
+    correlation_id: str,
+    engine_container: str | None = None,
+    postgres_container: str | None = None,
+    container_runtime: str = "podman",
+    runner: Callable[..., Any] = subprocess.run,
+    now_utc: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+) -> dict[str, Any]:
+    """Fixed read-only trusted operator probe for isolated pilot unit identity and observed versions.
+
+    Uses fixed argument vectors only (never ``shell=True``, never model-supplied commands).
+    Intended to be executed by the root operator outside any attempt sandbox before and after
+    restarting the isolated pilot engine.
+    """
+    unit = _validate_isolated_unit_name(unit_name)
+    if not isinstance(correlation_id, str) or not correlation_id.strip():
+        raise ValueError("correlation_id must be a non-empty string")
+    if container_runtime not in {"podman", "docker"}:
+        raise ValueError("container_runtime must be podman or docker")
+
+    systemctl_cmd = [
+        "systemctl",
+        "show",
+        unit,
+        "--property=Id,ActiveState,SubState,MainPID,InvocationID,ActiveEnterTimestamp",
+        "--no-pager",
+    ]
+    proc = runner(
+        systemctl_cmd,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        shell=False,
+    )
+    props: dict[str, str] = {}
+    for line in (proc.stdout or "").splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            props[k.strip()] = v.strip()
+
+    main_pid_raw = props.get("MainPID", "")
+    try:
+        main_pid = int(main_pid_raw)
+    except ValueError as exc:
+        raise RuntimeError(f"systemctl show returned invalid MainPID {main_pid_raw!r}") from exc
+    invocation_id = props.get("InvocationID", "")
+    active_enter_raw = props.get("ActiveEnterTimestamp", "")
+    if not props.get("Id") or not invocation_id or not active_enter_raw:
+        raise RuntimeError("systemctl show omitted required unit identity fields")
+
+    observed_engine_image: str | None = None
+    if engine_container:
+        ec = _validate_container_name(engine_container, "engine_container")
+        ec_proc = runner(
+            [container_runtime, "inspect", "--format", "{{.Config.Image}}", ec],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            shell=False,
+        )
+        observed_engine_image = (ec_proc.stdout or "").strip() or None
+
+    observed_postgres_image: str | None = None
+    if postgres_container:
+        pc = _validate_container_name(postgres_container, "postgres_container")
+        pc_proc = runner(
+            [container_runtime, "inspect", "--format", "{{.Config.Image}}", pc],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            shell=False,
+        )
+        observed_postgres_image = (pc_proc.stdout or "").strip() or None
+
+    observed_sdk = pkg_version("hatchet-sdk")
+    return {
+        "provenance_source": "trusted_operator_probe",
+        "correlation_id": correlation_id,
+        "probed_at": _iso_z(now_utc()),
+        "unit_id": props["Id"],
+        "active_state": props.get("ActiveState", ""),
+        "sub_state": props.get("SubState", ""),
+        "main_pid": main_pid,
+        "invocation_id": invocation_id,
+        "active_enter_timestamp": active_enter_raw,
+        "observed_versions": {
+            "hatchet_engine_image": observed_engine_image,
+            "postgres_image": observed_postgres_image,
+            "hatchet_sdk": observed_sdk,
+        },
+    }
+
+
+def _parse_active_enter(value: Any) -> datetime:
+    if isinstance(value, datetime):
+        return _utc(value, "active_enter_timestamp")
+    if isinstance(value, str):
+        text = value.strip()
+        try:
+            return _utc(text, "active_enter_timestamp")
+        except ValueError:
+            pass
+        # Support systemd UTC timestamp format e.g. "Thu 2026-12-03 10:13:20 UTC"
+        m = re.search(r"(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})\s+UTC$", text)
+        if m:
+            return _utc(f"{m.group(1)}T{m.group(2)}Z", "active_enter_timestamp")
+    raise ValueError("active_enter_timestamp must be a valid UTC timestamp")
+
+
+def build_restart_provenance(
+    before_probe: dict[str, Any],
+    after_probe: dict[str, Any],
+    *,
+    correlation_id: str,
+) -> dict[str, Any]:
+    """Assemble before/after operator unit probes into a restart provenance record."""
+    return {
+        "provenance_source": "trusted_operator_probe",
+        "correlation_id": correlation_id,
+        "before": dict(before_probe),
+        "after": dict(after_probe),
+    }
+
+
+def validate_restart_provenance(
+    provenance: Any,
+    *,
+    engine_stopped_at: datetime,
+    engine_started_at: datetime,
+) -> tuple[bool, str]:
+    """Verify trusted operator before/after probes prove an actual isolated engine restart & pins."""
+    if not isinstance(provenance, dict):
+        return False, "restart_provenance is missing"
+    if provenance.get("provenance_source") != "trusted_operator_probe":
+        return False, "restart_provenance is not from trusted_operator_probe"
+    corr = provenance.get("correlation_id")
+    if not isinstance(corr, str) or not corr.strip():
+        return False, "restart_provenance correlation_id is missing"
+    before = provenance.get("before")
+    after = provenance.get("after")
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return False, "restart_provenance before/after snapshots are required"
+    if (
+        before.get("provenance_source") != "trusted_operator_probe"
+        or after.get("provenance_source") != "trusted_operator_probe"
+        or before.get("correlation_id") != corr
+        or after.get("correlation_id") != corr
+    ):
+        return False, "before/after probe correlation_id or source mismatch"
+
+    unit_before = before.get("unit_id")
+    unit_after = after.get("unit_id")
+    if not isinstance(unit_before, str) or unit_before != unit_after:
+        return False, "before/after unit_id missing or mismatched"
+    try:
+        _validate_isolated_unit_name(unit_before)
+    except ValueError as exc:
+        return False, str(exc)
+
+    inv_before = before.get("invocation_id")
+    inv_after = after.get("invocation_id")
+    if (
+        not isinstance(inv_before, str)
+        or not inv_before.strip()
+        or not isinstance(inv_after, str)
+        or not inv_after.strip()
+        or inv_before == inv_after
+    ):
+        return False, "InvocationID did not change across engine restart"
+
+    pid_before = before.get("main_pid")
+    pid_after = after.get("main_pid")
+    if type(pid_before) is not int or pid_before <= 0 or type(pid_after) is not int or pid_after <= 0:
+        return False, "before/after MainPID must be positive integers"
+    if after.get("active_state") != "active":
+        return False, f"post-restart unit active_state is {after.get('active_state')!r}, not 'active'"
+
+    try:
+        t_before_probe = _utc(before.get("probed_at"), "before.probed_at")
+        t_after_probe = _utc(after.get("probed_at"), "after.probed_at")
+        enter_before = _parse_active_enter(before.get("active_enter_timestamp"))
+        enter_after = _parse_active_enter(after.get("active_enter_timestamp"))
+    except ValueError as exc:
+        return False, str(exc)
+
+    if not (t_before_probe <= engine_stopped_at < engine_started_at <= t_after_probe):
+        return False, "probe timestamps do not bracket engine_stopped_at..engine_started_at"
+    if enter_after <= enter_before or enter_after <= engine_stopped_at:
+        return False, "post-restart ActiveEnterTimestamp does not prove a fresh start after stop"
+    if abs((enter_after - engine_started_at).total_seconds()) > 60:
+        return False, "post-restart ActiveEnterTimestamp disagrees with engine_started_at by >60s"
+
+    # Verify observed versions from actual operator probe (not hardcoded defaults).
+    for label, snap in (("before", before), ("after", after)):
+        obs = snap.get("observed_versions")
+        if not isinstance(obs, dict):
+            return False, f"{label}.observed_versions is missing"
+        eng_img = obs.get("hatchet_engine_image")
+        pg_img = obs.get("postgres_image")
+        sdk_ver = obs.get("hatchet_sdk")
+        if not isinstance(eng_img, str) or EXPECTED_PINS["hatchet_engine"] not in eng_img:
+            return False, f"{label} observed hatchet_engine_image does not match {EXPECTED_PINS['hatchet_engine']}"
+        if not isinstance(pg_img, str) or EXPECTED_PINS["postgres"] not in pg_img:
+            return False, f"{label} observed postgres_image does not match {EXPECTED_PINS['postgres']}"
+        if sdk_ver != EXPECTED_PINS["hatchet_sdk"]:
+            return False, f"{label} observed hatchet_sdk does not match {EXPECTED_PINS['hatchet_sdk']}"
+
+    return True, "ok"
+
+
 def missed_utc_minutes(engine_stopped_at: datetime, engine_started_at: datetime) -> list[str]:
     """Return every UTC minute boundary strictly inside (engine_stopped_at, engine_started_at)."""
     stopped = _utc(engine_stopped_at, "engine_stopped_at")
@@ -207,30 +479,58 @@ def missed_utc_minutes(engine_stopped_at: datetime, engine_started_at: datetime)
     return minutes
 
 
-def _fetch_task_events(hatchet: Any, task_external_id: str, *, limit: int = MAX_TASK_EVENTS) -> list[dict[str, Any]]:
-    """Read actual task events using official TaskApi.v1_task_event_list on SDK 1.46.0."""
+def _has_more_pages(pagination: Any, fetched_count: int, page_size: int) -> bool:
+    if pagination is not None:
+        cur = getattr(pagination, "current_page", None)
+        num = getattr(pagination, "num_pages", None)
+        if type(cur) is int and type(num) is int:
+            return cur < num
+    return fetched_count >= page_size
+
+
+def _fetch_task_events(
+    hatchet: Any,
+    task_external_id: str,
+    *,
+    page_size: int = PAGE_SIZE,
+    max_pages: int = MAX_TASK_EVENT_PAGES,
+) -> list[dict[str, Any]]:
+    """Read all task events using official TaskApi.v1_task_event_list with bounded complete pagination."""
     from hatchet_sdk.clients.rest.api.task_api import TaskApi
 
-    bounded_limit = max(1, min(int(limit), MAX_TASK_EVENTS))
-    with hatchet.runs.client() as api_client:
-        event_list = TaskApi(api_client).v1_task_event_list(
-            task_external_id, offset=0, limit=bounded_limit
-        )
-    rows = getattr(event_list, "rows", None) or []
+    bounded_limit = max(1, min(int(page_size), PAGE_SIZE))
     events: list[dict[str, Any]] = []
-    for ev in rows[:bounded_limit]:
-        ts = getattr(ev, "timestamp", None)
-        events.append(
-            {
-                "task_external_id": task_external_id,
-                "event_id": getattr(ev, "id", None),
-                "event_type": _status_str(getattr(ev, "event_type", None)),
-                "timestamp": _iso_z(ts) if ts is not None else None,
-                "worker_id": getattr(ev, "worker_id", None),
-                "retry_count": getattr(ev, "retry_count", None),
-                "attempt": getattr(ev, "attempt", None),
-            }
-        )
+    offset = 0
+    with hatchet.runs.client() as api_client:
+        api = TaskApi(api_client)
+        for page in range(max_pages):
+            event_list = api.v1_task_event_list(
+                task_external_id, offset=offset, limit=bounded_limit
+            )
+            rows = getattr(event_list, "rows", None) or []
+            for ev in rows:
+                ts = getattr(ev, "timestamp", None)
+                events.append(
+                    {
+                        "task_external_id": task_external_id,
+                        "event_id": getattr(ev, "id", None),
+                        "event_type": _status_str(getattr(ev, "event_type", None)),
+                        "timestamp": _iso_z(ts) if ts is not None else None,
+                        "worker_id": getattr(ev, "worker_id", None),
+                        "retry_count": getattr(ev, "retry_count", None),
+                        "attempt": getattr(ev, "attempt", None),
+                    }
+                )
+            more = _has_more_pages(getattr(event_list, "pagination", None), len(rows), bounded_limit)
+            if not more:
+                return events
+            offset += len(rows)
+            if not rows:
+                return events
+            if page == max_pages - 1:
+                raise RuntimeError(
+                    f"task event pagination cap exceeded for {task_external_id}; refusing truncated events"
+                )
     return events
 
 
@@ -240,84 +540,194 @@ def _read_schedule_runs(
     *,
     since: datetime | None = None,
     until: datetime | None = None,
-    max_runs: int = MAX_RUNS_PER_SCHEDULE,
+    page_size: int = PAGE_SIZE,
+    max_pages: int = MAX_PAGES_PER_SCHEDULE,
     task_event_reader: Any = None,
-) -> list[dict[str, Any]]:
-    """Bounded read of native workflow runs and task events for one schedule_id."""
-    bounded = max(1, min(int(max_runs), MAX_RUNS_PER_SCHEDULE))
-    listing = hatchet.runs.list(
-        since=since,
-        until=until,
-        additional_metadata={"autonomy_schedule_id": schedule_id},
-        limit=bounded,
-        offset=0,
-        include_payloads=True,
-    )
-    summaries = getattr(listing, "rows", None) or []
+) -> tuple[list[dict[str, Any]], bool]:
+    """Complete bounded pagination of native workflow runs and task events for one schedule_id.
+
+    Hitting ``max_pages`` while more pages remain raises ``RuntimeError`` rather than
+    silently truncating fire history.
+    """
+    bounded_limit = max(1, min(int(page_size), PAGE_SIZE))
     reader = task_event_reader or _fetch_task_events
     exported: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
-    for summary in summaries[:bounded]:
-        native_run_id = getattr(summary, "workflow_run_external_id", None) or getattr(
-            getattr(summary, "metadata", None), "id", None
+    offset = 0
+
+    for page in range(max_pages):
+        listing = hatchet.runs.list(
+            since=since,
+            until=until,
+            additional_metadata={"autonomy_schedule_id": schedule_id},
+            limit=bounded_limit,
+            offset=offset,
+            include_payloads=True,
         )
-        if not isinstance(native_run_id, str) or not native_run_id or native_run_id in seen_ids:
-            continue
-        seen_ids.add(native_run_id)
-        details = hatchet.runs.get(native_run_id)
-        run = getattr(details, "run", None)
-        if run is None:
-            raise RuntimeError(f"Hatchet returned no run details for {native_run_id}")
-        run_meta = getattr(run, "metadata", None)
-        fetched_id = getattr(run_meta, "id", None)
-        if fetched_id != native_run_id:
-            raise RuntimeError("Hatchet run metadata ID did not match requested workflow_run_id")
-        unwrapped_input = unwrap_native_input(getattr(run, "input", None))
-        forbidden = _contains_forbidden_keys(unwrapped_input)
-        if forbidden:
-            raise RuntimeError(f"native run input contains non-opaque keys: {forbidden}")
-        additional = getattr(run, "additional_metadata", None)
-        if not isinstance(additional, dict):
-            raise RuntimeError(f"native run {native_run_id} is missing additional_metadata")
-        # Retain only exact opaque schedule metadata keys.
-        filtered_meta = {
-            k: additional[k]
-            for k in (
-                "autonomy_schedule_id",
-                "autonomy_command_id",
-                "hatchet__cron_expression",
-                "hatchet__cron_name",
-                "hatchet__cron_scheduled_at",
+        summaries = getattr(listing, "rows", None) or []
+        for summary in summaries:
+            native_run_id = getattr(summary, "workflow_run_external_id", None) or getattr(
+                getattr(summary, "metadata", None), "id", None
             )
-            if k in additional
-        }
-        tasks = getattr(details, "tasks", None) or []
-        task_events: list[dict[str, Any]] = []
-        workflow_name = getattr(run, "display_name", None)
-        for task in tasks[:10]:
-            ext_id = getattr(task, "task_external_id", None)
-            if not workflow_name:
-                workflow_name = getattr(task, "workflow_name", None)
-            if isinstance(ext_id, str) and ext_id:
-                task_events.extend(reader(hatchet, ext_id))
-        created_at = getattr(run, "created_at", None)
-        started_at = getattr(run, "started_at", None)
-        finished_at = getattr(run, "finished_at", None)
-        exported.append(
-            {
-                "schedule_id": schedule_id,
-                "native_run_id": native_run_id,
-                "workflow_name": workflow_name or SCHEDULE_ENTRY_WORKFLOW,
-                "status": _status_str(getattr(run, "status", None)),
-                "input": unwrapped_input,
-                "additional_metadata": filtered_meta,
-                "created_at": _iso_z(created_at) if created_at is not None else None,
-                "started_at": _iso_z(started_at) if started_at is not None else None,
-                "finished_at": _iso_z(finished_at) if finished_at is not None else None,
-                "task_events": task_events,
+            if not isinstance(native_run_id, str) or not native_run_id or native_run_id in seen_ids:
+                continue
+            seen_ids.add(native_run_id)
+            details = hatchet.runs.get(native_run_id)
+            run = getattr(details, "run", None)
+            if run is None:
+                raise RuntimeError(f"Hatchet returned no run details for {native_run_id}")
+            run_meta = getattr(run, "metadata", None)
+            fetched_id = getattr(run_meta, "id", None)
+            if fetched_id != native_run_id:
+                raise RuntimeError("Hatchet run metadata ID did not match requested workflow_run_id")
+            unwrapped_input = unwrap_native_input(getattr(run, "input", None))
+            forbidden = _contains_forbidden_keys(unwrapped_input)
+            if forbidden:
+                raise RuntimeError(f"native run input contains non-opaque keys: {forbidden}")
+            additional = getattr(run, "additional_metadata", None)
+            if not isinstance(additional, dict):
+                raise RuntimeError(f"native run {native_run_id} is missing additional_metadata")
+            filtered_meta = {
+                k: additional[k]
+                for k in (
+                    "autonomy_schedule_id",
+                    "autonomy_command_id",
+                    "hatchet__cron_expression",
+                    "hatchet__cron_name",
+                    "hatchet__cron_scheduled_at",
+                )
+                if k in additional
             }
+            tasks = getattr(details, "tasks", None) or []
+            task_events: list[dict[str, Any]] = []
+            # Require actual workflow identity from SDK readback — NO fallback to expected name.
+            workflow_name = getattr(run_meta, "workflow_name", None) or getattr(
+                run, "workflow_name", None
+            )
+            for task in tasks[:10]:
+                ext_id = getattr(task, "task_external_id", None)
+                if not workflow_name:
+                    workflow_name = getattr(task, "workflow_name", None)
+                if isinstance(ext_id, str) and ext_id:
+                    task_events.extend(reader(hatchet, ext_id))
+            if not workflow_name:
+                workflow_name = getattr(run, "display_name", None)
+            created_at = getattr(run, "created_at", None)
+            started_at = getattr(run, "started_at", None)
+            finished_at = getattr(run, "finished_at", None)
+            exported.append(
+                {
+                    "schedule_id": schedule_id,
+                    "native_run_id": native_run_id,
+                    "workflow_name": workflow_name,
+                    "status": _status_str(getattr(run, "status", None)),
+                    "input": unwrapped_input,
+                    "additional_metadata": filtered_meta,
+                    "created_at": _iso_z(created_at) if created_at is not None else None,
+                    "started_at": _iso_z(started_at) if started_at is not None else None,
+                    "finished_at": _iso_z(finished_at) if finished_at is not None else None,
+                    "task_events": task_events,
+                }
+            )
+        more = _has_more_pages(getattr(listing, "pagination", None), len(summaries), bounded_limit)
+        if not more:
+            return exported, True
+        if not summaries:
+            return exported, True
+        offset += len(summaries)
+        if page == max_pages - 1:
+            raise RuntimeError(
+                f"native run history pagination cap ({max_pages} pages) exceeded for schedule {schedule_id}; refusing truncated evidence"
+            )
+    return exported, True
+
+
+def inspect_native_trigger_state(hatchet: Any, native_trigger_id: str) -> dict[str, Any]:
+    """Authenticate exact trigger state; ONLY a definite HTTP 404 is treated as deleted.
+
+    Timeout, auth (401/403), 5xx, or other transport errors return ``unknown_error``
+    and NEVER pass as deleted or disabled.
+    """
+    kind, sep, ident = native_trigger_id.partition(":")
+    if not sep or kind not in {"once", "cron"} or not ident.strip():
+        raise ValueError("invalid native_trigger_id")
+    client = hatchet.cron if kind == "cron" else hatchet.scheduled
+    try:
+        ref = client.get(ident)
+    except Exception as exc:
+        if _is_definite_404(exc):
+            return {"state": "deleted_404", "http_status": 404, "error_type": None}
+        return {
+            "state": "unknown_error",
+            "http_status": _http_status_from_exception(exc),
+            "error_type": type(exc).__name__,
+        }
+    if ref is None:
+        return {"state": "unknown_error", "http_status": None, "error_type": "EmptyResponse"}
+    enabled = getattr(ref, "enabled", None)
+    if kind == "cron" and enabled is False:
+        return {"state": "disabled", "http_status": 200, "error_type": None}
+    return {"state": "active", "http_status": 200, "error_type": None}
+
+
+def reconcile_schedule_by_command_id(
+    hatchet: Any,
+    *,
+    kind: str,
+    command_id: str,
+    max_pages: int = MAX_PAGES_PER_SCHEDULE,
+) -> dict[str, Any] | None:
+    """Bounded READ-ONLY operator reconciliation hook by durable request_key/autonomy_command_id.
+
+    Used when every create ACK was lost so the journal can recover the exact committed
+    ``schedule_id`` and ``native_trigger_id`` without blindly recreating schedules.
+    """
+    if kind not in {"once", "cron"}:
+        raise ValueError("kind must be once or cron")
+    if not isinstance(command_id, str) or not command_id.strip():
+        raise ValueError("command_id must be a non-empty string")
+    client = hatchet.cron if kind == "cron" else hatchet.scheduled
+    matches: list[dict[str, Any]] = []
+    offset = 0
+    for page in range(max_pages):
+        listing = client.list(
+            offset=offset,
+            limit=PAGE_SIZE,
+            additional_metadata={"autonomy_command_id": command_id},
         )
-    return exported
+        rows = getattr(listing, "rows", None) or []
+        for row in rows:
+            meta = getattr(row, "additional_metadata", None) or {}
+            if meta.get("autonomy_command_id") != command_id:
+                continue
+            sid = meta.get("autonomy_schedule_id")
+            trig_meta = getattr(row, "metadata", None)
+            trig_id = getattr(trig_meta, "id", None)
+            if isinstance(sid, str) and sid.strip() and isinstance(trig_id, str) and trig_id.strip():
+                matches.append(
+                    {
+                        "schedule_id": sid,
+                        "native_trigger_id": f"{kind}:{trig_id}",
+                        "enabled": getattr(row, "enabled", True),
+                        "next_fire_at": (
+                            _iso_z(row.trigger_at) if getattr(row, "trigger_at", None) is not None else None
+                        ),
+                    }
+                )
+        more = _has_more_pages(getattr(listing, "pagination", None), len(rows), PAGE_SIZE)
+        if not more or not rows:
+            break
+        offset += len(rows)
+        if page == max_pages - 1:
+            raise RuntimeError("read-only trigger reconciliation exceeded pagination cap")
+    if not matches:
+        return None
+    unique_ids = {(m["schedule_id"], m["native_trigger_id"]) for m in matches}
+    if len(unique_ids) > 1:
+        raise RuntimeError(
+            f"read-only reconciliation found conflicting triggers for command_id {command_id}"
+        )
+    return matches[0]
 
 
 def classify_restart_misfire(
@@ -329,7 +739,7 @@ def classify_restart_misfire(
     post_restart_observed_until: datetime,
     dispatch_deadline_seconds: int,
 ) -> dict[str, Any]:
-    """Deterministically classify engine restart/misfire outcome from actual native runs."""
+    """Deterministically classify engine restart/misfire outcome from actual COMPLETED native runs."""
     stopped = _utc(engine_stopped_at, "engine_stopped_at")
     started = _utc(engine_started_at, "engine_started_at")
     obs_until = _utc(post_restart_observed_until, "post_restart_observed_until")
@@ -345,6 +755,8 @@ def classify_restart_misfire(
     downtime_anomalies: list[str] = []
 
     for run in scoped:
+        if run.get("status") != "COMPLETED":
+            continue
         meta = run.get("additional_metadata") or {}
         nominal_raw = meta.get("hatchet__cron_scheduled_at")
         created_raw = run.get("created_at")
@@ -413,42 +825,36 @@ def export_native_evidence(
     disabled_at: datetime,
     dispatch_deadline_seconds: int,
     restart_window: dict[str, Any],
+    restart_provenance: dict[str, Any],
     since: datetime | None = None,
     until: datetime | None = None,
     task_event_reader: Any = None,
-    pins: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Read bounded native Hatchet history and export a digest-bound Q4 evidence object."""
+    """Read complete bounded native Hatchet history and export a digest-bound Q4 evidence object."""
     schedule_ids = [once_schedule_id, cron_schedule_id]
     restart_schedule_id = str(restart_window.get("restart_schedule_id") or cron_schedule_id)
     if restart_schedule_id not in schedule_ids:
         schedule_ids.append(restart_schedule_id)
 
     native_runs: list[dict[str, Any]] = []
+    pagination_complete = True
     for sid in schedule_ids:
-        native_runs.extend(
-            _read_schedule_runs(
-                hatchet, sid, since=since, until=until, task_event_reader=task_event_reader
-            )
+        runs_for_sid, complete = _read_schedule_runs(
+            hatchet, sid, since=since, until=until, task_event_reader=task_event_reader
         )
+        pagination_complete = pagination_complete and complete
+        native_runs.extend(runs_for_sid)
 
-    def _trigger_state(native_trigger_id: str) -> str:
-        kind, sep, ident = native_trigger_id.partition(":")
-        if not sep or kind not in {"once", "cron"}:
-            raise ValueError("invalid native_trigger_id")
-        client = hatchet.cron if kind == "cron" else hatchet.scheduled
-        try:
-            ref = client.get(ident)
-            return "active" if ref is not None else "deleted_or_disabled"
-        except Exception:
-            return "deleted_or_disabled"
-
+    once_trig = inspect_native_trigger_state(hatchet, once_native_trigger_id)
+    cron_trig = inspect_native_trigger_state(hatchet, cron_native_trigger_id)
     schedules: dict[str, dict[str, Any]] = {
         once_schedule_id: {
             "kind": "once",
             "native_trigger_id": once_native_trigger_id,
             "once_at": _iso_z(once_at),
-            "trigger_state": _trigger_state(once_native_trigger_id),
+            "trigger_state": once_trig["state"],
+            "trigger_http_status": once_trig["http_status"],
+            "trigger_error_type": once_trig["error_type"],
         },
         cron_schedule_id: {
             "kind": "cron",
@@ -456,17 +862,24 @@ def export_native_evidence(
             "cron": "* * * * *",
             "timezone": "UTC",
             "disabled_at": _iso_z(disabled_at),
-            "trigger_state": _trigger_state(cron_native_trigger_id),
+            "trigger_state": cron_trig["state"],
+            "trigger_http_status": cron_trig["http_status"],
+            "trigger_error_type": cron_trig["error_type"],
         },
     }
     if restart_schedule_id not in schedules:
         restart_trigger_id = str(restart_window.get("restart_native_trigger_id") or "")
+        if not restart_trigger_id:
+            raise ValueError("restart_window.restart_native_trigger_id is required")
+        r_trig = inspect_native_trigger_state(hatchet, restart_trigger_id)
         schedules[restart_schedule_id] = {
             "kind": "cron",
             "native_trigger_id": restart_trigger_id,
             "cron": "* * * * *",
             "timezone": "UTC",
-            "trigger_state": _trigger_state(restart_trigger_id) if restart_trigger_id else "unknown",
+            "trigger_state": r_trig["state"],
+            "trigger_http_status": r_trig["http_status"],
+            "trigger_error_type": r_trig["error_type"],
         }
 
     restart_misfire = classify_restart_misfire(
@@ -478,15 +891,29 @@ def export_native_evidence(
         dispatch_deadline_seconds=dispatch_deadline_seconds,
     )
 
+    # Derive observed pins from actual operator provenance rather than hardcoded defaults.
+    after_obs = (
+        restart_provenance.get("after", {}).get("observed_versions", {})
+        if isinstance(restart_provenance, dict)
+        else {}
+    )
+    observed_pins = {
+        "hatchet_engine_image": after_obs.get("hatchet_engine_image"),
+        "postgres_image": after_obs.get("postgres_image"),
+        "hatchet_sdk": after_obs.get("hatchet_sdk"),
+    }
+
     evidence: dict[str, Any] = {
         "schema_version": EVIDENCE_SCHEMA_VERSION,
         "source": "native_engine_fire_history",
         "fixture_only": True,
         "captured_at": _iso_z(datetime.now(timezone.utc)),
-        "pins": dict(pins or EXPECTED_PINS),
+        "pagination_complete": pagination_complete,
+        "observed_pins": observed_pins,
         "schedules": schedules,
         "native_runs": native_runs,
         "restart_misfire": restart_misfire,
+        "restart_provenance": restart_provenance,
     }
     evidence["evidence_digest"] = _canonical_digest(evidence)
     return evidence
@@ -501,13 +928,9 @@ def validate_native_evidence(
     once_at: datetime,
     disabled_at: datetime,
     dispatch_deadline_seconds: int,
+    expected_bindings: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Strictly validate genuine native-engine fire history and restart/misfire proof.
-
-    Rejects boolean-only stubs, missing digests, mismatched schedule/metadata
-    bindings, non-opaque payloads, missing task events, post-disable native
-    runs, or inconsistent/unobserved restart/misfire records.
-    """
+    """Strictly validate genuine native-engine fire history, trigger disablement, and operator restart provenance."""
     checks: list[dict[str, Any]] = []
 
     def add(name: str, passed: bool, detail: str) -> None:
@@ -526,14 +949,14 @@ def validate_native_evidence(
     add(
         "native_evidence_schema",
         schema_ok,
-        "ok" if schema_ok else "missing or invalid q4.native_evidence.v1 header",
+        "ok" if schema_ok else f"missing or invalid {EVIDENCE_SCHEMA_VERSION} header",
     )
 
-    pins_ok = native_evidence.get("pins") == EXPECTED_PINS
+    pag_ok = native_evidence.get("pagination_complete") is True
     add(
-        "native_evidence_pins",
-        pins_ok,
-        "ok" if pins_ok else f"expected pins {EXPECTED_PINS}",
+        "native_pagination_complete",
+        pag_ok,
+        "ok" if pag_ok else "native history pagination was incomplete or unverified",
     )
 
     supplied_digest = native_evidence.get("evidence_digest")
@@ -582,10 +1005,47 @@ def validate_native_evidence(
         )
     except ValueError:
         bindings_ok = False
+
+    if bindings_ok and expected_bindings:
+        exp_once_trig = expected_bindings.get("once_native_trigger_id")
+        exp_cron_trig = expected_bindings.get("cron_native_trigger_id")
+        if exp_once_trig and once_sched.get("native_trigger_id") != exp_once_trig:
+            bindings_ok = False
+        if exp_cron_trig and cron_sched.get("native_trigger_id") != exp_cron_trig:
+            bindings_ok = False
+
     add(
         "native_schedule_bindings",
         bindings_ok,
-        "ok" if bindings_ok else "once/cron native trigger bindings are incomplete or mismatched",
+        "ok" if bindings_ok else "once/cron native trigger bindings are incomplete or do not match journal",
+    )
+
+    # Verify BOTH original cron and restart-test cron are actually disabled or deleted (definite 404).
+    rm = native_evidence.get("restart_misfire")
+    restart_sid = rm.get("restart_schedule_id") if isinstance(rm, dict) else None
+    restart_sched = schedules.get(restart_sid) if isinstance(restart_sid, str) else None
+
+    def _trigger_disabled_ok(sched_obj: Any) -> bool:
+        if not isinstance(sched_obj, dict):
+            return False
+        state = sched_obj.get("trigger_state")
+        if state == "deleted_404":
+            return sched_obj.get("trigger_http_status") == 404
+        if state == "disabled":
+            return sched_obj.get("trigger_http_status") == 200
+        return False
+
+    cron_disabled_ok = _trigger_disabled_ok(cron_sched)
+    restart_disabled_ok = _trigger_disabled_ok(restart_sched)
+    add(
+        "native_cron_triggers_disabled",
+        cron_disabled_ok and restart_disabled_ok,
+        "ok"
+        if (cron_disabled_ok and restart_disabled_ok)
+        else (
+            f"cron trigger_state={cron_sched.get('trigger_state') if isinstance(cron_sched, dict) else None}, "
+            f"restart trigger_state={restart_sched.get('trigger_state') if isinstance(restart_sched, dict) else None}"
+        ),
     )
 
     native_runs = native_evidence.get("native_runs")
@@ -598,6 +1058,11 @@ def validate_native_evidence(
     event_errors: list[str] = []
     post_disable_native: list[str] = []
     native_by_schedule_nominal: dict[tuple[str, str], str] = {}
+    once_native_count = 0
+    cron_native_nominals: list[datetime] = []
+
+    exp_once_cmd = (expected_bindings or {}).get("once_command_id")
+    exp_cron_cmd = (expected_bindings or {}).get("cron_command_id")
 
     for idx, run in enumerate(native_runs):
         if not isinstance(run, dict):
@@ -614,6 +1079,15 @@ def validate_native_evidence(
         seen_native_ids.add(nid)
         if sid not in schedules:
             run_errors.append(f"run {idx}: unknown schedule_id {sid}")
+            continue
+        # Actual workflow identity required — no fallback.
+        if run.get("workflow_name") != SCHEDULE_ENTRY_WORKFLOW:
+            run_errors.append(
+                f"run {idx}: workflow_name {run.get('workflow_name')!r} != {SCHEDULE_ENTRY_WORKFLOW!r}"
+            )
+            continue
+        if run.get("status") != "COMPLETED":
+            run_errors.append(f"run {idx}: status {run.get('status')!r} != 'COMPLETED'")
             continue
         try:
             unwrapped = unwrap_native_input(run.get("input"))
@@ -632,6 +1106,13 @@ def validate_native_evidence(
         ):
             run_errors.append(f"run {idx}: autonomy_schedule_id/autonomy_command_id mismatch")
             continue
+        if sid == once_schedule_id and exp_once_cmd and meta.get("autonomy_command_id") != exp_once_cmd:
+            run_errors.append(f"run {idx}: once autonomy_command_id does not match journal")
+            continue
+        if sid == cron_schedule_id and exp_cron_cmd and meta.get("autonomy_command_id") != exp_cron_cmd:
+            run_errors.append(f"run {idx}: cron autonomy_command_id does not match journal")
+            continue
+
         try:
             created = _utc(run.get("created_at"), f"run {idx}.created_at")
         except ValueError as exc:
@@ -642,7 +1123,13 @@ def validate_native_evidence(
         if sched_info.get("kind") == "once":
             if created < utc_once:
                 run_errors.append(f"run {idx}: once native run predates once_at")
-            native_by_schedule_nominal[(sid, _iso_z(utc_once))] = nid
+            key = (sid, _iso_z(utc_once))
+            if key in native_by_schedule_nominal:
+                run_errors.append(f"run {idx}: duplicate native fire for {sid}@{key[1]}")
+            else:
+                native_by_schedule_nominal[key] = nid
+            if sid == once_schedule_id:
+                once_native_count += 1
         elif sched_info.get("kind") == "cron":
             if (
                 meta.get("hatchet__cron_expression") != "* * * * *"
@@ -664,12 +1151,19 @@ def validate_native_evidence(
                 run_errors.append(f"run {idx}: cron native run predates hatchet__cron_scheduled_at")
             if sid == cron_schedule_id and created > utc_disabled:
                 post_disable_native.append(nid)
-            native_by_schedule_nominal[(sid, _iso_z(nominal))] = nid
+            key = (sid, _iso_z(nominal))
+            if key in native_by_schedule_nominal:
+                run_errors.append(f"run {idx}: duplicate native fire for {sid}@{key[1]}")
+            else:
+                native_by_schedule_nominal[key] = nid
+            if sid == cron_schedule_id:
+                cron_native_nominals.append(nominal)
 
         events = run.get("task_events")
         if not isinstance(events, list) or not events:
             event_errors.append(f"run {nid}: missing v1_task_event_list task_events")
         else:
+            has_finished = False
             for ev in events:
                 if (
                     not isinstance(ev, dict)
@@ -685,6 +1179,11 @@ def validate_native_evidence(
                 except ValueError:
                     event_errors.append(f"run {nid}: invalid task_event timestamp")
                     break
+                if ev["event_type"] == "FINISHED":
+                    has_finished = True
+            else:
+                if not has_finished:
+                    event_errors.append(f"run {nid}: task_events lacks a FINISHED completion event")
 
     add(
         "native_runs_metadata_and_inputs",
@@ -702,7 +1201,23 @@ def validate_native_evidence(
         "ok" if not post_disable_native else f"post-disable native runs: {post_disable_native}",
     )
 
-    # Cross-check MCP observer rows against native runs
+    # Exact cardinality parity: 1 once + 2 consecutive distinct cron fires.
+    cron_sorted = sorted(cron_native_nominals)
+    cardinality_ok = (
+        once_native_count == 1
+        and len(cron_sorted) == 2
+        and (cron_sorted[1] - cron_sorted[0] == timedelta(minutes=1))
+    )
+    add(
+        "native_fire_cardinality",
+        cardinality_ok,
+        "ok"
+        if cardinality_ok
+        else f"expected 1 once + 2 consecutive cron fires, observed once={once_native_count}, cron={len(cron_sorted)}",
+    )
+
+    # Cross-check MCP observer rows against native runs (exact 1:1 parity for once+cron).
+    observed_keys: set[tuple[str, str]] = set()
     missing_native_matches: list[str] = []
     for row in rows:
         if not isinstance(row, dict):
@@ -714,42 +1229,44 @@ def validate_native_evidence(
                 norm_nom = _iso_z(_utc(nom))
             except ValueError:
                 continue
+            observed_keys.add((sid, norm_nom))
             if (sid, norm_nom) not in native_by_schedule_nominal:
                 missing_native_matches.append(f"{sid}@{norm_nom}")
+    primary_native_keys = {
+        k for k in native_by_schedule_nominal if k[0] in {once_schedule_id, cron_schedule_id}
+    }
+    extra_native = sorted(
+        f"{sid}@{nom}" for (sid, nom) in (primary_native_keys - observed_keys)
+    )
+    parity_ok = not missing_native_matches and not extra_native
     add(
         "native_matches_observed_occurrences",
-        not missing_native_matches,
+        parity_ok,
         "ok"
-        if not missing_native_matches
-        else f"observed rows missing from native history: {missing_native_matches}",
+        if parity_ok
+        else f"missing_native={missing_native_matches}, unobserved_native={extra_native}",
     )
 
-    # Validate restart/misfire observation against actual native runs
-    rm = native_evidence.get("restart_misfire")
-    if not isinstance(rm, dict):
+    # Validate restart/misfire observation against actual native runs + trusted operator provenance.
+    if not isinstance(rm, dict) or not isinstance(restart_sid, str) or restart_sid not in schedules:
         add("native_restart_misfire_evidence", False, "restart_misfire observation is missing")
-        return {"passed": False, "checks": checks}
-
-    restart_sid = rm.get("restart_schedule_id")
-    if not isinstance(restart_sid, str) or restart_sid not in schedules:
-        add(
-            "native_restart_misfire_evidence",
-            False,
-            "restart_schedule_id is missing or not in schedules",
-        )
+        add("native_restart_provenance", False, "restart_misfire observation is missing")
         return {"passed": False, "checks": checks}
 
     try:
+        stopped_dt = _utc(rm.get("engine_stopped_at"), "engine_stopped_at")
+        started_dt = _utc(rm.get("engine_started_at"), "engine_started_at")
         recomputed = classify_restart_misfire(
             native_runs,
             restart_schedule_id=restart_sid,
-            engine_stopped_at=rm.get("engine_stopped_at"),
-            engine_started_at=rm.get("engine_started_at"),
+            engine_stopped_at=stopped_dt,
+            engine_started_at=started_dt,
             post_restart_observed_until=rm.get("post_restart_observed_until"),
             dispatch_deadline_seconds=dispatch_deadline_seconds,
         )
     except ValueError as exc:
         add("native_restart_misfire_evidence", False, f"invalid restart timestamps: {exc}")
+        add("native_restart_provenance", False, f"invalid restart timestamps: {exc}")
         return {"passed": False, "checks": checks}
 
     rm_matches = (
@@ -772,6 +1289,13 @@ def validate_native_evidence(
         ),
     )
 
+    prov_ok, prov_detail = validate_restart_provenance(
+        native_evidence.get("restart_provenance"),
+        engine_stopped_at=stopped_dt,
+        engine_started_at=started_dt,
+    )
+    add("native_restart_provenance", prov_ok, prov_detail)
+
     return {"passed": all(c["passed"] for c in checks), "checks": checks}
 
 
@@ -783,21 +1307,8 @@ def build_restart_misfire_plan(
     dispatch_deadline_seconds: int = 120,
     missed_minutes_count: int = 2,
 ) -> dict[str, Any]:
-    """Build a reproducible, read-only plan for a NEW isolated pilot engine restart/misfire test.
-
-    Rejects protected production/canary service names and never accepts or
-    executes arbitrary shell commands.
-    """
-    unit = isolated_engine_unit.strip()
-    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._@-]{2,80}", unit):
-        raise ValueError("isolated_engine_unit must be a strict systemd/container unit name")
-    lowered = unit.lower().removesuffix(".service")
-    if lowered in FORBIDDEN_ISOLATED_TARGETS or not any(
-        marker in lowered for marker in ("isolated", "pilot", "q4", "hatchet")
-    ):
-        raise ValueError(
-            "restart procedure is restricted to a dedicated isolated pilot engine unit"
-        )
+    """Build a reproducible, read-only plan for a NEW isolated pilot engine restart/misfire test."""
+    unit = _validate_isolated_unit_name(isolated_engine_unit)
     if type(missed_minutes_count) is not int or not 1 <= missed_minutes_count <= 5:
         raise ValueError("missed_minutes_count must be between 1 and 5")
     if type(dispatch_deadline_seconds) is not int or not 1 <= dispatch_deadline_seconds <= 300:
@@ -814,26 +1325,38 @@ def build_restart_misfire_plan(
         "missed_minutes_count": missed_minutes_count,
         "dispatch_deadline_seconds": dispatch_deadline_seconds,
         "steps": [
-            "1. Confirm at least one pre-restart native cron occurrence has fired for schedule_id and record its native_run_id.",
-            f"2. Stop ONLY the isolated engine unit ({unit}) mid-minute (e.g. :20Z) and record exact UTC engine_stopped_at.",
-            f"3. Keep {unit} stopped across at least {missed_minutes_count} full UTC minute boundaries so missed_nominal_minutes is non-empty.",
-            f"4. Start {unit} mid-minute (e.g. :20Z) and record exact UTC engine_started_at.",
-            f"5. Observe passively through at least one full post-restart UTC minute plus {dispatch_deadline_seconds}s dispatch deadline; record post_restart_observed_until.",
-            "6. Run q4_native_evidence.py --export (read-only Hatchet SDK 1.46.0 + TaskApi.v1_task_event_list) to write the digest-bound evidence JSON.",
-            "7. Pass the exported evidence JSON to q4_mcp_schedule_fixture.py qualify() — never fabricate booleans.",
+            "1. Generate a fresh correlation_id and capture trusted operator BEFORE probe via q4_native_evidence.py --probe-unit (records unit ID, MainPID, InvocationID, ActiveEnterTimestamp, observed engine/PG/SDK versions outside attempt sandbox).",
+            "2. Confirm at least one pre-restart native cron occurrence has fired for schedule_id.",
+            f"3. Stop ONLY the isolated engine unit ({unit}) mid-minute (e.g. :20Z) and record exact UTC engine_stopped_at.",
+            f"4. Keep {unit} stopped across at least {missed_minutes_count} full UTC minute boundaries.",
+            f"5. Start {unit} mid-minute (e.g. :20Z), record exact UTC engine_started_at, and capture trusted operator AFTER probe with the same correlation_id.",
+            f"6. Observe passively through at least one full post-restart UTC minute plus {dispatch_deadline_seconds}s dispatch deadline; disable/delete the restart-test cron trigger and verify 404/disabled.",
+            "7. Run q4_native_evidence.py --export with --before-probe and --after-probe to write the digest-bound evidence JSON.",
+            "8. Pass the exported evidence JSON to q4_mcp_schedule_fixture.py qualify() — never fabricate booleans.",
         ],
     }
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Q4 native Hatchet evidence planner and read-only exporter (dry-run by default)"
+        description="Q4 native Hatchet evidence planner, trusted operator unit probe, and read-only exporter (dry-run by default)"
+    )
+    parser.add_argument(
+        "--probe-unit",
+        action="store_true",
+        help="Run fixed read-only systemctl/container inspect probe for an isolated pilot unit",
     )
     parser.add_argument(
         "--export",
         action="store_true",
-        help="Read-only export from authenticated TLS Hatchet API (requires explicit schedule IDs and restart timestamps)",
+        help="Read-only export from authenticated TLS Hatchet API (requires explicit schedule IDs, restart timestamps, and before/after probe files)",
     )
+    parser.add_argument("--correlation-id", default="")
+    parser.add_argument("--engine-container", default="")
+    parser.add_argument("--postgres-container", default="")
+    parser.add_argument("--container-runtime", choices=("podman", "docker"), default="podman")
+    parser.add_argument("--before-probe", default="")
+    parser.add_argument("--after-probe", default="")
     parser.add_argument("--once-schedule-id", default="")
     parser.add_argument("--cron-schedule-id", default="")
     parser.add_argument("--once-native-trigger-id", default="")
@@ -842,6 +1365,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--disabled-at", default="")
     parser.add_argument("--dispatch-deadline-seconds", type=int, default=120)
     parser.add_argument("--restart-schedule-id", default="")
+    parser.add_argument("--restart-native-trigger-id", default="")
     parser.add_argument("--engine-stopped-at", default="")
     parser.add_argument("--engine-started-at", default="")
     parser.add_argument("--post-restart-observed-until", default="")
@@ -850,6 +1374,33 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", default="")
     args = parser.parse_args(argv)
 
+    def _emit(obj: dict[str, Any]) -> None:
+        if args.output:
+            import importlib.util
+
+            journal_path = Path(__file__).resolve().with_name("q4_journal.py")
+            spec = importlib.util.spec_from_file_location("q4_journal", journal_path)
+            assert spec and spec.loader
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            mod.atomic_write_json(Path(args.output), obj)
+        else:
+            print(json.dumps(obj, sort_keys=True, indent=2))
+
+    if args.probe_unit:
+        if os.environ.get("AUTONOMY_Q4_FIXTURE_ONLY") != "1":
+            raise RuntimeError("trusted unit probe requires AUTONOMY_Q4_FIXTURE_ONLY=1")
+        corr = args.correlation_id.strip() or str(uuid4())
+        probe = probe_isolated_engine_state(
+            args.isolated_engine_unit,
+            correlation_id=corr,
+            engine_container=args.engine_container or None,
+            postgres_container=args.postgres_container or None,
+            container_runtime=args.container_runtime,
+        )
+        _emit(probe)
+        return 0
+
     if not args.export:
         plan = build_restart_misfire_plan(
             isolated_engine_unit=args.isolated_engine_unit,
@@ -857,11 +1408,18 @@ def main(argv: list[str] | None = None) -> int:
             schedule_id=args.cron_schedule_id or "00000000-0000-4000-8000-000000000000",
             dispatch_deadline_seconds=args.dispatch_deadline_seconds,
         )
-        print(json.dumps(plan, sort_keys=True, indent=2))
+        _emit(plan)
         return 0
 
     if os.environ.get("AUTONOMY_Q4_FIXTURE_ONLY") != "1":
         raise RuntimeError("native evidence export requires AUTONOMY_Q4_FIXTURE_ONLY=1")
+    if not args.before_probe or not args.after_probe:
+        raise RuntimeError("--before-probe and --after-probe trusted operator probe files are required")
+    before_probe = json.loads(Path(args.before_probe).read_text(encoding="utf-8"))
+    after_probe = json.loads(Path(args.after_probe).read_text(encoding="utf-8"))
+    corr = args.correlation_id.strip() or str(before_probe.get("correlation_id", ""))
+    provenance = build_restart_provenance(before_probe, after_probe, correlation_id=corr)
+
     hatchet = build_authenticated_hatchet_client()
     evidence = export_native_evidence(
         hatchet,
@@ -874,25 +1432,16 @@ def main(argv: list[str] | None = None) -> int:
         dispatch_deadline_seconds=args.dispatch_deadline_seconds,
         restart_window={
             "restart_schedule_id": args.restart_schedule_id or args.cron_schedule_id,
+            "restart_native_trigger_id": args.restart_native_trigger_id or args.cron_native_trigger_id,
             "engine_stopped_at": _utc(args.engine_stopped_at, "engine_stopped_at"),
             "engine_started_at": _utc(args.engine_started_at, "engine_started_at"),
             "post_restart_observed_until": _utc(
                 args.post_restart_observed_until, "post_restart_observed_until"
             ),
         },
+        restart_provenance=provenance,
     )
-    text = json.dumps(evidence, sort_keys=True, indent=2) + "\n"
-    if args.output:
-        import importlib.util
-
-        journal_path = Path(__file__).resolve().with_name("q4_journal.py")
-        spec = importlib.util.spec_from_file_location("q4_journal", journal_path)
-        assert spec and spec.loader
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        mod.atomic_write_json(Path(args.output), evidence)
-    else:
-        print(text, end="")
+    _emit(evidence)
     return 0
 
 
