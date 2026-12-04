@@ -1213,7 +1213,8 @@ def test_default_reconciler_maps_exact_request_to_core_command_id_then_verifies_
 def test_raw_payload_canonical_task_defaults_and_tamper_checks():
     # Load the approved TaskInput model from the sibling task-system source without
     # making the portable runtime harness depend on that checkout at runtime.
-    task_model_path = Path(__file__).resolve().parents[2] / "task-system" / "io_models.py"
+    task_model_path = Path(os.environ.get("AUTONOMY_TASK_MODELS",
+        str(Path(__file__).resolve().parents[2] / "task-system" / "io_models.py")))
     spec = importlib.util.spec_from_file_location("q4_test_io_models", task_model_path)
     assert spec and spec.loader
     models = importlib.util.module_from_spec(spec)
