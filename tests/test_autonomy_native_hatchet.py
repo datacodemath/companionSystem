@@ -323,3 +323,30 @@ def test_build_schedule_entry_worker_real_sdk_146_construction():
     assert worker.slot_config.get("durable") == 0
     assert proto.tasks[0].action == f"{SCHEDULE_ENTRY_WORKFLOW}:admit-scheduled-occurrence"
 
+
+def test_schedule_entry_handles_olap_zero_time_but_rejects_predated_fire():
+    schedule = str(uuid4())
+    native_run = "native-olap-run"
+    additional = {"autonomy_schedule_id": schedule, "autonomy_command_id": "create-command"}
+    fired_at = "2030-01-02T03:04:05Z"
+    zero_time = datetime(1, 1, 1, tzinfo=timezone.utc)
+    meta_created = datetime(2030, 1, 2, 3, 4, 5, 12000, tzinfo=timezone.utc)
+    run = SimpleNamespace(
+        metadata=SimpleNamespace(id=native_run, created_at=meta_created),
+        input={"input": {"schedule_id": schedule}, "parents": {}, "triggers": {"filter_payload": None}},
+        additional_metadata=additional,
+        created_at=zero_time,
+    )
+    runs = SimpleNamespace(get=lambda rid: SimpleNamespace(run=run))
+    context = SimpleNamespace(workflow_run_id=native_run, additional_metadata=additional)
+    service = SimpleNamespace(schedule_fire_binding=lambda sid: {
+        "native_trigger_id": "once:engine-trigger", "next_fire_at": fired_at,
+        "when_spec": {"at": fired_at}, "enabled": True})
+    # Go zero time on run.created_at falls back to run.metadata.created_at
+    occurrence = inspect_schedule_fire(ScheduleEntryInput(schedule_id=schedule), context, runs, service)
+    assert occurrence.isoformat() == "2030-01-02T03:04:05+00:00"
+    # Genuine pre-dated timestamp still fails closed immediately
+    run.created_at = datetime(2030, 1, 2, 3, 4, 4, 999000, tzinfo=timezone.utc)
+    with pytest.raises(GatewayError, match="predates its confirmed engine fire"):
+        inspect_schedule_fire(ScheduleEntryInput(schedule_id=schedule), context, runs, service)
+

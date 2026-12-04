@@ -116,14 +116,35 @@ def inspect_schedule_fire(value: ScheduleEntryInput, context: Any, runs: Any,
     else:
         raise GatewayError("forbidden", "native fire does not match the confirmed schedule binding")
 
-    created_at = getattr(run, "created_at", None)
-    if created_at is None:
+    def _parse_created(candidate: Any) -> datetime | None:
+        if candidate is None:
+            return None
+        if isinstance(candidate, datetime):
+            parsed = candidate.astimezone(timezone.utc) if candidate.tzinfo else None
+        else:
+            parsed = _utc_timestamp(candidate, "native run creation timestamp is invalid")
+        # Hatchet Lite's async OLAP projection can transiently emit Go's zero
+        # time (0001-01-01T00:00:00Z) in the first milliseconds of a run.
+        if parsed is not None and parsed.year <= 1:
+            return None
+        return parsed
+
+    created = _parse_created(getattr(run, "created_at", None)) or _parse_created(getattr(run_meta, "created_at", None))
+    if created is None:
+        import time as _time
+        for _ in range(5):
+            _time.sleep(0.2)
+            refreshed = runs.get(run_id)
+            r_run = getattr(refreshed, "run", None)
+            r_meta = getattr(r_run, "metadata", None) if r_run is not None else None
+            if r_run is None or getattr(r_meta, "id", None) != run_id:
+                continue
+            created = _parse_created(getattr(r_run, "created_at", None)) or _parse_created(getattr(r_meta, "created_at", None))
+            if created is not None:
+                break
+    if created is None:
         raise GatewayError("forbidden", "native run creation proof is missing")
-    if isinstance(created_at, datetime):
-        created = created_at.astimezone(timezone.utc) if created_at.tzinfo else None
-    else:
-        created = _utc_timestamp(created_at, "native run creation timestamp is invalid")
-    if created is None or created < occurrence:
+    if created < occurrence:
         raise GatewayError("forbidden", "native run predates its confirmed engine fire")
     return occurrence
 
