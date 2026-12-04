@@ -543,9 +543,11 @@ def _fetch_task_events(
             more = _has_more_pages(getattr(event_list, "pagination", None), len(rows), bounded_limit)
             if not more:
                 return events
-            offset += len(rows)
             if not rows:
-                return events
+                raise RuntimeError(
+                    f"task event pagination reported more pages but returned an empty page for {task_external_id}"
+                )
+            offset += len(rows)
             if page == max_pages - 1:
                 raise RuntimeError(
                     f"task event pagination cap exceeded for {task_external_id}; refusing truncated events"
@@ -588,8 +590,10 @@ def _read_schedule_runs(
             native_run_id = getattr(summary, "workflow_run_external_id", None) or getattr(
                 getattr(summary, "metadata", None), "id", None
             )
-            if not isinstance(native_run_id, str) or not native_run_id or native_run_id in seen_ids:
-                continue
+            if not isinstance(native_run_id, str) or not native_run_id:
+                raise RuntimeError(f"Hatchet listing returned a run without native_run_id for schedule {schedule_id}")
+            if native_run_id in seen_ids:
+                raise RuntimeError(f"Hatchet listing returned duplicate native_run_id {native_run_id} for schedule {schedule_id}")
             seen_ids.add(native_run_id)
             details = hatchet.runs.get(native_run_id)
             run = getattr(details, "run", None)
@@ -623,12 +627,22 @@ def _read_schedule_runs(
             workflow_name = getattr(run_meta, "workflow_name", None) or getattr(
                 run, "workflow_name", None
             )
-            for task in tasks[:10]:
+            if len(tasks) > 10:
+                raise RuntimeError(
+                    f"native run {native_run_id} has {len(tasks)} tasks (> 10); refusing truncated task inventory"
+                )
+            for task in tasks:
                 ext_id = getattr(task, "task_external_id", None)
                 if not workflow_name:
                     workflow_name = getattr(task, "workflow_name", None)
                 if isinstance(ext_id, str) and ext_id:
                     task_events.extend(reader(hatchet, ext_id))
+            if not workflow_name:
+                wf_id = getattr(run, "workflow_id", None)
+                workflows_api = getattr(hatchet, "workflows", None)
+                if isinstance(wf_id, str) and wf_id and workflows_api is not None and hasattr(workflows_api, "get"):
+                    wf_obj = workflows_api.get(wf_id)
+                    workflow_name = getattr(wf_obj, "name", None)
             if not workflow_name:
                 workflow_name = getattr(run, "display_name", None)
             created_at = getattr(run, "created_at", None)
@@ -652,7 +666,9 @@ def _read_schedule_runs(
         if not more:
             return exported, True
         if not summaries:
-            return exported, True
+            raise RuntimeError(
+                f"native run listing reported more pages but returned an empty page for schedule {schedule_id}"
+            )
         offset += len(summaries)
         if page == max_pages - 1:
             raise RuntimeError(
