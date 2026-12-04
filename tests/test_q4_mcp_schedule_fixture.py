@@ -1266,7 +1266,9 @@ def test_default_reconciler_maps_exact_request_to_core_command_id_then_verifies_
     verified = reconcile("cron", "q4-cron-client-key", lookup_context)
     assert verified["command_id"] == expected_command_id
     assert verified["schedule_id"] == sid
-    assert queried[0]["additional_metadata"] == {"autonomy_command_id": expected_command_id}
+    # Hatchet Lite 0.120.24 rejects colon-containing metadata filter values (key:value only),
+    # so reconcile queries by colon-free autonomy_schedule_id and verifies autonomy_command_id client-side.
+    assert queried[0]["additional_metadata"] == {"autonomy_schedule_id": sid}
     assert expected_command_id != lookup_context["request_key"]
 
 

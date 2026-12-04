@@ -724,11 +724,18 @@ def reconcile_schedule_by_command_id(
     client = hatchet.cron if kind == "cron" else hatchet.scheduled
     matches: list[dict[str, Any]] = []
     offset = 0
+    list_kwargs: dict[str, Any] = {}
+    if command_id.startswith("autonomy-schedule:"):
+        sid_candidate = command_id.split(":", 1)[1]
+        if sid_candidate and ":" not in sid_candidate:
+            list_kwargs["additional_metadata"] = {"autonomy_schedule_id": sid_candidate}
+    elif ":" not in command_id:
+        list_kwargs["additional_metadata"] = {"autonomy_command_id": command_id}
     for page in range(max_pages):
         listing = client.list(
             offset=offset,
             limit=PAGE_SIZE,
-            additional_metadata={"autonomy_command_id": command_id},
+            **list_kwargs,
         )
         rows = getattr(listing, "rows", None) or []
         for row in rows:
