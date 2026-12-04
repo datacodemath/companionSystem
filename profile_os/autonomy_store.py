@@ -772,12 +772,16 @@ class PostgresAutonomyService:
         context=self.broker_context(principal_id,session_id,broker_run_id,broker_turn_id,capability_id)
         if result and not digest: raise GatewayError("invalid_input","broker result reads require an exact receipt or artifact digest")
         with self.connect() as conn:
-            allowed="target.run_id=%s" if run_id==context["run_id"] else "(EXISTS (SELECT 1 FROM autonomy_turn_children j WHERE j.parent_run_id=%s AND j.child_run_id=target.run_id) OR EXISTS (SELECT 1 FROM autonomy_dependencies d WHERE d.consumer_run_id=%s AND d.producer_run_id=target.run_id))"
-            params=[run_id]
-            if run_id!=context["run_id"]: params.extend([context["run_id"],context["run_id"]])
-            params.extend([context["root_run_id"],context["project_id"]])
+            if run_id==context["run_id"]:
+                allowed="target.run_id=%s AND target.root_run_id=%s"
+                params=[run_id,context["root_run_id"],context["project_id"]]
+            else:
+                allowed="""((target.root_run_id=%s AND EXISTS (SELECT 1 FROM autonomy_turn_children j WHERE j.parent_run_id=%s AND j.child_run_id=target.run_id))
+                    OR (target.state='succeeded' AND EXISTS (SELECT 1 FROM autonomy_dependencies d WHERE d.consumer_run_id=%s AND d.producer_run_id=target.run_id)))"""
+                params=[context["root_run_id"],context["run_id"],context["run_id"],run_id,context["project_id"]]
             sql=f"""SELECT 1 FROM autonomy_runs target WHERE {allowed}
-              AND target.root_run_id=%s AND target.project_id=%s"""
+              AND target.run_id=%s AND target.project_id=%s""" if run_id!=context["run_id"] else f"""SELECT 1 FROM autonomy_runs target WHERE {allowed}
+              AND target.project_id=%s"""
             if result:
                 sql+=""" AND (EXISTS (SELECT 1 FROM autonomy_turn_result_refs ref
                     WHERE ref.run_id=%s AND ref.turn=%s AND ref.producer_run_id=target.run_id AND ref.digest=%s)
@@ -1084,15 +1088,16 @@ class PostgresAutonomyService:
                     JOIN autonomy_turns turn ON turn.run_id=r.run_id AND (turn.receipt_ref=%s OR EXISTS (
                         SELECT 1 FROM autonomy_child_handoffs h WHERE h.child_run_id=%s
                           AND h.parent_run_id=r.run_id AND h.digest=%s AND h.parent_turn=turn.turn))
-                    WHERE r.run_id=%s AND r.project_id=%s AND r.root_run_id=%s
-                      AND (EXISTS (SELECT 1 FROM autonomy_turn_children j WHERE j.parent_run_id=%s AND j.child_run_id=r.run_id)
-                           OR EXISTS (SELECT 1 FROM autonomy_dependencies d
-                           WHERE d.consumer_run_id=%s AND d.producer_run_id=r.run_id)
-                           OR EXISTS (SELECT 1 FROM autonomy_child_handoffs h WHERE h.child_run_id=%s
-                           AND h.parent_run_id=r.run_id AND h.digest=%s))
+                    WHERE r.run_id=%s AND r.project_id=%s
+                      AND ((r.root_run_id=%s AND (
+                            EXISTS (SELECT 1 FROM autonomy_turn_children j WHERE j.parent_run_id=%s AND j.child_run_id=r.run_id)
+                            OR EXISTS (SELECT 1 FROM autonomy_child_handoffs h WHERE h.child_run_id=%s
+                            AND h.parent_run_id=r.run_id AND h.digest=%s)))
+                           OR (r.state='succeeded' AND EXISTS (SELECT 1 FROM autonomy_dependencies d
+                           WHERE d.consumer_run_id=%s AND d.producer_run_id=r.run_id AND d.result_hash=%s)))
                     ORDER BY turn.turn DESC LIMIT 1""",
                     (value.run_id,digest,digest,value.run_id,digest,producer,value.project_id,value.root_run_id,
-                     value.run_id,value.run_id,value.run_id,digest)).fetchone()
+                     value.run_id,value.run_id,digest,value.run_id,digest)).fetchone()
                 if not row: raise GatewayError("forbidden","result reference is not a joined child or declared dependency")
                 result=self._row_dict(row); output=result["task_output"]
                 if isinstance(output,str): output=json.loads(output)
@@ -1478,7 +1483,20 @@ class PostgresAutonomyService:
                 child_task_id=r["task_id"] if isinstance(r,dict) else r[1]
                 handoffs=conn.execute("SELECT digest FROM autonomy_child_handoffs WHERE parent_run_id=%s AND parent_turn=%s AND child_run_id=%s ORDER BY digest",
                     (value.run_id,value.turn,child_id)).fetchall()
-                refs=[{"run_id":str(value.run_id),"digest":h["digest"] if isinstance(h,dict) else h[0]} for h in handoffs]
+                deps=conn.execute("SELECT producer_run_id,result_hash FROM autonomy_dependencies WHERE consumer_run_id=%s ORDER BY producer_run_id,result_hash",
+                    (child_id,)).fetchall()
+                refs=[]; seen_refs=set()
+                for h in handoffs:
+                    d=h["digest"] if isinstance(h,dict) else h[0]
+                    key=(str(value.run_id),d)
+                    if key not in seen_refs:
+                        seen_refs.add(key); refs.append({"run_id":key[0],"digest":key[1]})
+                for dep in deps:
+                    p_id=str(dep["producer_run_id"] if isinstance(dep,dict) else dep[0])
+                    d=dep["result_hash"] if isinstance(dep,dict) else dep[1]
+                    key=(p_id,d)
+                    if key not in seen_refs:
+                        seen_refs.add(key); refs.append({"run_id":key[0],"digest":key[1]})
                 children.append({"intent_id":child_id,"run_id":child_id,"task_id":child_task_id,"result_refs":refs})
             for child in children:
                 conn.execute("INSERT INTO autonomy_turn_children(parent_run_id,turn,child_run_id,intent_id,task_id) VALUES(%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",

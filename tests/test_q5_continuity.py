@@ -19,9 +19,17 @@ DRIVER_SPEC.loader.exec_module(q5_driver)
 def test_q5_driver_journal_detects_tampering_and_builds_fixed_scope(tmp_path):
     import json
     path = tmp_path / "q5-journal.json"
-    journal = q5_driver.Journal(path)
+    scope = {"project_id": "p", "requested_route": {"model": "m", "reasoning_effort": "medium"}}
+    journal = q5_driver.Journal(path, scope)
     journal.append("admission_intent", {"request_key": "fixed-key", "provider_kind": "fixture"})
-    assert q5_driver.Journal(path).rows[0]["data"]["provider_kind"] == "fixture"
+    with pytest.raises(RuntimeError, match="active writer"):
+        q5_driver.Journal(path, scope)
+    journal.close()
+    loaded = q5_driver.Journal(path, scope)
+    assert loaded.rows[1]["data"]["provider_kind"] == "fixture"
+    loaded.close()
+    with pytest.raises(RuntimeError, match="scope differs"):
+        q5_driver.Journal(path, {**scope, "project_id": "foreign"})
     packet = json.loads(path.read_text())
     packet["events"][0]["data"]["request_key"] = "tampered"
     path.write_text(json.dumps(packet))
@@ -34,6 +42,7 @@ def test_q5_driver_journal_detects_tampering_and_builds_fixed_scope(tmp_path):
 
 
 def test_q5_driver_fences_duplicate_unknown_and_missing_restart_restore_evidence(tmp_path):
+    import json
     journal = q5_driver.Journal(tmp_path / "journal.json")
     with pytest.raises(RuntimeError, match="requires recorded gateway and worker restart evidence"):
         q5_driver.read_restart_evidence(tmp_path / "missing.json")
@@ -43,11 +52,18 @@ def test_q5_driver_fences_duplicate_unknown_and_missing_restart_restore_evidence
     with pytest.raises(RuntimeError, match="uncertain disposition"):
         q5_driver.require_fresh(journal, "root1")
     restart = tmp_path / "restart.json"
-    restart.write_text('{"gateway_stopped":true,"worker_stopped":true,"gateway_restarted":true,"worker_restarted":true}')
+    observation = "a" * 64
+    restart.write_text(json.dumps({key: {"unit": key + ".service", "before_pid": 10,
+        "after_pid": 11, "stopped_at": "2026-12-04T10:00:00Z", "started_at": "2026-12-04T10:01:00Z",
+        "manager_observation_sha256": observation, "health_probe_sha256": observation}
+        for key in ("gateway", "worker")}))
     assert q5_driver.read_restart_evidence(restart)
     restore = tmp_path / "restore.json"
-    restore.write_text('{"isolated_restore_verified":true,"live_final_digest":"' + "a" * 64 + '","restored_final_digest":"' + "b" * 64 + '"}')
-    with pytest.raises(RuntimeError, match="absent, unequal, or unverified"):
+    restore.write_text(json.dumps({"database": "autonomy", "restore_database": "autonomy_restore_abcdefgh",
+        "archive_sha256": "a" * 64, "backup_manifest_sha256": "b" * 64,
+        "restore_readback_sha256": "c" * 64, "live_final_digest": "d" * 64,
+        "restored_final_digest": "e" * 64}))
+    with pytest.raises(RuntimeError, match="matching final digests"):
         q5_driver.read_restore_evidence(restore)
 
 
@@ -101,6 +117,12 @@ def test_q5_real_postgres_checkpoint_cas_restart_readback_scope_and_replay(monke
                     row = conn.execute("SELECT project_id,task_id FROM autonomy_runs WHERE run_id=%s", (logical_run_id,)).fetchone()
                 return {"run_id": logical_run_id, "root_run_id": logical_run_id,
                         "project_id": row["project_id"], "task_id": row["task_id"]}
+            def verify_child_native_identity(self, *, logical_run_id, native_run_id, native_parent_run_id):
+                with connect() as conn:
+                    row = conn.execute("SELECT project_id,task_id,root_run_id,parent_run_id FROM autonomy_runs WHERE run_id=%s", (logical_run_id,)).fetchone()
+                return {"run_id": logical_run_id, "root_run_id": str(row["root_run_id"]),
+                        "parent_run_id": str(row["parent_run_id"]), "project_id": row["project_id"],
+                        "task_id": row["task_id"]}
 
         service = PostgresAutonomyService(connect, canonical_task_model=TaskInput,
             canonical_output_model=TaskOutput, fixture_receipts_allowed=False,
@@ -114,7 +136,7 @@ def test_q5_real_postgres_checkpoint_cas_restart_readback_scope_and_replay(monke
         service.grant_project("operator", project, ["submit", "read", "checkpoint"], ["limo"])
         service.grant_project("observer", project, ["read"], ["limo"])
         service.grant_project("architect", project, ["submit", "read", "checkpoint"], ["limo"])
-        service.grant_project("fixture-worker", project, ["spawn"], ["limo"])
+        service.grant_project("fixture-worker", project, ["spawn", "read", "checkpoint"], ["limo"])
         gateway = AutonomyMCPGateway(service=service, task_input_model=TaskInput,
             turn_capability=lambda *_: None)
 
@@ -122,6 +144,7 @@ def test_q5_real_postgres_checkpoint_cas_restart_readback_scope_and_replay(monke
             gateway.call("outsider", "get_project", {"project_id": project})
 
         seed = _task(TaskInput)
+        seed.context = ["q5_seed_expected_version:1"]
         admission_args = {"project_id": project, "persona": "limo", "task": seed.model_dump(mode="json"),
             "request_key": "q5-root1-replay", "expected_version": 1}
         root1 = gateway.call("operator", "submit_task", admission_args)
@@ -141,6 +164,17 @@ def test_q5_real_postgres_checkpoint_cas_restart_readback_scope_and_replay(monke
         import hashlib
         import json
         import subprocess
+        broker_gateway = AutonomyMCPGateway(service=service, task_input_model=TaskInput,
+            turn_capability=service.active_turn_capability, broker_only=True)
+
+        def in_process_broker(context, name, arguments):
+            capability = service.authenticate_turn_token(context.prepared.broker_token)
+            assert capability and capability["run_id"]
+            return broker_gateway.call("fixture-worker", name, arguments,
+                caller_session_id=capability["session_id"], caller_run_id=capability["run_id"],
+                caller_turn_id=capability["turn"], caller_capability_id=capability["capability_id"])
+
+        monkeypatch.setattr(q5_fixture_factory, "_broker_call", in_process_broker)
         task_admitted = seed
         deadline = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
         value = TurnInput(project_id=project, task_id=task_admitted.task_id, run_id=root1["run_id"],
@@ -170,7 +204,27 @@ def test_q5_real_postgres_checkpoint_cas_restart_readback_scope_and_replay(monke
         try:
             local = runner(value, task_admitted, "limo", worker_context)
             assert local.output.status.value == "done"
+            assert service.get_project("observer", project)["version"] == 1
+            with connect() as conn:
+                candidate = conn.execute("SELECT status,receipt_ref,expected_version,checkpoint FROM autonomy_checkpoint_candidates WHERE run_id=%s AND turn=0 AND attempt_id=%s", (root1["run_id"], attempt_id)).fetchone()
+            assert candidate["status"] == "staged" and candidate["receipt_ref"] is None
+            assert candidate["expected_version"] == 1
+            assert candidate["checkpoint"]["receipt_hash"] == local.receipt_ref
+            with pytest.raises(GatewayError, match="verified terminal receipt"):
+                service.commit_turn(value, task_admitted, local.output, "f" * 64)
+            assert service.get_project("observer", project)["version"] == 1
+            with connect() as conn:
+                still_staged = conn.execute("SELECT status,receipt_ref FROM autonomy_checkpoint_candidates WHERE run_id=%s AND turn=0 AND attempt_id=%s", (root1["run_id"], attempt_id)).fetchone()
+            assert still_staged["status"] == "staged" and still_staged["receipt_ref"] is None
             service.commit_turn(value, task_admitted, local.output, local.receipt_ref)
+            published = service.get_project("observer", project)
+            assert published["version"] == 2
+            assert published["checkpoint"]["seed_run_id"] == root1["run_id"]
+            assert published["checkpoint"]["receipt_hash"] == local.receipt_ref
+            with connect() as conn:
+                candidate = conn.execute("SELECT status,receipt_ref,published_version FROM autonomy_checkpoint_candidates WHERE run_id=%s AND turn=0 AND attempt_id=%s", (root1["run_id"], attempt_id)).fetchone()
+            assert candidate["status"] == "published"
+            assert candidate["receipt_ref"] == local.receipt_ref and candidate["published_version"] == 2
             runner.publish_terminal(value, local, worker_context)
         finally:
             os.close(read_fd)
@@ -182,18 +236,16 @@ def test_q5_real_postgres_checkpoint_cas_restart_readback_scope_and_replay(monke
         receipt_artifact = gateway.call("observer", "get_result", {"run_id": root1["run_id"], "digest": receipt_hash})
         assert hashlib.sha256(base64.b64decode(receipt_artifact["body_b64"], validate=True)).hexdigest() == receipt_hash
 
-        saved = gateway.call("operator", "checkpoint_project", {"project_id": project,
-            "expected_version": 1, "checkpoint": {"prior_run_id": root1["run_id"],
-                "prior_receipt_hash": receipt_hash, "source_version": 1},
-            "open_questions": ["Which bounded next step best resolves the outstanding question?"],
-            "next_action": "submit independent architect root", "state": "active",
-            "artifact_refs": [], "request_key": "q5-seed-checkpoint"})
-        assert saved["version"] == 2
         persisted = gateway.call("observer", "get_project", {"project_id": project, "version": 2})
-        assert persisted["checkpoint"]["prior_run_id"] == root1["run_id"]
-        assert persisted["checkpoint"]["prior_receipt_hash"] == receipt_hash
+        assert persisted["checkpoint"]["seed_run_id"] == root1["run_id"]
+        assert persisted["checkpoint"]["receipt_hash"] == receipt_hash
 
         architect = _task(TaskInput, "Q5 architect continuation; assess checkpoint and delegate one bounded child")
+        architect.context = [
+            f"q5_prior_run:{root1['run_id']}",
+            f"q5_prior_receipt:{receipt_hash}",
+            "q5_prior_version:2",
+        ]
         root2 = gateway.call("architect", "submit_task", {"project_id": project, "persona": "limo",
             "task": architect.model_dump(mode="json"), "request_key": "q5-root2-independent",
             "expected_version": 2})
@@ -201,6 +253,98 @@ def test_q5_real_postgres_checkpoint_cas_restart_readback_scope_and_replay(monke
         status2 = gateway.call("observer", "get_run_status", {"run_id": root2["run_id"]})
         assert status2["parent_run_id"] is None and status2["project_id"] == project
         assert status2["project_version_read"] == 2
+
+        # Exercise the REAL architect broker/service path (Limo/workbench):
+        # 1. Verify Trace-only revision stage remains forbidden for Limo/workbench.
+        # 2. Execute root2 turn 0 -> spawn_subtask(depends_on=[root1]) -> commit_turn delivers result_refs.
+        # 3. Execute delegated child -> load_turn_context -> real broker get_result(root1, receipt_hash).
+        # 4. Verify undeclared root3 without depends_on=[root1] is forbidden from reading root1.
+        service.bind_root_native(root2["run_id"], "q5-native-" + root2["run_id"])
+        from autonomy_hatchet import ResultRef
+        read_fd2, write_fd2 = os.pipe()
+        os.set_inheritable(read_fd2, True)
+        monkeypatch.setattr(q5_fixture_factory.stop_control, "execution_lock_fds", lambda: (read_fd2,))
+        try:
+            r2_val = TurnInput(project_id=project, task_id=architect.task_id, run_id=root2["run_id"],
+                root_run_id=root2["run_id"], deadline_at=deadline, depth=0, turn=0, result_refs=[])
+            r2_att = str(uuid4())
+            r2_trusted = TrustedTurnContext(task=architect, profile_id="limo", profile_mode="workbench",
+                hydration_mode="workbench", canonical_task_hydration_mode="workbench",
+                authorized_packet={"scope": "q5_fixture"}, attempt_id=r2_att, attempt_no=1,
+                native_activity_id="act-" + r2_att, native_coordinator_run_id="q5-native-" + root2["run_id"],
+                sandbox_id="sandbox-" + r2_att, broker_url="https://127.0.0.1:30889/broker/mcp",
+                broker_token=None, broker_session_nonce="nonce-" + r2_att,
+                root_deadline_at=deadline, requested_route={"model": "gpt-5.6-luna", "reasoning_effort": "medium"},
+                remaining_root_seconds=600)
+            r2_ctx = WorkerTurnContext(trusted=r2_trusted, sdk_context=SimpleNamespace(is_cancelled=False))
+            r2_local = runner(r2_val, architect, "limo", r2_ctx)
+            assert r2_local.output.status.value == "partial"
+            # Verify Trace-only creative revision stage is STILL forbidden for Limo/workbench
+            with pytest.raises(GatewayError) as rev_err:
+                in_process_broker(SimpleNamespace(prepared=r2_ctx.prepared), "publish_artifact", {
+                    "run_id": root2["run_id"], "stage": "revision", "body": "{}", "media_type": "application/json",
+                    "inputs": [], "detail": {"change_log": [{"decision": "adapted", "note": "n", "change": "c"}]}})
+            assert rev_err.value.code == "forbidden"
+            r2_commit = service.commit_turn(r2_val, architect, r2_local.output, r2_local.receipt_ref)
+            assert len(r2_commit) == 1
+            child_intent = r2_commit[0]
+            assert child_intent["result_refs"] == [{"run_id": root1["run_id"], "digest": receipt_hash}]
+
+            # Load and execute the delegated child through the REAL turn context + broker
+            child_run_id = child_intent["run_id"]
+            child_task_id = child_intent["task_id"]
+            service.bind_child_native(child_run_id, "q5-native-" + child_run_id, "q5-native-" + root2["run_id"])
+            with connect() as conn:
+                r2_deadline = conn.execute("SELECT deadline_at FROM autonomy_root_budgets WHERE root_run_id=%s", (root2["run_id"],)).fetchone()["deadline_at"].isoformat()
+            child_val = TurnInput(project_id=project, task_id=child_task_id, run_id=child_run_id,
+                root_run_id=root2["run_id"], deadline_at=r2_deadline,
+                depth=1, turn=0, result_refs=[ResultRef(run_id=root1["run_id"], digest=receipt_hash)])
+            child_task, _child_persona = service.load_turn_task(child_val)
+            turn_ctx = service.load_turn_context(child_val)
+            assert any(ref["run_id"] == root1["run_id"] and ref["digest"] == receipt_hash
+                for ref in turn_ctx["authorized_packet"]["joined_results"])
+            c_att = str(uuid4())
+            c_trusted = TrustedTurnContext(task=child_task, profile_id="limo", profile_mode="workbench",
+                hydration_mode="workbench", canonical_task_hydration_mode="workbench",
+                authorized_packet={"scope": "q5_fixture"}, attempt_id=c_att, attempt_no=1,
+                native_activity_id="act-" + c_att, native_coordinator_run_id="q5-native-" + child_run_id,
+                sandbox_id="sandbox-" + c_att, broker_url="https://127.0.0.1:30889/broker/mcp",
+                broker_token=None, broker_session_nonce="nonce-" + c_att,
+                root_deadline_at=deadline, requested_route={"model": "gpt-5.6-luna", "reasoning_effort": "medium"},
+                remaining_root_seconds=600)
+            c_ctx = WorkerTurnContext(trusted=c_trusted, sdk_context=SimpleNamespace(is_cancelled=False))
+            c_local = runner(child_val, child_task, "limo", c_ctx)
+            assert c_local.output.status.value == "done"
+            service.commit_turn(child_val, child_task, c_local.output, c_local.receipt_ref)
+            runner.publish_terminal(child_val, c_local, c_ctx)
+
+            # Negative check: undeclared root3 cannot read root1's receipt via broker
+            root3_task = _task(TaskInput, "Q5 continuity seed; no provider or creative work")
+            root3 = gateway.call("architect", "submit_task", {"project_id": project, "persona": "limo",
+                "task": root3_task.model_dump(mode="json"), "request_key": "q5-root3-undeclared",
+                "expected_version": 2})
+            service.bind_root_native(root3["run_id"], "q5-native-" + root3["run_id"])
+            service.record_native_status(root3["run_id"], "q5-native-" + root3["run_id"], "running")
+            r3_att = str(uuid4())
+            service.start_attempt({"attempt_id": r3_att, "run_id": root3["run_id"], "turn": 0, "attempt_no": 1,
+                "native_activity_id": "act-" + r3_att, "observed_profile": "limo", "hydration_mode": "workbench",
+                "sandbox_id": "sandbox-" + r3_att, "requested_route": {"model": "gpt-5.6-luna", "reasoning_effort": "medium"}})
+            service.admit_provider_turn(root3["run_id"], 0, r3_att)
+            service.record_hydration(r3_att, profile_mode="workbench", profile_id="limo",
+                hydration_mode="workbench", sandbox_id="sandbox-" + r3_att,
+                hydration_proof={"source": "q5_fixture", "hydration_mode": "workbench", "verified": True})
+            service.authorize_provider_launch(r3_att)
+            service.record_effective_route(r3_att, session_id="sess-" + r3_att, model="gpt-5.6-luna",
+                reasoning_effort="medium", proof={"source": "q5_fixture",
+                    "runtime_routes": [{"model": "gpt-5.6-luna", "reasoning_effort": "medium"}]})
+            r3_tok = service.open_turn_capability("fixture-worker", root3["run_id"], 0, "nonce-" + r3_att, attempt_id=r3_att)
+            with pytest.raises(GatewayError) as unauth_dep:
+                in_process_broker(SimpleNamespace(prepared=SimpleNamespace(broker_token=r3_tok)),
+                    "get_result", {"run_id": root1["run_id"], "digest": receipt_hash})
+            assert unauth_dep.value.code == "forbidden"
+        finally:
+            os.close(read_fd2)
+            os.close(write_fd2)
 
         with pytest.raises(GatewayError, match="expected project version 1"):
             gateway.call("architect", "submit_task", {"project_id": project, "persona": "limo",

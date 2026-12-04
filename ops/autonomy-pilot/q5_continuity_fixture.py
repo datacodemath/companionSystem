@@ -12,9 +12,12 @@ import httpx
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+import fcntl
+import stat
 import uuid
 
 FIXTURE_REPOSITORY = "fixture/q5-continuity"
@@ -28,13 +31,44 @@ def canonical(value: object) -> bytes:
 
 
 class Journal:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, expected_scope: dict | None = None):
         self.path = path
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = Path(str(path) + ".lock")
+        self._lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        lock_stat = os.fstat(self._lock_fd)
+        if not stat.S_ISREG(lock_stat.st_mode) or lock_stat.st_mode & 0o077:
+            os.close(self._lock_fd)
+            raise RuntimeError("Q5 command journal lock must be a private regular file")
+        try:
+            fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            os.close(self._lock_fd)
+            raise RuntimeError("Q5 command journal already has an active writer") from exc
         self.rows = []
-        if path.exists():
-            data = json.loads(path.read_text())
-            self.rows = data.get("events", [])
-            self._verify()
+        try:
+            if path.exists():
+                data = json.loads(path.read_text())
+                self.rows = data.get("events", [])
+                self._verify()
+            if expected_scope is not None:
+                scope_rows = [row for row in self.rows if row.get("kind") == "run_scope"]
+                stored_scope = scope_rows[0].get("data") if len(scope_rows) == 1 else None
+                if self.rows and (not scope_rows or self.rows[0].get("kind") != "run_scope" or len(scope_rows) != 1):
+                    raise RuntimeError("existing Q5 journal has no immutable run scope")
+                if stored_scope is not None and stored_scope != expected_scope:
+                    raise RuntimeError("Q5 journal project/profile/route scope differs from this invocation")
+                if stored_scope is None:
+                    self.append("run_scope", expected_scope)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        if getattr(self, "_lock_fd", None) is not None:
+            fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+            os.close(self._lock_fd)
+            self._lock_fd = None
 
     def _verify(self):
         prior = "0" * 64
@@ -76,8 +110,23 @@ def read_restart_evidence(path: Path) -> str:
     if not path or not path.is_file():
         raise RuntimeError("root2 requires recorded gateway and worker restart evidence")
     evidence = json.loads(path.read_text())
-    if not all(evidence.get(key) is True for key in ("gateway_stopped", "worker_stopped", "gateway_restarted", "worker_restarted")):
-        raise RuntimeError("restart evidence must establish stop and restart of both processes")
+    for service in ("gateway", "worker"):
+        row = evidence.get(service)
+        if (not isinstance(row, dict) or not row.get("unit")
+                or type(row.get("before_pid")) is not int or type(row.get("after_pid")) is not int
+                or row["before_pid"] == row["after_pid"]
+                or not row.get("stopped_at") or not row.get("started_at")
+                or not re.fullmatch(r"[0-9a-f]{64}", row.get("manager_observation_sha256", ""))
+                or not re.fullmatch(r"[0-9a-f]{64}", row.get("health_probe_sha256", ""))):
+            raise RuntimeError("restart evidence needs distinct before/after process IDs and hashed manager/health observations")
+        from datetime import datetime
+        try:
+            stopped = datetime.fromisoformat(row["stopped_at"].replace("Z", "+00:00"))
+            started = datetime.fromisoformat(row["started_at"].replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise RuntimeError("restart evidence timestamps must be ISO-8601 observations") from exc
+        if stopped.tzinfo is None or started.tzinfo is None or started <= stopped:
+            raise RuntimeError("restart evidence must order an observed stop before start")
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
@@ -86,8 +135,12 @@ def read_restore_evidence(path: Path) -> tuple[dict, str]:
         raise RuntimeError("audit requires isolated backup restore evidence")
     evidence = json.loads(path.read_text())
     expected, restored = evidence.get("live_final_digest"), evidence.get("restored_final_digest")
-    if not expected or expected != restored or evidence.get("isolated_restore_verified") is not True:
-        raise RuntimeError("backup restore digest is absent, unequal, or unverified")
+    if (not expected or expected != restored
+            or evidence.get("database") != "autonomy"
+            or not re.fullmatch(r"autonomy_restore_[a-z0-9]{8,32}", evidence.get("restore_database", ""))
+            or any(not re.fullmatch(r"[0-9a-f]{64}", evidence.get(key, "")) for key in
+                ("archive_sha256", "backup_manifest_sha256", "restore_readback_sha256"))):
+        raise RuntimeError("restore evidence needs matching final digests, isolated DB identity, archive/manifest/readback hashes")
     return evidence, hashlib.sha256(path.read_bytes()).hexdigest()
 
 
@@ -164,7 +217,11 @@ def main(argv=None):
     parser.add_argument("--live-digest-output", type=Path, help="write the current scoped live-state digest when restore evidence is not yet available")
     args = parser.parse_args(argv)
     url, ca, project, persona, route, journal_path = config()
-    journal = Journal(journal_path)
+    scope = {"mcp_url": url, "project_id": project, "persona": persona,
+        "profile_mode": "workbench", "hydration_mode": "workbench", "requested_route": route,
+        "repository": FIXTURE_REPOSITORY, "branch": FIXTURE_BRANCH,
+        "base_commit": FIXTURE_BASE_COMMIT}
+    journal = Journal(journal_path, expected_scope=scope)
     headers = {"Authorization": "Bearer " + os.environ["AUTONOMY_Q5_OPERATOR_TOKEN"]}
     observer_headers = {"Authorization": "Bearer " + os.environ["AUTONOMY_Q5_OBSERVER_TOKEN"]}
     with httpx.Client(base_url=url, headers=headers, verify=str(ca), timeout=20, trust_env=False) as op, \
@@ -181,7 +238,9 @@ def main(argv=None):
             raise RuntimeError("Q5 project scope readback mismatch")
         if args.phase == "root1":
             require_fresh(journal, "root1")
-            body = {"project_id": project, "persona": persona, "task": task(route), "request_key": "q5-root1-" + str(uuid.uuid4()), "expected_version": project_info["version"]}
+            body = {"project_id": project, "persona": persona,
+                "task": task(route, context=[f"q5_seed_expected_version:{project_info['version']}"]),
+                "request_key": "q5-root1-" + str(uuid.uuid4()), "expected_version": project_info["version"]}
             journal.append("root1_submit_intent", body)
             result = call(op, "submit_task", body)
             journal.append("root1_admitted", result)
@@ -198,14 +257,17 @@ def main(argv=None):
             prior_result = call(observer, "get_result", {"run_id": result["run_id"]})
             if not prior_result.get("receipt_hash") or not prior_result.get("task_output"):
                 raise RuntimeError("root1 terminal receipt is missing")
-            checkpoint_args = {"project_id": project, "expected_version": project_info["version"],
-                "checkpoint": {"prior_run_id": result["run_id"], "prior_receipt_hash": prior_result["receipt_hash"], "source_version": project_info["version"]},
-                "open_questions": ["Which bounded next step best resolves the checkpoint's outstanding question?"], "next_action": "submit independent architect root",
-                "state": "active", "artifact_refs": [], "request_key": "q5-checkpoint-" + prior_result["receipt_hash"][:24]}
-            journal.append("root1_checkpoint_intent", checkpoint_args)
-            checkpoint = call(op, "checkpoint_project", checkpoint_args)
-            journal.append("root1_checkpoint_saved", {"run_id": result["run_id"], "receipt_hash": prior_result["receipt_hash"], "checkpoint": checkpoint})
-            print(json.dumps({"phase": "root1", "run_id": result["run_id"], "receipt_hash": prior_result["receipt_hash"], "checkpoint_version": checkpoint.get("version"), "status": "checkpoint saved; stop gateway and worker before root2"}))
+            project_after = call(observer, "get_project", {"project_id": project})
+            checkpoint_data = project_after.get("checkpoint") or {}
+            if (project_after.get("version", 0) <= project_info["version"]
+                    or checkpoint_data.get("seed_run_id") != result["run_id"]
+                    or checkpoint_data.get("receipt_hash") != prior_result["receipt_hash"]
+                    or checkpoint_data.get("source_version") != project_info["version"]):
+                raise RuntimeError("root1 did not publish its receipt-bound staged checkpoint through turn commit")
+            saved = {"run_id": result["run_id"], "receipt_hash": prior_result["receipt_hash"],
+                "checkpoint_version": project_after["version"], "source_version": project_info["version"]}
+            journal.append("root1_checkpoint_saved", saved)
+            print(json.dumps({"phase": "root1", "run_id": result["run_id"], "receipt_hash": prior_result["receipt_hash"], "checkpoint_version": project_after["version"], "status": "seed turn published checkpoint; stop gateway and worker before root2"}))
             return 0
         root1 = next((e["data"] for e in journal.rows if e["kind"] == "root1_admitted"), None)
         if not root1:
@@ -219,7 +281,7 @@ def main(argv=None):
             saved = next((e["data"] for e in journal.rows if e["kind"] == "root1_checkpoint_saved"), None)
             if not saved or saved.get("receipt_hash") != result["receipt_hash"]:
                 raise RuntimeError("root1 receipt differs from the pre-restart saved checkpoint")
-            version = saved["checkpoint"].get("version")
+            version = saved["checkpoint_version"]
             journal.append("root1_verified_after_restart", {"run_id": root1["run_id"], "receipt_hash": result["receipt_hash"], "version": version, "restart_evidence_sha256": restart_hash})
             current = call(observer, "get_project", {"project_id": project})
             prior = call(observer, "get_project", {"project_id": project, "version": version})

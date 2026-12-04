@@ -6,12 +6,14 @@ All changes are confined to the two requested Q5 handoff branches. Q5-HANDOFF.md
 
 | Worktree | Commits | Q5 files |
 |---|---|---|
-| Task System | `b08125e` | `tests/fixtures/runtime/q5_fixture_factory.py`, `tests/fixtures/runtime/test_q5_fixture_factory.py` |
-| Gateway | `82f728e`, `2980cd7`, `9a6ba13` | `ops/autonomy-pilot/q5_continuity_fixture.py`, `tests/test_q5_continuity.py` |
+| Task System | `b08125e1c65d00ade8d6cecd9116e381402d7dfe`, `0627839d5b566cd334cb5572be2e8843ac4e7974`, `5f3236313c1b086b857c6fe2e5dbe62a750f44e` | `tests/fixtures/runtime/q5_fixture_factory.py`, `tests/fixtures/runtime/test_q5_fixture_factory.py` |
+| Gateway | `82f728eaecd04297ce192529bd7c66a5297a4e31`, `2980cd725248d486db79fecab718a9cf8cffec0b`, `9a6ba136a9f07ae171bbb0fb33922ffe108d9dcd`, `2fb721c512ea1f214111376f93f8a786247cd125`, `4df34b2eb4cbed455f96016dc549bfb016964926`, `485c72784eee5a095111d3b953e28e857c629a81` | `ops/autonomy-pilot/q5_continuity_fixture.py`, `tests/test_q5_continuity.py` |
 
-The Task System fixture has a fixed seed root, a fresh architect root, a single direct child and one architect continuation. The architect reads the exact checkpoint version and prior receipt hash through its turn broker capability, carries the open question into a bounded child task, and records the child as a native dependency on the prior successful run. `BoundRunner` continues to own the shared execution lock and supervised process lifecycle. Receipts and usage are explicitly synthetic (`provider_kind=fixture`, `live_qualification=false`, no provider call or live quota claim).
+The Task System fixture has a fixed seed root, a fresh architect root, a single direct child and one architect continuation. The architect reads the exact checkpoint version and prior receipt hash through its turn broker capability, publishes a bounded handoff artifact on its active attempt, and natively spawns a child with that verified artifact as its handoff. The child retrieves the exact parent artifact by scoped MCP readback and checks the prior receipt/version fields before returning. `BoundRunner` continues to own the shared execution lock and supervised process lifecycle. Receipts and usage are explicitly synthetic (`provider_kind=fixture`, `live_qualification=false`, no provider call or live quota claim).
 
-The Gateway MCP driver journals each submission/checkpoint/race intent before sending the mutation and each acknowledgement afterward. It uses atomic replacement plus file and directory `fsync`, refuses to retry a journaled unknown disposition, performs the root1/root2 exact-version checks, races two checkpoint writes at one expected version, and verifies both terminal receipt artifacts by scoped MCP readback and SHA-256. Its final digest includes the selected final project version fields and both receipt artifact digests/bytes.
+The root1 worker turn computes and validates its exact receipt bytes/hash after its harmless child process has exited. While the route-verified attempt and turn capability remain active, it reads the project and stages a broker-capability `checkpoint_project` proposal containing that run ID, receipt hash, and exact project version read at admission. It then emits `receipt_persisted`, which closes the capability. The existing `commit_turn` transaction binds the staged candidate to that receipt hash and publishes the checkpoint version. The operator driver only verifies the committed readback; it never authors the seed checkpoint.
+
+The Gateway MCP driver journals each submission/race intent before sending the mutation and each acknowledgement afterward. It uses atomic replacement plus file and directory `fsync`, an exclusive nonblocking `flock` writer lease, validates the journal hash chain and immutable project/profile/route scope on resume, and refuses to retry a journaled unknown disposition. It performs the root1/root2 exact-version checks, races two checkpoint writes at one expected version, and verifies both terminal receipt artifacts by scoped MCP readback and SHA-256. Its final digest includes the selected final project version fields and both receipt artifact digests/bytes. Restart and restore inputs require actual process/database identities and hashes of manager, health, archive, manifest, and readback observations; bare success booleans are rejected.
 
 ## Test evidence
 
@@ -20,16 +22,16 @@ Commands were run on the Q5 branches with the existing pinned environments. Gate
 ```bash
 cd /home/agent/work/autonomy-v1-handoffs/q5/task-system
 .venv/bin/python -m pytest -q tests/fixtures/runtime/test_q5_fixture_factory.py
-# 6 passed
+# 9 passed
 
 cd /home/agent/work/autonomy-v1-handoffs/q5/gateway
 python3 /home/agent/work/autonomy-v1-foundation/repo/ops/autonomy-v1/run_gateway_tests.py --q5-handoff tests/test_q5_continuity.py
 # 4 passed against disposable PostgreSQL
 ```
 
-The tests cover fixture opt-in and fixed scope, explicit route/mode, direct-child constraints, exact/wrong prior receipt and version, subprocess kill/reap and inherited lock FD, canonical fixture receipt/usage, MCP journal tamper rejection, missing restart/restore evidence, stale version rejection, replay deduplication, foreign project read denial, real PostgreSQL checkpoint CAS (one success/one conflict), a Q5 seed run through `BoundRunner` and the real service with `fixture_receipts_allowed=False`, and terminal receipt artifact digest readback.
+The tests cover fixture opt-in and fixed scope, explicit route/mode, direct-child constraints, exact/wrong prior receipt and version, subprocess kill/reap and inherited lock FD, canonical fixture receipt/usage, seed checkpoint proposal failures, MCP journal tamper/concurrent-writer/scope rejection, missing restart/restore evidence, stale version rejection, replay deduplication, foreign project read denial, real PostgreSQL checkpoint CAS (one success/one conflict), and a Q5 seed run through `BoundRunner` and the real service with `fixture_receipts_allowed=False`. That integration test exercises broker-scoped `get_project` and staged `checkpoint_project` through an in-process MCP shim, asserts the candidate remains unpublished before `commit_turn`, checks that a mismatched receipt cannot publish it, then verifies the committed version and exact receipt hash. It also checks terminal receipt artifact bytes by digest.
 
-The PostgreSQL test uses a stub native identity verifier because it tests the database/service and worker seam locally. It is not Hatchet lineage evidence. The architect broker path is exercised with a deterministic unit seam, not a local TLS broker server. Root2 native execution, the actual concurrent MCP checkpoint race, process restart, and backup restoration remain to be run by the root operator.
+The PostgreSQL test uses a stub native identity verifier because it tests the database/service and worker seam locally. It is not Hatchet lineage evidence. The architect and child broker path is exercised with a deterministic unit seam, not a local TLS broker server. Root2 native execution, the actual concurrent MCP checkpoint race, process restart, and backup restoration remain to be run by the root operator.
 
 ## Operator sequence for the later isolated native continuity run
 
@@ -56,15 +58,13 @@ export AUTONOMY_Q5_JOURNAL='/protected/path/q5-continuity-journal.json'
    python3 ops/autonomy-pilot/q5_continuity_fixture.py root1
    ```
 
-   It submits a fresh synthetic seed root, waits for its terminal receipt, retrieves it, and saves checkpoint version 2 with the exact root run and receipt hash. Preserve the journal and printed run/receipt/version.
+   It submits a fresh synthetic seed root and waits for its terminal receipt. The worker stages the receipt-bound checkpoint through the active turn capability; the ordinary turn commit publishes it. The driver rereads and verifies the exact run, receipt hash, and new project version. Preserve the journal and printed run/receipt/version.
 
-2. Stop the isolated gateway and worker using their installed unit/process names. Record their unit names, release IDs, process IDs, and stop times. Confirm both have stopped. Start both again, record their new process IDs and start times, and confirm the gateway MCP endpoint and worker health. Save a JSON evidence file containing these four true Boolean fields plus the operator's process/release observations:
+2. Stop the isolated gateway and worker using their installed unit/process names. Record actual service-manager output and health-probe output in protected evidence files. Start both again, record new process identities and times, and confirm the gateway MCP endpoint and worker health. Save a JSON manifest referencing those observation hashes (the driver rejects Boolean-only restart claims):
 
-   ```json
-   {"gateway_stopped":true,"worker_stopped":true,"gateway_restarted":true,"worker_restarted":true}
-   ```
+   For each service, record `unit`, actual integer `before_pid` and distinct `after_pid`, UTC `stopped_at` and later `started_at`, and SHA-256 hashes for the captured service-manager output and health-probe output. Do not copy example or assumed PID values into the evidence file.
 
-   The driver hashes this evidence into the journal. The booleans alone are not proof; retain the service-manager observations alongside it.
+   The driver checks distinct before/after PIDs, stop-before-start timestamps, and observation hashes, then journals the manifest hash. The external observations remain the operational evidence.
 
 3. Submit the independent architect root only after both restarts:
 
@@ -72,7 +72,7 @@ export AUTONOMY_Q5_JOURNAL='/protected/path/q5-continuity-journal.json'
    python3 ops/autonomy-pilot/q5_continuity_fixture.py root2 --restart-evidence /protected/path/q5-restart-evidence.json
    ```
 
-   The driver rereads root1's exact result and checkpoint version through MCP before submission. The architect fixture checks that checkpoint and receipt, assesses its open question, and requests one direct native child dependent on root1's successful result. Let the native coordinator finish its child and continuation.
+   The driver rereads root1's exact result and checkpoint version through MCP before submission. The architect fixture checks that checkpoint and receipt, assesses its open question, publishes a scoped handoff artifact, and requests one direct native child with that handoff. The child retrieves and checks the exact artifact through its turn capability. Let the native coordinator finish its child and continuation.
 
 4. Run the final gate once without restore evidence. It requires root2 and its child to be terminal successful, checks the receipt/tree binding, and races two distinct checkpoint writes at the same expected version. Exactly one must save and one must conflict. It requires both receipt artifacts to remain in the winning checkpoint and verifies the stored bytes through their scoped run references. This first invocation intentionally exits 3 after writing the live final digest, because restore comparison is pending:
 
@@ -90,7 +90,7 @@ export AUTONOMY_Q5_JOURNAL='/protected/path/q5-continuity-journal.json'
    Point a separately isolated read-only application/MCP instance at the restored database. Read back the same project fields and both receipt artifacts, verify their bytes against their SHA-256 digests, and compute the final digest using the same canonical JSON algorithm as `final_state_digest` in the driver. Create restore evidence from those independent observations:
 
    ```json
-   {"isolated_restore_verified":true,"live_final_digest":"<digest from q5-live-final.json>","restored_final_digest":"<digest from restored application readback>"}
+   {"database":"autonomy","restore_database":"autonomy_restore_abcdefgh","archive_sha256":"<64-hex-digest>","backup_manifest_sha256":"<64-hex-digest>","restore_readback_sha256":"<64-hex-digest>","live_final_digest":"<digest from q5-live-final.json>","restored_final_digest":"<digest from restored application readback>"}
    ```
 
 6. Re-run the gate with that evidence. It rereads the current live project and receipt bytes and requires that live readback and restored readback have the same final digest:
