@@ -1,0 +1,257 @@
+"""MCP-side Q5 continuity verifier for an explicitly scoped synthetic project.
+
+This program records intentions and acknowledgements durably. It cannot stop or
+restart gateway/worker processes, restore a backup, or prove native execution.
+Those observations are supplied and checked by the operator at the final audit.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import httpx
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import uuid
+
+FIXTURE_REPOSITORY = "fixture/q5-continuity"
+FIXTURE_BRANCH = "q5-fixture"
+FIXTURE_BASE_COMMIT = "0" * 40
+FIXTURE_OBJECTIVE = "Q5 synthetic continuity fixture; no provider or creative work"
+
+
+def canonical(value: object) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+class Journal:
+    def __init__(self, path: Path):
+        self.path = path
+        self.rows = []
+        if path.exists():
+            data = json.loads(path.read_text())
+            self.rows = data.get("events", [])
+            self._verify()
+
+    def _verify(self):
+        prior = "0" * 64
+        for row in self.rows:
+            body = {k: v for k, v in row.items() if k != "hash"}
+            if row.get("previous_hash") != prior or hashlib.sha256(bytes.fromhex(prior) + canonical(body)).hexdigest() != row.get("hash"):
+                raise RuntimeError("Q5 command journal hash chain is invalid")
+            prior = row["hash"]
+
+    def append(self, kind: str, data: dict):
+        previous = self.rows[-1]["hash"] if self.rows else "0" * 64
+        row = {"kind": kind, "data": data, "previous_hash": previous}
+        row["hash"] = hashlib.sha256(bytes.fromhex(previous) + canonical(row)).hexdigest()
+        self.rows.append(row)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{self.path.name}.", suffix=".tmp", dir=self.path.parent)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write((json.dumps({"events": self.rows}, sort_keys=True, indent=2) + "\n").encode())
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, self.path)
+            dir_fd = os.open(self.path.parent, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except BaseException:
+            Path(tmp_name).unlink(missing_ok=True)
+            raise
+
+
+def require_fresh(journal: Journal, stage: str):
+    if any(row["kind"] in {f"{stage}_submit_intent", f"{stage}_admitted"} for row in journal.rows):
+        raise RuntimeError(f"{stage} has an existing or uncertain disposition; reconcile without resubmission")
+
+
+def read_restart_evidence(path: Path) -> str:
+    if not path or not path.is_file():
+        raise RuntimeError("root2 requires recorded gateway and worker restart evidence")
+    evidence = json.loads(path.read_text())
+    if not all(evidence.get(key) is True for key in ("gateway_stopped", "worker_stopped", "gateway_restarted", "worker_restarted")):
+        raise RuntimeError("restart evidence must establish stop and restart of both processes")
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def read_restore_evidence(path: Path) -> tuple[dict, str]:
+    if not path or not path.is_file():
+        raise RuntimeError("audit requires isolated backup restore evidence")
+    evidence = json.loads(path.read_text())
+    expected, restored = evidence.get("live_final_digest"), evidence.get("restored_final_digest")
+    if not expected or expected != restored or evidence.get("isolated_restore_verified") is not True:
+        raise RuntimeError("backup restore digest is absent, unequal, or unverified")
+    return evidence, hashlib.sha256(path.read_bytes()).hexdigest()
+
+def rpc(client, method, params=None):
+    packet = {"jsonrpc": "2.0", "id": str(uuid.uuid4()), "method": method}
+    if params is not None:
+        packet["params"] = params
+    response = client.post(str(client.base_url).rstrip("/"), json=packet)
+    response.raise_for_status()
+    body = response.json()
+    if "error" in body:
+        raise RuntimeError(f"MCP {method} returned JSON-RPC error")
+    return body["result"]
+
+
+def call(client, name, args):
+    result = rpc(client, "tools/call", {"name": name, "arguments": args})
+    if result.get("isError"):
+        raise RuntimeError(f"MCP {name} failed")
+    return result.get("structuredContent") or {}
+
+
+def task(route, *, objective="Q5 continuity seed; no provider or creative work", context=None, parent_id=None):
+    return {"task_id": str(uuid.uuid4()), "parent_id": parent_id,
+            "objective": objective, "context": context or [], "repository": FIXTURE_REPOSITORY,
+            "branch": FIXTURE_BRANCH, "base_commit": FIXTURE_BASE_COMMIT,
+            "hydration_mode": "workbench", "model": route["model"],
+            "reasoning_effort": route["reasoning_effort"],
+            "deliverable": "synthetic bounded receipt",
+            "acceptance_criteria": ["exercise Q5 continuity seam only"]}
+
+
+def config():
+    required = ("AUTONOMY_MCP_URL", "AUTONOMY_Q5_CA_FILE", "AUTONOMY_Q5_PROJECT_ID",
+                "AUTONOMY_Q5_PERSONA", "AUTONOMY_Q5_PROFILE_MODE", "AUTONOMY_Q5_MODEL", "AUTONOMY_Q5_REASONING_EFFORT",
+                "AUTONOMY_Q5_OPERATOR_TOKEN", "AUTONOMY_Q5_OBSERVER_TOKEN", "AUTONOMY_Q5_JOURNAL")
+    missing = [key for key in required if not os.environ.get(key, "").strip()]
+    if missing:
+        raise RuntimeError("missing Q5 explicit configuration: " + ", ".join(missing))
+    if os.environ["AUTONOMY_Q5_OPERATOR_TOKEN"] == os.environ["AUTONOMY_Q5_OBSERVER_TOKEN"]:
+        raise RuntimeError("Q5 operator and observer tokens must be distinct")
+    ca = Path(os.environ["AUTONOMY_Q5_CA_FILE"])
+    if not ca.is_file() or ca.stat().st_size == 0:
+        raise RuntimeError("Q5 private CA file is missing or empty")
+    url = os.environ["AUTONOMY_MCP_URL"]
+    if not url.startswith("https://"):
+        raise RuntimeError("Q5 MCP endpoint must use HTTPS")
+    route = {"model": os.environ["AUTONOMY_Q5_MODEL"], "reasoning_effort": os.environ["AUTONOMY_Q5_REASONING_EFFORT"]}
+    policy = json.loads(os.environ.get("AUTONOMY_Q5_ALLOWED_ROUTES", "[]"))
+    if route not in policy:
+        raise RuntimeError("explicit requested route is not listed in AUTONOMY_Q5_ALLOWED_ROUTES")
+    if os.environ["AUTONOMY_Q5_PROFILE_MODE"].lower() != "workbench":
+        raise RuntimeError("Q5 fixture requires an explicitly approved workbench profile policy")
+    return url, ca, os.environ["AUTONOMY_Q5_PROJECT_ID"], os.environ["AUTONOMY_Q5_PERSONA"], route, Path(os.environ["AUTONOMY_Q5_JOURNAL"])
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("phase", choices=("root1", "root2", "audit"))
+    parser.add_argument("--restart-evidence", type=Path, help="operator-saved gateway/worker restart evidence JSON")
+    parser.add_argument("--restore-evidence", type=Path, help="operator-saved isolated backup restore digest JSON")
+    args = parser.parse_args(argv)
+    url, ca, project, persona, route, journal_path = config()
+    journal = Journal(journal_path)
+    headers = {"Authorization": "Bearer " + os.environ["AUTONOMY_Q5_OPERATOR_TOKEN"]}
+    with httpx.Client(base_url=url, headers=headers, verify=str(ca), timeout=20, trust_env=False) as op:
+        tools = {r.get("name") for r in rpc(op, "tools/list").get("tools", [])}
+        needed = {"submit_task", "get_project", "checkpoint_project", "get_run_status", "get_result", "list_runs"}
+        if not needed <= tools:
+            raise RuntimeError("Q5 operator MCP lacks required tools")
+        project_info = call(op, "get_project", {"project_id": project})
+        if project_info.get("project_id") != project:
+            raise RuntimeError("Q5 project scope readback mismatch")
+        if args.phase == "root1":
+            require_fresh(journal, "root1")
+            body = {"project_id": project, "persona": persona, "task": task(route), "request_key": "q5-root1-" + str(uuid.uuid4()), "expected_version": project_info["version"]}
+            journal.append("root1_submit_intent", body)
+            result = call(op, "submit_task", body)
+            journal.append("root1_admitted", result)
+            deadline = __import__("time").monotonic() + int(os.environ.get("AUTONOMY_Q5_WAIT_SECONDS", "900"))
+            while __import__("time").monotonic() < deadline:
+                status = call(op, "get_run_status", {"run_id": result["run_id"]})
+                if status.get("state") in {"succeeded", "partial", "failed", "blocked", "cancelled", "uncertain"}:
+                    break
+                __import__("time").sleep(2)
+            else:
+                raise RuntimeError("root1 did not reach a terminal state before the configured bound")
+            if status.get("state") != "succeeded":
+                raise RuntimeError("root1 did not succeed; preserve its terminal evidence and stop")
+            prior_result = call(op, "get_result", {"run_id": result["run_id"]})
+            if not prior_result.get("receipt_hash") or not prior_result.get("task_output"):
+                raise RuntimeError("root1 terminal receipt is missing")
+            checkpoint_args = {"project_id": project, "expected_version": project_info["version"],
+                "checkpoint": {"prior_run_id": result["run_id"], "prior_receipt_hash": prior_result["receipt_hash"], "source_version": project_info["version"]},
+                "open_questions": ["Which bounded next step best resolves the checkpoint's outstanding question?"], "next_action": "submit independent architect root",
+                "state": "active", "artifact_refs": [], "request_key": "q5-checkpoint-" + prior_result["receipt_hash"][:24]}
+            journal.append("root1_checkpoint_intent", checkpoint_args)
+            checkpoint = call(op, "checkpoint_project", checkpoint_args)
+            journal.append("root1_checkpoint_saved", {"run_id": result["run_id"], "receipt_hash": prior_result["receipt_hash"], "checkpoint": checkpoint})
+            print(json.dumps({"phase": "root1", "run_id": result["run_id"], "receipt_hash": prior_result["receipt_hash"], "checkpoint_version": checkpoint.get("version"), "status": "checkpoint saved; stop gateway and worker before root2"}))
+            return 0
+        root1 = next((e["data"] for e in journal.rows if e["kind"] == "root1_admitted"), None)
+        if not root1:
+            raise RuntimeError("Q5 journal has no root1 admission")
+        if args.phase == "root2":
+            require_fresh(journal, "root2")
+            restart_hash = read_restart_evidence(args.restart_evidence)
+            result = call(op, "get_result", {"run_id": root1["run_id"]})
+            if not result.get("receipt_hash") or result.get("task_output") is None:
+                raise RuntimeError("root1 terminal result/receipt is absent")
+            saved = next((e["data"] for e in journal.rows if e["kind"] == "root1_checkpoint_saved"), None)
+            if not saved or saved.get("receipt_hash") != result["receipt_hash"]:
+                raise RuntimeError("root1 receipt differs from the pre-restart saved checkpoint")
+            version = saved["checkpoint"].get("version")
+            journal.append("root1_verified_after_restart", {"run_id": root1["run_id"], "receipt_hash": result["receipt_hash"], "version": version, "restart_evidence_sha256": restart_hash})
+            current = call(op, "get_project", {"project_id": project})
+            prior = call(op, "get_project", {"project_id": project, "version": version})
+            if prior.get("version") != version or prior.get("checkpoint", {}).get("prior_receipt_hash") != result["receipt_hash"]:
+                raise RuntimeError("Q5 exact previous version/receipt readback mismatch")
+            body = {"project_id": project, "persona": persona,
+                    "task": task(route, objective="Q5 architect continuation; assess checkpoint and delegate one bounded child",
+                                 context=[f"q5_prior_run:{root1['run_id']}", f"q5_prior_receipt:{result['receipt_hash']}", f"q5_prior_version:{version}"]),
+                    "request_key": "q5-root2-" + str(uuid.uuid4()), "expected_version": current["version"]}
+            journal.append("root2_submit_intent", body)
+            run2 = call(op, "submit_task", body)
+            journal.append("root2_admitted", run2)
+            print(json.dumps({"phase": "root2", "root1_receipt": result["receipt_hash"], "version_read": version, "new_run_id": run2["run_id"], "status": "independent root admitted; architect must assess question and spawn via native turn"}))
+            return 0
+        evidence, restore_hash = read_restore_evidence(args.restore_evidence)
+        root2 = next((e["data"] for e in journal.rows if e["kind"] == "root2_admitted"), None)
+        if not root2:
+            raise RuntimeError("Q5 journal has no root2 admission")
+        final_status = call(op, "get_run_status", {"run_id": root2["run_id"]})
+        if final_status.get("state") != "succeeded":
+            raise RuntimeError("independent architect root is not terminal succeeded")
+        terminal = call(op, "get_result", {"run_id": root2["run_id"]})
+        digest = terminal.get("receipt_hash")
+        if not digest:
+            raise RuntimeError("architect terminal receipt is absent")
+        receipt_view = call(op, "get_result", {"run_id": root2["run_id"], "digest": digest})
+        try:
+            receipt = json.loads(__import__("base64").b64decode(receipt_view["body_b64"], validate=True))
+        except Exception as exc:
+            raise RuntimeError("architect terminal receipt bytes are unavailable") from exc
+        continuity = receipt.get("structured_result", {}).get("continuity") or {}
+        if (continuity.get("prior_receipt_hash") != next((e["data"]["receipt_hash"] for e in journal.rows if e["kind"] == "root1_verified_after_restart"), None)
+                or not continuity.get("child_run_id") or not continuity.get("child_result_digest")):
+            raise RuntimeError("architect receipt does not bind the exact prior receipt and joined child result")
+        listing = call(op, "list_runs", {"project_id": project, "root_run_id": root2["run_id"]})
+        children = [row for row in listing.get("items", []) if row.get("parent_run_id") == root2["run_id"]]
+        if not any(row.get("run_id") == continuity["child_run_id"] for row in children):
+            raise RuntimeError("native logical tree has no child bound to the architect receipt")
+        child_status = call(op, "get_run_status", {"run_id": continuity["child_run_id"]})
+        if child_status.get("state") != "succeeded":
+            raise RuntimeError("architect child is not terminal succeeded")
+        expected = evidence["live_final_digest"]
+        journal.append("restore_verified", {"evidence_sha256": restore_hash, "final_digest": expected})
+        print(json.dumps({"phase": "audit", "fixture_only": True, "native_q5_qualified": False,
+                          "architect_run_id": root2["run_id"], "child_run_id": continuity["child_run_id"],
+                          "root1_receipt": continuity["prior_receipt_hash"], "restore_digest": expected}))
+        return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception as exc:
+        print(f"Q5 continuity gate failed: {exc}", file=sys.stderr)
+        raise SystemExit(2)

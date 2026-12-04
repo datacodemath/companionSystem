@@ -1,0 +1,163 @@
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import importlib.util
+import os
+from pathlib import Path
+from threading import Barrier
+from uuid import uuid4
+
+import pytest
+
+DRIVER_PATH = Path(__file__).parents[1] / "ops/autonomy-pilot/q5_continuity_fixture.py"
+DRIVER_SPEC = importlib.util.spec_from_file_location("q5_continuity_fixture", DRIVER_PATH)
+assert DRIVER_SPEC and DRIVER_SPEC.loader
+q5_driver = importlib.util.module_from_spec(DRIVER_SPEC)
+DRIVER_SPEC.loader.exec_module(q5_driver)
+
+
+def test_q5_driver_journal_detects_tampering_and_builds_fixed_scope(tmp_path):
+    import json
+    path = tmp_path / "q5-journal.json"
+    journal = q5_driver.Journal(path)
+    journal.append("admission_intent", {"request_key": "fixed-key", "provider_kind": "fixture"})
+    assert q5_driver.Journal(path).rows[0]["data"]["provider_kind"] == "fixture"
+    packet = json.loads(path.read_text())
+    packet["events"][0]["data"]["request_key"] = "tampered"
+    path.write_text(json.dumps(packet))
+    with pytest.raises(RuntimeError, match="hash chain is invalid"):
+        q5_driver.Journal(path)
+    built = q5_driver.task({"model": "gpt-5.6-luna", "reasoning_effort": "medium"})
+    assert built["repository"] == "fixture/q5-continuity"
+    assert built["branch"] == "q5-fixture"
+    assert built["parent_id"] is None
+
+
+def test_q5_driver_fences_duplicate_unknown_and_missing_restart_restore_evidence(tmp_path):
+    journal = q5_driver.Journal(tmp_path / "journal.json")
+    with pytest.raises(RuntimeError, match="requires recorded gateway and worker restart evidence"):
+        q5_driver.read_restart_evidence(tmp_path / "missing.json")
+    with pytest.raises(RuntimeError, match="requires isolated backup restore evidence"):
+        q5_driver.read_restore_evidence(tmp_path / "missing.json")
+    journal.append("root1_submit_intent", {"request_key": "persisted-before-send"})
+    with pytest.raises(RuntimeError, match="uncertain disposition"):
+        q5_driver.require_fresh(journal, "root1")
+    restart = tmp_path / "restart.json"
+    restart.write_text('{"gateway_stopped":true,"worker_stopped":true,"gateway_restarted":true,"worker_restarted":true}')
+    assert q5_driver.read_restart_evidence(restart)
+    restore = tmp_path / "restore.json"
+    restore.write_text('{"isolated_restore_verified":true,"live_final_digest":"' + "a" * 64 + '","restored_final_digest":"' + "b" * 64 + '"}')
+    with pytest.raises(RuntimeError, match="absent, unequal, or unverified"):
+        q5_driver.read_restore_evidence(restore)
+
+
+def _task(TaskInput, objective="Q5 continuity seed; no provider or creative work"):
+    return TaskInput(task_id=str(uuid4()), parent_id=None, objective=objective,
+        repository="fixture/q5-continuity", branch="q5-fixture", base_commit="0" * 40,
+        hydration_mode="workbench", model="gpt-5.6-luna", reasoning_effort="medium",
+        deliverable="synthetic bounded receipt", acceptance_criteria=["exercise Q5 continuity"])
+
+
+def test_q5_real_postgres_checkpoint_cas_restart_readback_scope_and_replay(monkeypatch):
+    """Real PostgreSQL acceptance substrate; wrapper supplies an isolated schema DSN."""
+    dsn = os.environ.get("AUTONOMY_TEST_DATABASE_URL")
+    if not dsn:
+        pytest.skip("AUTONOMY_TEST_DATABASE_URL is not configured")
+    monkeypatch.setenv("AUTONOMY_TURN_CAPABILITY_KEY", "synthetic-q5-test-key-never-a-deployment-credential")
+    task_root = Path(os.environ["AUTONOMY_TASK_MODELS"]).parent
+    import sys
+    if str(task_root) not in sys.path:
+        sys.path.insert(0, str(task_root))
+    from io_models import TaskInput, TaskOutput
+    import psycopg
+    from psycopg.rows import dict_row
+    from profile_os.autonomy_mcp import AutonomyMCPGateway, GatewayError
+    from profile_os.autonomy_store import PostgresAutonomyService
+
+    schema = "autonomy_q5_test_" + uuid4().hex
+    with psycopg.connect(dsn, row_factory=dict_row, autocommit=True) as conn:
+        conn.execute(f'CREATE SCHEMA "{schema}"')
+
+    def connect():
+        conn = psycopg.connect(dsn, row_factory=dict_row)
+        conn.execute(f'SET search_path TO "{schema}"')
+        return conn
+
+    try:
+        service = PostgresAutonomyService(connect, canonical_task_model=TaskInput,
+            canonical_output_model=TaskOutput, fixture_receipts_allowed=False)
+        service.bootstrap()
+        project = "q5-" + uuid4().hex
+        service.seed_project(project, "isolated", "Q5 continuity fixture", {"checkpoint": "initial"}, route_policy={
+            "default_model": "gpt-5.6-luna", "default_reasoning_effort": "medium",
+            "allowed_routes": [{"model": "gpt-5.6-luna", "reasoning_effort": "medium"}],
+            "profile_modes": {"limo": "workbench"}})
+        service.grant_project("operator", project, ["submit", "read", "checkpoint"], ["limo"])
+        service.grant_project("observer", project, ["read"], ["limo"])
+        service.grant_project("architect", project, ["submit", "read", "checkpoint"], ["limo"])
+        gateway = AutonomyMCPGateway(service=service, task_input_model=TaskInput,
+            turn_capability=lambda *_: None)
+
+        with pytest.raises(GatewayError):
+            gateway.call("outsider", "get_project", {"project_id": project})
+
+        seed = _task(TaskInput)
+        admission_args = {"project_id": project, "persona": "limo", "task": seed.model_dump(mode="json"),
+            "request_key": "q5-root1-replay", "expected_version": 1}
+        root1 = gateway.call("operator", "submit_task", admission_args)
+        assert gateway.call("operator", "submit_task", admission_args)["run_id"] == root1["run_id"]
+        with pytest.raises(GatewayError):
+            gateway.call("outsider", "get_result", {"run_id": root1["run_id"]})
+        status1 = gateway.call("observer", "get_run_status", {"run_id": root1["run_id"]})
+        assert status1["project_version_read"] == 1
+
+        receipt_hash = "1" * 64
+        saved = gateway.call("operator", "checkpoint_project", {"project_id": project,
+            "expected_version": 1, "checkpoint": {"prior_run_id": root1["run_id"],
+                "prior_receipt_hash": receipt_hash, "source_version": 1},
+            "open_questions": ["Which bounded next step best resolves the outstanding question?"],
+            "next_action": "submit independent architect root", "state": "active",
+            "artifact_refs": [], "request_key": "q5-seed-checkpoint"})
+        assert saved["version"] == 2
+        persisted = gateway.call("observer", "get_project", {"project_id": project, "version": 2})
+        assert persisted["checkpoint"]["prior_run_id"] == root1["run_id"]
+        assert persisted["checkpoint"]["prior_receipt_hash"] == receipt_hash
+
+        architect = _task(TaskInput, "Q5 architect continuation; assess checkpoint and delegate one bounded child")
+        root2 = gateway.call("architect", "submit_task", {"project_id": project, "persona": "limo",
+            "task": architect.model_dump(mode="json"), "request_key": "q5-root2-independent",
+            "expected_version": 2})
+        assert root2["run_id"] != root1["run_id"]
+        status2 = gateway.call("observer", "get_run_status", {"run_id": root2["run_id"]})
+        assert status2["parent_run_id"] is None and status2["project_id"] == project
+        assert status2["project_version_read"] == 2
+
+        with pytest.raises(GatewayError, match="expected project version 1"):
+            gateway.call("architect", "submit_task", {"project_id": project, "persona": "limo",
+                "task": _task(TaskInput).model_dump(mode="json"), "request_key": "q5-stale-version",
+                "expected_version": 1})
+
+        gate = Barrier(2)
+        def writer(label):
+            gate.wait(timeout=5)
+            return service.checkpoint_project("operator", project, 2,
+                {"candidate": label, "artifact_digest": ("a" if label == "left" else "b") * 64},
+                [], "re-evaluate after CAS", "active", [("a" if label == "left" else "b") * 64],
+                "q5-race-" + label)
+        def attempt(label):
+            try:
+                return ("saved", writer(label))
+            except GatewayError as exc:
+                return (exc.code, exc.detail)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            races = list(pool.map(attempt, ("left", "right")))
+        assert sorted(state for state, _ in races) == ["conflict", "saved"]
+        winning = gateway.call("observer", "get_project", {"project_id": project})
+        assert winning["version"] == 3
+        assert len(winning["artifact_refs"]) == 1
+        # A foreign principal is hidden at the project state boundary after all writes too.
+        with pytest.raises(GatewayError):
+            gateway.call("outsider", "get_project", {"project_id": project, "version": 3})
+    finally:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(f'DROP SCHEMA "{schema}" CASCADE')
