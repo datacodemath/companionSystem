@@ -885,7 +885,9 @@ def test_q4_real_postgres_schedule_and_actual_fixture_factory_lifecycle_without_
     from profile_os.autonomy_store import PostgresAutonomyService
 
     # Import task-system modules from the sibling Q4 handoff workspace.
-    task_root = Path(__file__).resolve().parents[2] / "task-system"
+    # The qualified test wrapper binds the exact Task source explicitly;
+    # never guess a sibling checkout that might belong to another workload.
+    task_root = Path(os.environ["AUTONOMY_TASK_MODELS"]).parent
     if str(task_root) not in sys.path:
         sys.path.insert(0, str(task_root))
     from autonomy_hatchet import TurnInput
