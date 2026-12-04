@@ -2045,6 +2045,16 @@ class PostgresAutonomyService:
     def cancel_run(self, principal_id: str, run_id: str, request_key: str) -> dict:
         from .autonomy_budgets import RootBudgetGuard
         with self.connect() as conn:
+            scope = conn.execute("SELECT project_id FROM autonomy_runs WHERE run_id=%s", (run_id,)).fetchone()
+        if not scope:
+            raise GatewayError("not_found", "run not found")
+        try:
+            self.authorize(principal_id, scope["project_id"], "cancel")
+        except GatewayError as exc:
+            if exc.code == "forbidden":
+                raise GatewayError("not_found", "run not found") from exc
+            raise
+        with self.connect() as conn:
             RootBudgetGuard.lock_root(conn,run_id)
             row=conn.execute("SELECT project_id,state FROM autonomy_runs WHERE run_id=%s",(run_id,)).fetchone()
             if not row: raise GatewayError("not_found","run not found")
@@ -2059,8 +2069,14 @@ class PostgresAutonomyService:
                 conn.execute("WITH RECURSIVE tree(run_id) AS (SELECT %s::uuid UNION ALL SELECT c.run_id FROM autonomy_runs c JOIN tree p ON c.parent_run_id=p.run_id) UPDATE autonomy_runs SET admission_closed=true,state=CASE WHEN state IN ('succeeded','partial','blocked','failed','cancelled') THEN state ELSE 'cancelling' END WHERE run_id IN (SELECT run_id FROM tree)",(run_id,))
                 conn.execute("WITH RECURSIVE tree(run_id) AS (SELECT %s::uuid UNION ALL SELECT c.run_id FROM autonomy_runs c JOIN tree p ON c.parent_run_id=p.run_id) UPDATE autonomy_turn_capabilities SET committed_at=COALESCE(committed_at,now()) WHERE run_id IN (SELECT run_id FROM tree)",(run_id,))
                 conn.execute("INSERT INTO autonomy_outbox(kind,entity_id,payload) VALUES('cancel_run',%s,%s) ON CONFLICT(kind,entity_id) DO NOTHING",(run_id,json.dumps({"run_id":run_id})))
-            response={"run_id":run_id,"requested_at":requested_at,"applied_at":None}
-            conn.execute("INSERT INTO autonomy_commands(principal_id,operation,request_key,payload_hash,run_id,binding_state,response) VALUES(%s,'cancel_run',%s,%s,%s,'accepted',%s)",(principal_id,request_key,payload_hash,run_id,json.dumps(response)))
+            applied_at = None
+            if state == "cancelled":
+                completed = conn.execute("SELECT receipt FROM autonomy_results WHERE run_id=%s", (run_id,)).fetchone()
+                proof = completed["receipt"] if completed else None
+                if isinstance(proof, dict) and proof.get("status") == "cancelled" and proof.get("cleanup_proven") is True:
+                    applied_at = proof.get("verified_at")
+            response={"run_id":run_id,"requested_at":requested_at,"applied_at":applied_at}
+            conn.execute("INSERT INTO autonomy_commands(principal_id,operation,request_key,payload_hash,run_id,binding_state,response) VALUES(%s,'cancel_run',%s,%s,%s,%s,%s)",(principal_id,request_key,payload_hash,run_id,"bound" if applied_at else "accepted",json.dumps(response)))
             return response
 
     def disable_schedule(self, principal_id: str, schedule_id: str, request_key: str) -> dict:
@@ -2629,12 +2645,13 @@ class PostgresAutonomyService:
                 with self.connect() as conn:
                     from .autonomy_budgets import RootBudgetGuard
                     RootBudgetGuard.lock_root(conn,str(data["entity_id"]))
-                    state="cancelled" if result.get("cleanup_proven") else "cancelling"
+                    state="cancelled" if result.get("applied") is True and result.get("cleanup_proven") is True else "cancelling"
                     rows=conn.execute("""WITH RECURSIVE tree(run_id) AS (
                         SELECT %s::uuid UNION ALL SELECT c.run_id FROM autonomy_runs c JOIN tree p ON c.parent_run_id=p.run_id)
                         SELECT r.run_id,r.task_id,r.state FROM autonomy_runs r JOIN tree USING(run_id)
                         ORDER BY r.run_id FOR UPDATE OF r""",(data["entity_id"],)).fetchall()
                     if state=="cancelled":
+                        applied_at = datetime.now(timezone.utc).isoformat()
                         output_model=self.canonical_output_model
                         if output_model is None:
                             try: from task_system.io_models import TaskOutput as output_model
@@ -2653,7 +2670,7 @@ class PostgresAutonomyService:
                                 "summary":summary,"blocker":blocker}).model_dump(mode="json")
                             cleanup={"run_id":run_id,"status":"cancelled","cleanup_proven":True,
                                 "cause":"authorized subtree cancellation","source":"verified_cleanup_adapter",
-                                "verified_at":datetime.now(timezone.utc).isoformat()}
+                                "verified_at":applied_at}
                             cleanup_body=json.dumps(cleanup,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()
                             cleanup_hash=hashlib.sha256(cleanup_body).hexdigest()
                             conn.execute("INSERT INTO autonomy_results(run_id,task_output,receipt_hash,receipt) VALUES(%s,%s,%s,%s) ON CONFLICT(run_id) DO NOTHING",
@@ -2661,6 +2678,12 @@ class PostgresAutonomyService:
                             conn.execute("UPDATE autonomy_runs SET receipt_hash=COALESCE(receipt_hash,%s) WHERE run_id=%s",
                                 (cleanup_hash,run_id))
                     conn.execute("WITH RECURSIVE tree(run_id) AS (SELECT %s::uuid UNION ALL SELECT c.run_id FROM autonomy_runs c JOIN tree p ON c.parent_run_id=p.run_id) UPDATE autonomy_runs SET admission_closed=true,state=CASE WHEN state IN ('succeeded','partial','blocked','failed','cancelled') THEN state ELSE %s END,finished_at=CASE WHEN %s='cancelled' THEN COALESCE(finished_at,now()) ELSE finished_at END WHERE run_id IN (SELECT run_id FROM tree)",(data["entity_id"],state,state))
+                    if state == "cancelled":
+                        conn.execute("""UPDATE autonomy_commands SET binding_state='bound',
+                            response=jsonb_set(response,'{applied_at}',to_jsonb(%s::text),true)
+                            WHERE operation='cancel_run' AND run_id=ANY(%s::uuid[])
+                              AND response->>'applied_at' IS NULL""",
+                            (applied_at,[str(item["run_id"]) for item in rows]))
                     conn.execute("UPDATE autonomy_outbox SET state=%s,bound_at=CASE WHEN %s THEN now() ELSE NULL END WHERE id=%s",("bound" if state=="cancelled" else "uncertain",state=="cancelled",data["id"]))
             elif data["kind"] == "disable_schedule":
                 with self.connect() as conn:

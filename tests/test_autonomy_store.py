@@ -1696,3 +1696,48 @@ def test_child_initial_binding_rejects_unproven_or_cancelled_intents(service, de
     with connect() as conn:
         row=conn.execute("select native_run_id,state from autonomy_runs where run_id=%s", (child,)).fetchone()
         assert row['native_run_id'] is None and row['state']=='accepted'
+
+
+@pytest.mark.parametrize('cleanup_proven', [False, True, 'true', 1])
+@pytest.mark.parametrize('applied', [True, False])
+def test_cancel_replay_reports_application_only_after_verified_cleanup(service, cleanup_proven, applied):
+    svc, connect, _ = service
+    root = admit(svc)
+    class Native:
+        def cancel_subtree(self, **kw):
+            return {'applied': applied, 'cleanup_proven': cleanup_proven}
+    svc.native_adapter = Native()
+    requested = svc.cancel_run('owner', root['run_id'], 'stop')
+    assert requested['applied_at'] is None
+    with connect() as conn:
+        oid = conn.execute("select id from autonomy_outbox where kind='cancel_run' and entity_id=%s", (root['run_id'],)).fetchone()['id']
+    svc.dispatch_outbox_once(oid)
+    replay = svc.cancel_run('owner', root['run_id'], 'stop')
+    assert replay['requested_at'] == requested['requested_at']
+    verified = applied is True and cleanup_proven is True
+    assert bool(replay['applied_at']) is verified
+    assert svc.get_run_status('owner', root['run_id'])['state'] == ('cancelled' if verified else 'cancelling')
+    if verified:
+        result = svc.get_result('owner', root['run_id'], None)
+        assert replay['applied_at'] == result['receipt']['verified_at']
+        later = svc.cancel_run('owner', root['run_id'], 'stop-again')
+        assert later['applied_at'] == replay['applied_at']
+        assert svc.cancel_run('owner', root['run_id'], 'stop') == replay
+
+
+def test_cancel_denies_foreign_and_unknown_before_taking_root_lock(service, monkeypatch):
+    from profile_os.autonomy_budgets import RootBudgetGuard
+    svc, connect, _ = service
+    root = admit(svc)
+    with connect() as conn:
+        before = conn.execute("select count(*) n from autonomy_commands").fetchone()['n']
+    def forbidden_lock(*args): raise AssertionError('unauthorized root lock')
+    monkeypatch.setattr(RootBudgetGuard, 'lock_root', forbidden_lock)
+    for rid in [root['run_id'], str(uuid.uuid4())]:
+        with pytest.raises(GatewayError) as denied:
+            svc.cancel_run('outsider', rid, 'forbidden')
+        assert denied.value.code == 'not_found'
+    with connect() as conn:
+        assert conn.execute("select count(*) n from autonomy_commands").fetchone()['n'] == before
+        row = conn.execute("select state,admission_closed from autonomy_runs where run_id=%s", (root['run_id'],)).fetchone()
+        assert row['state'] == 'accepted' and row['admission_closed'] is False
