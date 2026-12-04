@@ -145,6 +145,17 @@ def git_pin():
 def main():
     if os.environ.get("AUTONOMY_Q2_FIXTURE_ONLY") != "1":
         raise SystemExit("set AUTONOMY_Q2_FIXTURE_ONLY=1: Q2 mutates state and must target an isolated acceptance project")
+    allowed = {"queue", "health", "dependency", "auth", "cancel", "counts"}
+    only = set(filter(None, os.environ.get("AUTONOMY_Q2_ONLY", "").split(","))) or None
+    if only and not only <= allowed:
+        raise SystemExit(f"AUTONOMY_Q2_ONLY contains unknown scenarios: {sorted(only - allowed)}")
+    controller_path = os.environ.get("AUTONOMY_Q2_CONTROLLER")
+    # Every mutating native scenario needs trusted controller observations.
+    # Refuse before opening a journal or making even authorization-probe writes:
+    # a misconfigured foreign-project grant could admit that probe as real work.
+    if (only or allowed) - {"counts"} and not controller_path:
+        raise SystemExit("native Q2 requires AUTONOMY_Q2_CONTROLLER before any mutation; counts-only is read-only")
+    base_controller = ExecutableController(controller_path) if controller_path else None
     url, ca = env("AUTONOMY_MCP_URL"), os.environ.get("AUTONOMY_PILOT_TLS_CA_FILE")
     repo, branch, sha = env("AUTONOMY_FIXTURE_REPOSITORY"), env("AUTONOMY_FIXTURE_BRANCH"), env("AUTONOMY_FIXTURE_SHA")
     deployed_pins = {name: env(env_name) for name, env_name in (
@@ -162,12 +173,6 @@ def main():
         env("AUTONOMY_OBSERVER_TOKEN"), env("AUTONOMY_Q2_FOREIGN_TOKEN"))
     project_id, foreign_project_id = env("AUTONOMY_Q2_PROJECT_ID"), env("AUTONOMY_Q2_FOREIGN_PROJECT_ID")
     foreign_run_id = env("AUTONOMY_Q2_FOREIGN_RUN_ID")
-    controller_path = os.environ.get("AUTONOMY_Q2_CONTROLLER")
-    base_controller = ExecutableController(controller_path) if controller_path else None
-    allowed = {"queue", "health", "dependency", "auth", "cancel", "counts"}
-    only = set(filter(None, os.environ.get("AUTONOMY_Q2_ONLY", "").split(","))) or None
-    if only and not only <= allowed:
-        raise SystemExit(f"AUTONOMY_Q2_ONLY contains unknown scenarios: {sorted(only - allowed)}")
     evidence_path = Path(env("AUTONOMY_Q2_EVIDENCE_FILE"))
     action_journal = evidence_path.with_suffix(evidence_path.suffix + ".actions.jsonl")
     if evidence_path.exists() or action_journal.exists():

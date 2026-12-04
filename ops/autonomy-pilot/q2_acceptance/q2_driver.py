@@ -665,8 +665,20 @@ def _status(ctx: Context, run_id: str) -> dict:
 
 def _submit(ctx: Context, label: str) -> str:
     task_id = str(uuid.uuid4())
+    # Match the integrated Task System's fixed provider-free stimuli. Generic
+    # objectives are deliberately rejected by its fixture factory.
+    objectives = {
+        "tie-a": "Q2 fixture quick independent root",
+        "tie-b": "Q2 fixture quick independent root",
+        "health": "Q2 fixture held root (bounded 60 seconds)",
+        "dep-root": "Q2 fixture failed join",
+        "cancel-root": "Q2 fixture cancellation parent",
+    }
+    if label not in objectives:
+        raise DriverError(f"unknown fixed Q2 submission label {label!r}")
+    task = dict(ctx.task(task_id), objective=objectives[label])
     return ctx.operator.ok("submit_task", {"project_id": ctx.project_id, "persona": ctx.persona,
-                                           "task": ctx.task(task_id), "request_key": f"q2-{label}-{task_id}"})["run_id"]
+                                           "task": task, "request_key": f"q2-{label}-{task_id}"})["run_id"]
 
 
 def _starts(ctx: Context, run_id: str) -> int:

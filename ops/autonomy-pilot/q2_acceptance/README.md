@@ -33,9 +33,26 @@ python3 ops/autonomy-pilot/q2_acceptance/run_q2_live.py
 
 Exit 0 requires at least one assertion and every selected assertion to pass. `not_exercised` is never a pass. Unknown scenario names are rejected.
 
+Native mutation scenarios require an executable controller before any journal,
+credential loading, or MCP mutation. Only `AUTONOMY_Q2_ONLY=counts` may omit it.
+The substitute runner still permits an absent controller to test fail-closed
+assertion reporting. Root submissions select the fixed objectives understood by
+Task System's `q2_fixture_factory`; a generic qualification objective is not an
+executable native fixture.
+
 ## Controller contract
 
 The integrator supplies a fixed-verb executable. Mutation hooks are `hold_slot`, `release_slot`, `keep_running{run_id}`, `lose_worker`, `restore_worker`, `spawn_child{parent,depends_on}`, `fail_run{run_id}`, and `reap{run_id}`. Child spawning must use the trusted turn broker. Observation hooks are `observe_slot`, `observe_dispatch{run_ids}`, `observe_cleanup{root_run_id,descendant_run_ids}`, `live_turn_parent`, `observe_failure{run_id}`, `observe_auth_state{project_ids}`, and `probe_spawn_subtask`. The last hook makes the parent-substitution call through a real live turn context and returns only the typed outcome; it must not expose the capability. Authorization observations return scoped command, outbox, task, attempt, and grant-state inventories before and after denied calls.
+
+The delivered controller protocol is not itself a native implementation. In
+particular, the current scenario orchestration asks to admit children depending
+on pending siblings; the deployed V1 gateway deliberately permits only already
+successful explicit dependencies. Native integration must qualify the legal
+failed-child join path and retain its cause/zero-continuation assertions. Do not
+widen admission policy or synthesize pending dependencies to satisfy the
+substitute scenario. The native cancellation fixture currently creates a
+parent/child with an OS descendant; the substitute scenario's additional logical
+grandchild also requires explicit native fixture support.
 
 Live observations must return `source: trusted_native`. The held-slot receipt includes `held`, native task ID, event ID, and timestamp. Each dispatch event includes logical run ID, native run ID, native workflow, event ID, and timestamp. Each cleanup row includes root or descendant logical/native run IDs, process ID, reaped state, native reaped timestamp, event ID, and observation timestamp. `substitute_fixture` receipts exercise the schema but cannot pass live evidence requirements. The live runner writes a separate append-only, fsynced `.actions.jsonl` journal around controller actions and MCP mutations. It records request keys and accepted root IDs while omitting credentials/capabilities and does not retry unknown outcomes. It refuses to reuse an existing report or journal path; reconcile an interrupted fixture externally before starting with fresh paths.
 
