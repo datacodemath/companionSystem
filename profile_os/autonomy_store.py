@@ -21,7 +21,7 @@ from typing import Any, Callable
 from .autonomy_catalog import load_public_companion_catalog
 from .autonomy_mcp import GatewayError, TaskInput
 from .autonomy_checkpoint import CommitTurnOutcome, proposal_hash
-from .autonomy_status import NativeStatusObserver, project_queue
+from .autonomy_status import NativeStatusObserver, project_queue, selected_observed_worker
 
 
 SCHEMA = """
@@ -1735,11 +1735,9 @@ class PostgresAutonomyService:
             native_reason = "native_status_unavailable"
         engine_state = observation.get("engine_state") if observation else None
         workers = observation.get("workers", []) if observation else []
-        heartbeat = max((w.get("last_heartbeat_at") for w in workers if w.get("last_heartbeat_at")), default=None)
-        health_values = {w.get("health") for w in workers}
-        health = ("healthy" if "healthy" in health_values else
-                  "stale" if "stale" in health_values else
-                  "offline" if "offline" in health_values else "unknown")
+        selected_worker = selected_observed_worker(observation)
+        heartbeat = selected_worker.get("last_heartbeat_at")
+        health = selected_worker.get("health", "unknown")
         result = dict(value)
         result.update({
             "domain_state": value.get("state"),
@@ -1749,8 +1747,9 @@ class PostgresAutonomyService:
                         "reason": native_reason},
             "workers": workers,
             "last_heartbeat_at": heartbeat,
-            "heartbeat_age_seconds": next((w.get("heartbeat_age_seconds") for w in workers if w.get("last_heartbeat_at") == heartbeat), None),
-            "heartbeat_threshold_seconds": next((w.get("heartbeat_threshold_seconds") for w in workers if w.get("last_heartbeat_at") == heartbeat), None),
+            "heartbeat_age_seconds": selected_worker.get("heartbeat_age_seconds"),
+            "heartbeat_threshold_seconds": selected_worker.get("heartbeat_threshold_seconds"),
+            "last_observed_worker_id": selected_worker.get("worker_id"),
             "health": health if native_id else "unknown",
             "queue_rank": None,
             "waiting_reason": None,
@@ -1782,9 +1781,23 @@ class PostgresAutonomyService:
     def _queue_snapshot(self, project_id: str) -> dict[str, Any]:
         with self.connect() as conn:
             rows = conn.execute("""SELECT r.run_id,r.state,r.priority,r.accepted_at,r.admission_closed,r.native_run_id,
+                b.deadline_at,now() AS now,
+                CASE WHEN EXISTS (
+                    SELECT 1 FROM autonomy_dependencies d JOIN autonomy_runs p ON p.run_id=d.producer_run_id
+                    WHERE d.consumer_run_id=r.run_id AND p.project_id=r.project_id
+                      AND p.state IN ('partial','blocked','failed','cancelled','uncertain')) THEN 'failed'
+                    WHEN EXISTS (
+                    SELECT 1 FROM autonomy_dependencies d JOIN autonomy_runs p ON p.run_id=d.producer_run_id
+                    WHERE d.consumer_run_id=r.run_id AND p.project_id=r.project_id
+                      AND p.state NOT IN ('succeeded','partial','blocked','failed','cancelled','uncertain')) THEN 'pending'
+                    ELSE 'satisfied' END AS prereq_state,
+                CASE WHEN EXISTS (SELECT 1 FROM autonomy_attempts a
+                    WHERE a.provider_started AND a.cleanup_state='active' AND a.run_id<>r.run_id)
+                    THEN false ELSE NULL END AS host_slot_available,
                 EXISTS (SELECT 1 FROM autonomy_runs c WHERE c.parent_run_id=r.run_id
                     AND c.state NOT IN ('succeeded','partial','blocked','failed','cancelled','uncertain')) AS children_pending
-                FROM autonomy_runs r WHERE r.project_id=%s ORDER BY r.accepted_at,r.run_id""", (project_id,)).fetchall()
+                FROM autonomy_runs r LEFT JOIN autonomy_root_budgets b ON b.root_run_id=r.root_run_id
+                WHERE r.project_id=%s ORDER BY r.accepted_at,r.run_id""", (project_id,)).fetchall()
         records = [self._row_dict(row) for row in rows]
         # Native observations are restricted to IDs already present in this
         # authorized project snapshot; failures degrade to unknown health.
@@ -1799,10 +1812,9 @@ class PostgresAutonomyService:
                 continue
             try:
                 observed = self.status_observer.observe(str(native_id), logical_run_id=str(record["run_id"]))
-                workers = observed.get("workers", [])
-                record["worker_id"] = workers[0].get("worker_id") if workers else None
-                record["worker_health"] = ("healthy" if any(w.get("health") == "healthy" for w in workers)
-                                            else workers[0].get("health") if workers else "unknown")
+                worker = selected_observed_worker(observed)
+                record["worker_id"] = worker.get("worker_id")
+                record["worker_health"] = worker.get("health", "unknown")
             except Exception:
                 record["worker_health"] = "unknown"
         return project_queue(records)

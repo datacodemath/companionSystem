@@ -1284,6 +1284,52 @@ def test_paginated_runs_do_not_skip_rows_or_admit_later_insertions_and_bind_call
     assert seen == sorted(original) and later not in seen
 
 
+def test_public_status_and_queue_use_latest_worker_not_healthy_history(service):
+    svc, connect, _ = service
+    root = admit(svc)
+    with connect() as conn:
+        conn.execute("UPDATE autonomy_runs SET native_run_id='worker-health-fixture',state='queued' WHERE run_id=%s", (root['run_id'],))
+    class Observer:
+        def observe(self, *args, **kwargs):
+            return {'engine_state': 'QUEUED', 'last_observed_worker_id': 'current', 'workers': [
+                {'worker_id': 'old', 'health': 'healthy', 'last_heartbeat_at': '2026-12-04T07:00:00Z'},
+                {'worker_id': 'current', 'health': 'stale', 'last_heartbeat_at': '2026-12-04T06:59:15Z',
+                 'heartbeat_age_seconds': 45, 'heartbeat_threshold_seconds': 30}]}
+    svc.status_observer = Observer()
+    status = svc.get_run_status('owner', root['run_id'])
+    assert status['health'] == 'stale' and status['last_observed_worker_id'] == 'current'
+    assert status['heartbeat_age_seconds'] == 45 and status['heartbeat_threshold_seconds'] == 30
+    assert status['waiting_reason'] == 'nativeworkerunknown'
+    listed = svc.list_runs('owner', project_id='garden')['items'][0]
+    assert listed['health'] == 'stale' and listed['waiting_reason'] == 'nativeworkerunknown'
+
+
+def test_queue_reads_real_deadline_dependency_and_active_execution_claim_facts(service):
+    svc, connect, _ = service
+    expired, producer, consumer, holder, candidate = [admit(svc, key=f'facts-{i}', task_id=f'facts-task-{i}')
+        for i in range(5)]
+    with connect() as conn:
+        conn.execute("UPDATE autonomy_root_budgets SET deadline_at=now()-interval '1 second' WHERE root_run_id=%s", (expired['run_id'],))
+        conn.execute('INSERT INTO autonomy_dependencies(consumer_run_id,producer_run_id,result_hash,consumed_turn) VALUES(%s,%s,%s,0)',
+                     (consumer['run_id'], producer['run_id'], 'a'*64))
+        conn.execute("UPDATE autonomy_runs SET state='running' WHERE run_id=%s", (holder['run_id'],))
+        conn.execute("INSERT INTO autonomy_attempts(attempt_id,run_id,turn,attempt_no,provider_started,cleanup_state) VALUES(%s,%s,0,1,true,'active')",
+                     (str(uuid.uuid4()), holder['run_id']))
+    def reasons():
+        return {str(row['run_id']): row['waiting_reason'] for row in svc._queue_snapshot('garden')['waiting']}
+    initial = reasons()
+    assert initial[expired['run_id']] == 'deadline'
+    assert initial[consumer['run_id']] == 'pending_prereq'
+    assert initial[candidate['run_id']] == 'hostslot'
+    with connect() as conn:
+        conn.execute("UPDATE autonomy_runs SET state='failed' WHERE run_id=%s", (producer['run_id'],))
+        conn.execute("UPDATE autonomy_attempts SET cleanup_state='reaped' WHERE run_id=%s", (holder['run_id'],))
+    final = reasons()
+    assert final[consumer['run_id']] == 'failed_prereq'
+    assert candidate['run_id'] not in final
+    assert svc.get_run_status('owner', consumer['run_id'])['waiting_reason'] == 'failed_prereq'
+
+
 def test_result_artifact_and_terminal_receipt_are_immutable(service):
     svc,connect,_=service
     run=admit(svc)

@@ -134,8 +134,11 @@ class NativeStatusObserver:
 
         # A long run can contain thousands of historical worker IDs.  Worker
         # health is bounded to the last eight event observations.
-        recent_worker_ids = {str(_value(event, "worker_id", "workerId"))
-                             for event in raw_events[-8:] if _value(event, "worker_id", "workerId")}
+        # The API may return newest events first. Select from the explicitly
+        # ordered observations, so an older healthy worker cannot mask a stale
+        # worker that received the latest dispatch.
+        recent_worker_ids = {event["worker_id"] for event in events[-8:] if event["worker_id"]}
+        last_worker = next((event["worker_id"] for event in reversed(events) if event["worker_id"]), None)
         workers = []
         for worker_id in sorted(recent_worker_ids):
             try:
@@ -172,6 +175,7 @@ class NativeStatusObserver:
             "events": events,
             "dispatch_event_id": started["id"] if started else None,
             "workers": workers,
+            "last_observed_worker_id": last_worker,
         }
 
 
@@ -205,7 +209,7 @@ def project_queue(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
             reason = "children"
         elif row.get("host_slot_available") is False:
             reason = "hostslot"
-        elif row.get("worker_id") and row.get("worker_health") in {"offline", "unknown", None}:
+        elif row.get("worker_id") and row.get("worker_health") in {"offline", "stale", "unknown", None}:
             reason = "nativeworkerunknown"
         if reason or state not in eligible_states:
             waiting.append({"run_id": row.get("run_id"), "waiting_reason": reason or "unknown"})
@@ -221,4 +225,15 @@ def project_queue(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
                        "by_state": by_state}}
 
 
-__all__ = ["NativeStatusObserver", "WorkerHealth", "project_queue"]
+def selected_observed_worker(observation: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Select the last event owner, retaining ambiguity as unknown health."""
+    if not observation:
+        return {}
+    workers = observation.get("workers", [])
+    last_id = observation.get("last_observed_worker_id")
+    if last_id:
+        return next((worker for worker in workers if worker.get("worker_id") == last_id), {})
+    return workers[0] if len(workers) == 1 else {}
+
+
+__all__ = ["NativeStatusObserver", "WorkerHealth", "project_queue", "selected_observed_worker"]

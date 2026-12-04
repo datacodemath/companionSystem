@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 from hatchet_sdk.clients.rest.models.v1_task_event_type import V1TaskEventType
 
-from profile_os.autonomy_status import NativeStatusObserver, project_queue
+from profile_os.autonomy_status import NativeStatusObserver, project_queue, selected_observed_worker
 
 
 def _sdk(status="ACTIVE", heartbeat=None):
@@ -36,6 +36,25 @@ def test_worker_health_stale_offline_and_unknown():
     assert NativeStatusObserver(_sdk(heartbeat=now - timedelta(seconds=31)), clock=lambda: now).observe("native-1")["workers"][0]["health"] == "stale"
     assert NativeStatusObserver(_sdk("INACTIVE", now), clock=lambda: now).observe("native-1")["workers"][0]["health"] == "offline"
     assert NativeStatusObserver(_sdk("ACTIVE", None), clock=lambda: now).observe("native-1")["workers"][0]["health"] == "unknown"
+
+
+def test_latest_dispatched_worker_health_is_not_masked_by_healthy_history():
+    now = datetime(2026, 12, 3, 10, 0, tzinfo=timezone.utc)
+    sdk = _sdk()
+    details = sdk.runs.get('native-1')
+    current = SimpleNamespace(id=20, taskId='task', workerId='current', timestamp=now,
+                              eventType=V1TaskEventType.STARTED)
+    prior = SimpleNamespace(id=10, taskId='task', workerId='healthy-history',
+                            timestamp=now-timedelta(seconds=60), eventType=V1TaskEventType.STARTED)
+    details.taskEvents = [current, prior]  # Native endpoint's descending order.
+    sdk.workers.get = lambda worker: SimpleNamespace(status='ACTIVE',
+        lastHeartbeatAt=now-timedelta(seconds=45) if worker == 'current' else now)
+    observed = NativeStatusObserver(sdk, clock=lambda: now).observe('native-1')
+    assert observed['last_observed_worker_id'] == 'current'
+    assert selected_observed_worker(observed)['health'] == 'stale'
+    assert selected_observed_worker(observed)['heartbeat_age_seconds'] == 45
+    assert selected_observed_worker({'workers': observed['workers']}) == {}
+    assert selected_observed_worker({'workers': observed['workers'], 'last_observed_worker_id': 'missing'}) == {}
 
 
 def test_unknown_status_and_corrupt_heartbeat_are_unknown():
