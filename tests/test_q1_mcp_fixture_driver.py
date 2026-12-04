@@ -133,6 +133,8 @@ def test_inflight_worker_snapshot_requires_exact_slots_and_two_evictions(tmp_pat
         "source": "hatchet_sdk.workers.list", "phase": "inflight",
         "project_id": "p", "root_run_id": root, "request_id": "req",
         "captured_at": datetime.now(timezone.utc).isoformat(), "workers": workers,
+        "worker_processes": {"coordinator": {"MainPID": "123", "InvocationID": "c"*32},
+                             "agent": {"MainPID": "124", "InvocationID": "a"*32}},
         "native_waits": {"A": {"is_evicted_task_count": 1,
             "durable_evicted_event_count": 1, "running_task_count": 0},
             "B": {"is_evicted_task_count": 1, "durable_evicted_event_count": 1,
@@ -143,6 +145,12 @@ def test_inflight_worker_snapshot_requires_exact_slots_and_two_evictions(tmp_pat
         request_id="req", baseline=baseline)
     assert proof["coordinator_durable_eviction_delta"] is None
     assert proof["native_waits"]["A"]["durable_evicted_event_count"] == 1
+    # Exercise the actual validated projection, not a separately constructed
+    # dictionary: losing these fields previously broke the live restart gate.
+    assert proof["worker_processes"]["coordinator"]["MainPID"] == "123"
+    driver._assert_selective_restart(proof["worker_processes"], {
+        "coordinator": {"MainPID": "125", "InvocationID": "d"*32},
+        "agent": {"MainPID": "124", "InvocationID": "a"*32}})
     document = json.loads(path.read_text())
     document["workers"][1]["evicted_durable_task_count"] = 1
     path.write_text(json.dumps(document))

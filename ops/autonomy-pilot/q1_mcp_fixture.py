@@ -326,8 +326,17 @@ def _verify_slot_snapshot(path: Path, *, project_id: str, root_id: str,
             if c_evictions < baseline_evictions + 2:
                 raise RuntimeError("Q1 did not observe both durable parent waits as coordinator evictions")
             eviction_delta = c_evictions - baseline_evictions
+    processes = document.get("worker_processes")
+    if (not isinstance(processes, dict) or set(processes) != {"coordinator", "agent"}
+            or any(not isinstance(row, dict)
+                or not isinstance(row.get("MainPID"), str) or not row["MainPID"].isdigit()
+                or int(row["MainPID"]) <= 0
+                or re.fullmatch(r"[0-9a-f]{32}", str(row.get("InvocationID", ""))) is None
+                for row in processes.values())):
+        raise RuntimeError("Q1 snapshot lacks complete worker process identities")
     return {"captured_at": document["captured_at"],
             "workers": workers,
+            "worker_processes": processes,
             "native_waits": native_waits,
             "coordinator_durable_eviction_delta": eviction_delta}
 
