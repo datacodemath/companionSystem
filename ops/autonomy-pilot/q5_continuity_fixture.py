@@ -166,12 +166,17 @@ def main(argv=None):
     url, ca, project, persona, route, journal_path = config()
     journal = Journal(journal_path)
     headers = {"Authorization": "Bearer " + os.environ["AUTONOMY_Q5_OPERATOR_TOKEN"]}
-    with httpx.Client(base_url=url, headers=headers, verify=str(ca), timeout=20, trust_env=False) as op:
+    observer_headers = {"Authorization": "Bearer " + os.environ["AUTONOMY_Q5_OBSERVER_TOKEN"]}
+    with httpx.Client(base_url=url, headers=headers, verify=str(ca), timeout=20, trust_env=False) as op, \
+         httpx.Client(base_url=url, headers=observer_headers, verify=str(ca), timeout=20, trust_env=False) as observer:
         tools = {r.get("name") for r in rpc(op, "tools/list").get("tools", [])}
-        needed = {"submit_task", "get_project", "checkpoint_project", "get_run_status", "get_result", "list_runs"}
+        needed = {"submit_task", "checkpoint_project"}
         if not needed <= tools:
             raise RuntimeError("Q5 operator MCP lacks required tools")
-        project_info = call(op, "get_project", {"project_id": project})
+        observer_tools = {r.get("name") for r in rpc(observer, "tools/list").get("tools", [])}
+        if not {"get_project", "get_run_status", "get_result", "list_runs"} <= observer_tools:
+            raise RuntimeError("Q5 observer MCP lacks read-only continuity operations")
+        project_info = call(observer, "get_project", {"project_id": project})
         if project_info.get("project_id") != project:
             raise RuntimeError("Q5 project scope readback mismatch")
         if args.phase == "root1":
@@ -182,7 +187,7 @@ def main(argv=None):
             journal.append("root1_admitted", result)
             deadline = __import__("time").monotonic() + int(os.environ.get("AUTONOMY_Q5_WAIT_SECONDS", "900"))
             while __import__("time").monotonic() < deadline:
-                status = call(op, "get_run_status", {"run_id": result["run_id"]})
+                status = call(observer, "get_run_status", {"run_id": result["run_id"]})
                 if status.get("state") in {"succeeded", "partial", "failed", "blocked", "cancelled", "uncertain"}:
                     break
                 __import__("time").sleep(2)
@@ -190,7 +195,7 @@ def main(argv=None):
                 raise RuntimeError("root1 did not reach a terminal state before the configured bound")
             if status.get("state") != "succeeded":
                 raise RuntimeError("root1 did not succeed; preserve its terminal evidence and stop")
-            prior_result = call(op, "get_result", {"run_id": result["run_id"]})
+            prior_result = call(observer, "get_result", {"run_id": result["run_id"]})
             if not prior_result.get("receipt_hash") or not prior_result.get("task_output"):
                 raise RuntimeError("root1 terminal receipt is missing")
             checkpoint_args = {"project_id": project, "expected_version": project_info["version"],
@@ -208,7 +213,7 @@ def main(argv=None):
         if args.phase == "root2":
             require_fresh(journal, "root2")
             restart_hash = read_restart_evidence(args.restart_evidence)
-            result = call(op, "get_result", {"run_id": root1["run_id"]})
+            result = call(observer, "get_result", {"run_id": root1["run_id"]})
             if not result.get("receipt_hash") or result.get("task_output") is None:
                 raise RuntimeError("root1 terminal result/receipt is absent")
             saved = next((e["data"] for e in journal.rows if e["kind"] == "root1_checkpoint_saved"), None)
@@ -216,8 +221,8 @@ def main(argv=None):
                 raise RuntimeError("root1 receipt differs from the pre-restart saved checkpoint")
             version = saved["checkpoint"].get("version")
             journal.append("root1_verified_after_restart", {"run_id": root1["run_id"], "receipt_hash": result["receipt_hash"], "version": version, "restart_evidence_sha256": restart_hash})
-            current = call(op, "get_project", {"project_id": project})
-            prior = call(op, "get_project", {"project_id": project, "version": version})
+            current = call(observer, "get_project", {"project_id": project})
+            prior = call(observer, "get_project", {"project_id": project, "version": version})
             if prior.get("version") != version or prior.get("checkpoint", {}).get("prior_receipt_hash") != result["receipt_hash"]:
                 raise RuntimeError("Q5 exact previous version/receipt readback mismatch")
             body = {"project_id": project, "persona": persona,
@@ -232,14 +237,14 @@ def main(argv=None):
         root2 = next((e["data"] for e in journal.rows if e["kind"] == "root2_admitted"), None)
         if not root2:
             raise RuntimeError("Q5 journal has no root2 admission")
-        final_status = call(op, "get_run_status", {"run_id": root2["run_id"]})
+        final_status = call(observer, "get_run_status", {"run_id": root2["run_id"]})
         if final_status.get("state") != "succeeded":
             raise RuntimeError("independent architect root is not terminal succeeded")
-        terminal = call(op, "get_result", {"run_id": root2["run_id"]})
+        terminal = call(observer, "get_result", {"run_id": root2["run_id"]})
         digest = terminal.get("receipt_hash")
         if not digest:
             raise RuntimeError("architect terminal receipt is absent")
-        receipt_view = call(op, "get_result", {"run_id": root2["run_id"], "digest": digest})
+        receipt_view = call(observer, "get_result", {"run_id": root2["run_id"], "digest": digest})
         try:
             receipt = json.loads(__import__("base64").b64decode(receipt_view["body_b64"], validate=True))
         except Exception as exc:
@@ -248,11 +253,11 @@ def main(argv=None):
         if (continuity.get("prior_receipt_hash") != next((e["data"]["receipt_hash"] for e in journal.rows if e["kind"] == "root1_verified_after_restart"), None)
                 or not continuity.get("child_run_id") or not continuity.get("child_result_digest")):
             raise RuntimeError("architect receipt does not bind the exact prior receipt and joined child result")
-        listing = call(op, "list_runs", {"project_id": project, "root_run_id": root2["run_id"]})
+        listing = call(observer, "list_runs", {"project_id": project, "root_run_id": root2["run_id"]})
         children = [row for row in listing.get("items", []) if row.get("parent_run_id") == root2["run_id"]]
         if not any(row.get("run_id") == continuity["child_run_id"] for row in children):
             raise RuntimeError("native logical tree has no child bound to the architect receipt")
-        child_status = call(op, "get_run_status", {"run_id": continuity["child_run_id"]})
+        child_status = call(observer, "get_run_status", {"run_id": continuity["child_run_id"]})
         if child_status.get("state") != "succeeded":
             raise RuntimeError("architect child is not terminal succeeded")
         artifact_pairs = [(continuity["prior_run_id"], continuity["prior_receipt_hash"]), (root2["run_id"], digest)]
@@ -261,7 +266,7 @@ def main(argv=None):
         if not already_raced and any(e["kind"] == "checkpoint_race_intent" for e in journal.rows):
             raise RuntimeError("checkpoint race has an unknown disposition; reconcile persisted versions before any further write")
         if not already_raced:
-            live = call(op, "get_project", {"project_id": project})
+            live = call(observer, "get_project", {"project_id": project})
             if len(refs) != 2:
                 raise RuntimeError("Q5 checkpoint race requires two distinct terminal receipt artifacts")
             race_args = []
@@ -283,16 +288,16 @@ def main(argv=None):
             conflicts = [data for data, failed in outcomes if failed and (data.get("error") or {}).get("code") == "conflict"]
             if len(successes) != 1 or len(conflicts) != 1:
                 raise RuntimeError("Q5 expected_version race did not yield exactly one success and one conflict")
-            winner = call(op, "get_project", {"project_id": project})
+            winner = call(observer, "get_project", {"project_id": project})
             if not set(refs) <= set(winner.get("artifact_refs") or []):
                 raise RuntimeError("winning checkpoint lost one or more terminal receipt artifacts")
             journal.append("checkpoint_race_completed", {"version": winner["version"],
                 "winning_candidate": winner["checkpoint"].get("race_candidate"),
                 "receipt_artifacts": refs, "conflict_count": len(conflicts)})
-        project_final = call(op, "get_project", {"project_id": project})
+        project_final = call(observer, "get_project", {"project_id": project})
         final_receipts = []
         for run_id, ref in artifact_pairs:
-            artifact = call(op, "get_result", {"run_id": run_id, "digest": ref})
+            artifact = call(observer, "get_result", {"run_id": run_id, "digest": ref})
             try:
                 artifact_bytes = __import__("base64").b64decode(artifact.get("body_b64", ""), validate=True)
             except Exception as exc:
