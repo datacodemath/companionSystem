@@ -133,7 +133,7 @@ def build_schedule_entry_worker(hatchet: Any, service: Any, *,
     """Register a one-slot, provider-free worker for native schedule admission."""
     workflow = hatchet.workflow(name=workflow_name, input_validator=ScheduleEntryInput)
 
-    @workflow.task(name="admit-scheduled-occurrence", input_validator=ScheduleEntryInput, retries=0,
+    @workflow.task(name="admit-scheduled-occurrence", retries=0,
                    execution_timeout=timedelta(seconds=30))
     def admit_occurrence(value: ScheduleEntryInput, context: Any) -> dict[str, Any]:
         occurrence = inspect_schedule_fire(value, context, hatchet.runs, service)

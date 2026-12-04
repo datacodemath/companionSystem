@@ -6,8 +6,8 @@ import pytest
 from pydantic import BaseModel
 
 from profile_os.autonomy_mcp import GatewayError
-from profile_os.autonomy_native_hatchet import (PinnedHatchetAdapter, ScheduleEntryInput,
-    inspect_schedule_fire)
+from profile_os.autonomy_native_hatchet import (PinnedHatchetAdapter, SCHEDULE_ENTRY_WORKFLOW,
+    ScheduleEntryInput, build_schedule_entry_worker, inspect_schedule_fire)
 
 
 class Envelope(BaseModel):
@@ -259,3 +259,67 @@ def test_child_proof_checks_parent_workflow_and_real_sdk_null_run_edge(defect):
         assert rejected.value.code == 'conflict' and 'sensitive' not in str(rejected.value)
     else:
         assert api.verify_child_native_identity(logical_run_id=child, native_run_id=native_id, native_parent_run_id=parent_id) == payload
+
+
+def test_build_schedule_entry_worker_real_sdk_146_construction():
+    """Verify schedule-entry workflow/worker construction against pinned hatchet-sdk==1.46.0."""
+    import base64
+    import json
+    import time
+    from importlib.metadata import version
+
+    from hatchet_sdk import ClientConfig, Hatchet
+    from hatchet_sdk.config import ClientTLSConfig
+    from hatchet_sdk.runnables.workflow import Workflow
+    from hatchet_sdk.worker.worker import Worker
+
+    assert version("hatchet-sdk") == "1.46.0"
+
+    def _b64(obj: dict) -> str:
+        return base64.urlsafe_b64encode(json.dumps(obj).encode()).rstrip(b"=").decode()
+
+    header = _b64({"alg": "HS256", "typ": "JWT"})
+    payload = _b64({
+        "sub": "00000000-0000-4000-8000-000000000001",
+        "exp": int(time.time()) + 3600,
+        "grpc_broadcast_address": "127.0.0.1:27077",
+        "server_url": "https://127.0.0.1:28889",
+    })
+    token = f"{header}.{payload}.signature"
+    hatchet = Hatchet(config=ClientConfig(
+        token=token,
+        host_port="127.0.0.1:27077",
+        server_url="https://127.0.0.1:28889",
+        tls_config=ClientTLSConfig(strategy="none"),
+    ))
+    admitted = []
+    service = SimpleNamespace(
+        schedule_fire_binding=lambda schedule_id: None,
+        admit_scheduled_occurrence=lambda schedule_id, occ: admitted.append((schedule_id, occ)) or {"admitted": True},
+    )
+
+    workflow, worker = build_schedule_entry_worker(hatchet, service)
+
+    assert isinstance(workflow, Workflow)
+    assert workflow.name == SCHEDULE_ENTRY_WORKFLOW
+    valid_schedule_id = str(uuid4())
+    parsed = workflow.input_validator.validate_python({"schedule_id": valid_schedule_id})
+    assert isinstance(parsed, ScheduleEntryInput)
+    assert parsed.schedule_id == valid_schedule_id
+    with pytest.raises(Exception):
+        workflow.input_validator.validate_python({"schedule_id": valid_schedule_id, "extra": "denied"})
+    assert len(workflow.tasks) == 1
+    task = workflow.tasks[0]
+    assert task.name == "admit-scheduled-occurrence"
+    assert task.retries == 0
+    assert task.execution_timeout == timedelta(seconds=30)
+    proto = workflow.to_proto()
+    assert proto.name == SCHEDULE_ENTRY_WORKFLOW
+    assert [t.readable_id for t in proto.tasks] == ["admit-scheduled-occurrence"]
+
+    assert isinstance(worker, Worker)
+    assert worker.name == "autonomy-schedule-control"
+    assert worker.slot_config.get("default") == 1
+    assert worker.slot_config.get("durable") == 0
+    assert proto.tasks[0].action == f"{SCHEDULE_ENTRY_WORKFLOW}:admit-scheduled-occurrence"
+
