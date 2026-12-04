@@ -474,6 +474,9 @@ def _try_readonly_reconcile(
         "project_id": journal.state["scope"]["project_id"],
         "principal": principal,
         "request_key": request_key,
+        # Preserve the exact raw TaskInput so an authorized operator lookup can
+        # validate it with the core canonical model before matching stored rows.
+        "request_payload": payload_for_hash,
         "payload_sha256": _journal_module().canonical_sha256(payload_for_hash),
     }
     try:
@@ -681,6 +684,7 @@ def build_default_readonly_reconciler(
             project_id=context["project_id"],
             principal=principal,
             request_key=request_key,
+            request_payload=context["request_payload"],
             payload_sha256=context["payload_sha256"],
         )
         if binding is None:

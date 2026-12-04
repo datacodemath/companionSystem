@@ -1164,15 +1164,37 @@ def test_default_reconciler_maps_exact_request_to_core_command_id_then_verifies_
     sdk = SDK()
     monkeypatch.setattr(q4_ev, "build_authenticated_hatchet_client", lambda _env: sdk)
     monkeypatch.setattr(q4, "_native_evidence_module", lambda: q4_ev)
+    raw_payload = {
+        "project_id": "garden-q4",
+        "persona": "limo",
+        "task": {
+            "task_id": "task-1",
+            "parent_id": None,
+            "objective": "Q4 synthetic schedule fixture; no provider or creative work",
+            "repository": "fixture/synthetic-garden",
+            "branch": "main",
+            "base_commit": "0" * 40,
+            "hydration_mode": "workbench",
+            "model": "gpt-5.6-luna",
+            "reasoning_effort": "medium",
+            "deliverable": "synthetic bounded receipt",
+            "acceptance_criteria": ["exercise native scheduling only"],
+        },
+        "when": {"cron": "* * * * *", "timezone": "UTC"},
+    }
     lookup_context = {
         "project_id": "garden-q4",
         "principal": "commissioner",
         "request_key": "q4-cron-client-key",
-        "payload_sha256": "a" * 64,
+        "request_payload": raw_payload,
+        "payload_sha256": q4_journal.canonical_sha256(raw_payload),
     }
 
     def trusted_lookup(**scope):
         assert scope == {"kind": "cron", **lookup_context}
+        # A trusted resolver hashes the raw input independently before validating
+        # TaskInput and comparing the normalized model to its stored canonical row.
+        assert q4_journal.canonical_sha256(scope["request_payload"]) == scope["payload_sha256"]
         return {**lookup_context, "kind": "cron", "logical_schedule_id": sid, "command_id": expected_command_id}
 
     reconcile = q4.build_default_readonly_reconciler(
@@ -1186,6 +1208,35 @@ def test_default_reconciler_maps_exact_request_to_core_command_id_then_verifies_
     assert verified["schedule_id"] == sid
     assert queried[0]["additional_metadata"] == {"autonomy_command_id": expected_command_id}
     assert expected_command_id != lookup_context["request_key"]
+
+
+def test_raw_payload_canonical_task_defaults_and_tamper_checks():
+    # Load the approved TaskInput model from the sibling task-system source without
+    # making the portable runtime harness depend on that checkout at runtime.
+    task_model_path = Path(__file__).resolve().parents[2] / "task-system" / "io_models.py"
+    spec = importlib.util.spec_from_file_location("q4_test_io_models", task_model_path)
+    assert spec and spec.loader
+    models = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = models
+    spec.loader.exec_module(models)
+    TaskInput = models.TaskInput
+
+    raw_task = q4.build_fixture_task(
+        SimpleNamespace(
+            hydration_mode="workbench",
+            model="gpt-5.6-luna",
+            reasoning_effort="medium",
+        ),
+        task_id="task-1",
+    )
+    stored_task = TaskInput.model_validate(raw_task).model_dump(mode="json")
+    # The MCP payload is sparse; core storage adds TaskInput defaults. The lookup
+    # must validate/normalize raw TaskInput rather than compare these dicts directly.
+    assert raw_task != stored_task
+    assert TaskInput.model_validate(raw_task).model_dump(mode="json") == stored_task
+
+    tampered_task = {**raw_task, "objective": "different objective"}
+    assert TaskInput.model_validate(tampered_task).model_dump(mode="json") != stored_task
 
 
 @pytest.mark.parametrize("lookup_result", [None, [{"ambiguous": True}]])
