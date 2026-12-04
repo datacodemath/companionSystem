@@ -590,24 +590,68 @@ def _assert_selective_restart(before: dict, after: dict) -> None:
         raise RuntimeError("full process identities do not prove selective coordinator restart")
 
 
-def _assert_replay_unchanged(before: dict, after: dict, nodes: dict) -> None:
+def _assert_replay_unchanged(before: dict, after: dict, nodes: dict,
+                             expected_claims: list[dict]) -> None:
     if any(before.get(key) != after.get(key) for key in ("project_id", "root_run_id")):
         raise RuntimeError("replay inventory scope changed")
-    logical = {node["run_id"] for node in nodes.values()}
-    expected_native = {node["native_run_id"] for node in nodes.values()}
+    if after.get("replay_observation_seconds", 0) < 5:
+        raise RuntimeError("completed replay lacks its bounded delayed-duplicate observation")
+    by_logical = {node["run_id"]: node for node in nodes.values()}
+    expected_pairs = {(node["run_id"], node["native_run_id"]) for node in nodes.values()}
+    claims = {(row["run_id"], row["turn"], row["attempt_id"], row["receipt_hash"]) for row in expected_claims}
+    if len(claims) != 5:
+        raise RuntimeError("fixed Q1 receipt inventory lacks five unique claims")
+    allowed_turns = {(r["run_id"], r["turn"]) for r in expected_claims}
     for inventory in (before, after):
         rows = inventory["native_runs"]
         ids = [row["native_run_id"] for row in rows]
         if len(set(ids)) != len(ids):
             raise RuntimeError("replay inventory repeats a native run")
-        if any(row.get("run_id") not in logical for row in rows):
+        if any(row.get("run_id") not in by_logical for row in rows):
             raise RuntimeError("native-only orphan or unmatched logical run in Q1 inventory")
-        coordinators = {row["native_run_id"] for row in rows
+        coordinators = {(row["run_id"], row["native_run_id"]) for row in rows
                         if row.get("workflow_name") == "autonomy-coordinator-v1"}
-        if coordinators != expected_native:
-            raise RuntimeError("native coordinator inventory differs from the exact Q1 tree")
-    if before["native_runs"] != after["native_runs"] or before["claims"] != after["claims"]:
-        raise RuntimeError("completed replay changed native inventory or project turn claims")
+        if coordinators != expected_pairs:
+            raise RuntimeError("native coordinator logical/native pairings differ from the Q1 tree")
+        links = inventory.get("native_claim_bindings", [])
+        actual_claims = {(r["run_id"], r["turn"], r["attempt_id"], r["receipt_hash"]) for r in links}
+        if len(links) != 5 or actual_claims != claims:
+            raise RuntimeError("trusted native claim links differ from exact receipt/attempt inventory")
+        linked_native = {r["native_activity_id"] for r in links}
+        if len(linked_native) != 5 or any(not isinstance(n, str) or not n for n in linked_native):
+            raise RuntimeError("claim inventory has missing or repeated native activity bindings")
+        agent_native = set();binding_counts = {rid: 0 for rid in by_logical}
+        for row in rows:
+            node = by_logical[row["run_id"]];name = row.get("workflow_name")
+            if row.get("status") != "COMPLETED":
+                raise RuntimeError("Q1 inventory includes unfinished or failed native execution")
+            if name == "autonomy-coordinator-v1":
+                if (row.get("parent_run_id") != node.get("parent_run_id")
+                        or row.get("parent_task_external_id") != node.get("native_parent_run_id")):
+                    raise RuntimeError("native coordinator parent edge differs from the logical tree")
+                continue
+            if row.get("parent_task_external_id") != node["native_run_id"]:
+                raise RuntimeError("ordinary native activity lacks its exact coordinator parent")
+            if name == "autonomy-bind-native-run-v1":
+                binding_counts[row["run_id"]] += 1
+            elif name == "autonomy-agent-turn-v1":
+                if type(row.get("turn")) is not int or (row["run_id"], row["turn"]) not in allowed_turns:
+                    raise RuntimeError("native activity has an unexpected logical turn")
+                if row.get("failure_code") == "technical_deferred:host_slot_busy":
+                    if row["native_run_id"] in linked_native:
+                        raise RuntimeError("deferred native activity has a provider launch claim")
+                else:
+                    agent_native.add(row["native_run_id"])
+                    link = next((r for r in links if r["native_activity_id"] == row["native_run_id"]), None)
+                    if link is None or link["run_id"] != row["run_id"] or link["turn"] != row.get("turn"):
+                        raise RuntimeError("native execution does not bind this exact logical provider turn")
+            else:
+                raise RuntimeError("unexpected workflow type in fixed Q1 native tree")
+        if agent_native != linked_native or any(count != 1 for count in binding_counts.values()):
+            raise RuntimeError("native execution/binding inventory is not exhaustive")
+    for key in ("native_runs", "claims", "native_claim_bindings"):
+        if before[key] != after[key]:
+            raise RuntimeError("completed replay changed native inventory or project turn claims")
 
 
 def _verify_tree(observer: httpx.Client, project_id: str, root_id: str, *, baseline_run_ids: set[str]) -> dict:
@@ -657,6 +701,7 @@ def _verify_receipts(observer: httpx.Client, project_id: str, nodes: dict[str, d
     expected_turns = {"root": {0, 1}, "B": {0, 1}, "C": {0}}
     per_run = {}
     intervals = []
+    claim_bindings = []
     for label, row in nodes.items():
         run_id = row["run_id"]
         attempts = _metrics_for(observer, project_id, run_id)
@@ -673,6 +718,8 @@ def _verify_receipts(observer: httpx.Client, project_id: str, nodes: dict[str, d
             metadata = receipt.get("execution_metadata", {})
             if metadata.get("fixture_turn") not in expected_turns[label]:
                 raise RuntimeError(f"{label} receipt has an unexpected fixture turn number")
+            claim_bindings.append({"run_id": run_id, "turn": metadata["fixture_turn"],
+                                   "attempt_id": attempt["attempt_id"], "receipt_hash": attempt["receipt_hash"]})
             start = datetime.fromisoformat(metadata["fixture_started_at"].replace("Z", "+00:00"))
             end = datetime.fromisoformat(metadata["fixture_finished_at"].replace("Z", "+00:00"))
             if (start.tzinfo is None or end.tzinfo is None or end <= start
@@ -718,7 +765,8 @@ def _verify_receipts(observer: httpx.Client, project_id: str, nodes: dict[str, d
                        root_id=nodes["root"]["run_id"], expected=expected_claims)
     return {"attempts": len(intervals), "intervals": len(intervals),
             "receipt_hashes": [nodes[label]["receipt_hash"] for label in nodes],
-            "raw_claim_rows": sum(len(turns) for turns in expected_claims.values())}
+            "raw_claim_rows": sum(len(turns) for turns in expected_claims.values()),
+            "claim_bindings": sorted(claim_bindings, key=lambda row: (row["run_id"], row["turn"]))}
 
 
 def _unknown_disposition(observer: httpx.Client, project_id: str, operator: httpx.Client,
@@ -865,7 +913,7 @@ def main() -> int:
             if replay_result.get("receipt_hash") != root_result["receipt_hash"] or len(_metrics_for(observer, project_id, root_id)) != 2:
                 raise RuntimeError("completed replay changed receipt or executed another root turn")
             replay_after = _request_replay_inventory(evidence_path, "after", project_id, root_id)
-            _assert_replay_unchanged(replay_before, replay_after, nodes)
+            _assert_replay_unchanged(replay_before, replay_after, nodes, receipt_proof["claim_bindings"])
             _assert_selective_restart(worker_slots.get("worker_processes", {}), replay_after.get("worker_processes", {}))
             if _project_run_ids(observer, project_id) != project_before:
                 raise RuntimeError("completed replay changed the full project run inventory")

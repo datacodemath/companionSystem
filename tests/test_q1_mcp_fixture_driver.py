@@ -213,21 +213,55 @@ def test_receipt_reader_accepts_exact_digest_artifact_and_turn_shapes(receipt_me
             driver._receipt_for_attempt(client,"root",digest)
 
 
-@pytest.mark.parametrize('defect', [None, 'orphan', 'extra_claim', 'wrong_coordinator'])
-def test_completed_replay_requires_unchanged_full_native_and_claim_inventories(defect):
+def _replay_case():
+    nodes = {}; rows = []; claims = []; links = []
+    for label, parent, turns in [('A', None, [0, 1]), ('B', 'A', [0, 1]), ('C', 'B', [0])]:
+        native = 'n' + label
+        nodes[label] = {'run_id': label, 'native_run_id': native, 'parent_run_id': parent,
+                        'native_parent_run_id': 'n' + parent if parent else None}
+        rows.append({'run_id': label, 'native_run_id': native, 'workflow_name': 'autonomy-coordinator-v1',
+                     'parent_run_id': parent, 'parent_task_external_id': 'n' + parent if parent else None, 'status': 'COMPLETED'})
+        rows.append({'run_id': label, 'native_run_id': 'bind' + label, 'workflow_name': 'autonomy-bind-native-run-v1',
+                     'parent_task_external_id': native, 'status': 'COMPLETED'})
+        for turn in turns:
+            activity = label + str(turn)
+            row = {'run_id': label, 'turn': turn, 'attempt_id': 'attempt' + activity, 'receipt_hash': 'a'*64}
+            claims.append(row); links.append({**row, 'native_activity_id': activity})
+            rows.append({'run_id': label, 'native_run_id': activity, 'workflow_name': 'autonomy-agent-turn-v1',
+                         'parent_task_external_id': native, 'turn': turn, 'status': 'COMPLETED', 'failure_code': None})
+    return nodes, claims, {'project_id': 'project', 'root_run_id': 'A', 'native_runs': rows,
+                          'claims': claims, 'native_claim_bindings': links, 'replay_observation_seconds': 5}
+
+
+@pytest.mark.parametrize('defect', [None, 'orphan', 'extra_claim', 'swapped_mapping', 'extra_activity',
+    'missing_binding', 'failed_native', 'wrong_parent', 'deferred', 'bad_deferred_turn', 'unsettled'])
+def test_completed_replay_requires_exact_native_pairings_claims_and_activity_inventory(defect):
     import copy
-    nodes = {'root': {'run_id': 'logical', 'native_run_id': 'native'}}
-    before = {'project_id': 'project', 'root_run_id': 'logical',
-        'native_runs': [{'run_id': 'logical', 'native_run_id': 'native', 'workflow_name': 'autonomy-coordinator-v1'}],
-        'claims': [{'run_id': 'logical', 'turn': 0, 'attempt_id': 'attempt'}]}
+    nodes, claims, before = _replay_case()
     after = copy.deepcopy(before)
     if defect == 'orphan': after['native_runs'].append({'run_id': 'hidden', 'native_run_id': 'orphan'})
-    if defect == 'extra_claim': after['claims'].append({'run_id': 'child', 'turn': 2, 'attempt_id': 'extra'})
-    if defect == 'wrong_coordinator': after['native_runs'][0]['native_run_id'] = 'another'
-    if defect:
-        with pytest.raises(RuntimeError): driver._assert_replay_unchanged(before, after, nodes)
+    if defect == 'extra_claim': after['claims'].append({'run_id': 'A', 'turn': 2, 'attempt_id': 'extra'})
+    if defect == 'swapped_mapping':
+        for inv in [before, after]:
+            for row in inv['native_runs']:
+                if row.get('workflow_name') == 'autonomy-coordinator-v1' and row['run_id'] in {'A', 'B'}:
+                    row['native_run_id'] = 'nB' if row['run_id'] == 'A' else 'nA'
+    if defect in {'extra_activity', 'deferred', 'bad_deferred_turn'}:
+        extra = {'run_id': 'A', 'native_run_id': 'extra', 'workflow_name': 'autonomy-agent-turn-v1',
+                 'parent_task_external_id': 'nA', 'turn': 99 if defect == 'bad_deferred_turn' else 0,
+                 'status': 'COMPLETED', 'failure_code': None if defect == 'extra_activity' else 'technical_deferred:host_slot_busy'}
+        before['native_runs'].append(extra); after['native_runs'].append(dict(extra))
+    if defect == 'missing_binding':
+        for inv in [before, after]: inv['native_runs'] = [r for r in inv['native_runs'] if r['native_run_id'] != 'bindC']
+    if defect == 'failed_native':
+        for inv in [before, after]: inv['native_runs'][0]['status'] = 'FAILED'
+    if defect == 'wrong_parent':
+        for inv in [before, after]: inv['native_runs'][0]['parent_task_external_id'] = 'wrong'
+    if defect == 'unsettled': after['replay_observation_seconds'] = 0
+    if defect not in {None, 'deferred'}:
+        with pytest.raises(RuntimeError): driver._assert_replay_unchanged(before, after, nodes, claims)
     else:
-        driver._assert_replay_unchanged(before, after, nodes)
+        driver._assert_replay_unchanged(before, after, nodes, claims)
 
 
 @pytest.mark.parametrize('defect', [None, 'same_coordinator', 'agent_restarted', 'missing'])

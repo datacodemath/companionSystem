@@ -215,9 +215,9 @@ def test_child_binding_checks_native_workflow_envelope_and_parent_task_edge():
     payload = dict(project_id='project', task_id='child', run_id=child, root_run_id=root, parent_run_id=root)
     native = SimpleNamespace(metadata=SimpleNamespace(id=native_id), workflow_id='workflow-id',
         parent_task_external_id=parent_task, input=payload, additional_metadata={'hatchet__parent_workflow_run_id': parent_id})
-    parent = SimpleNamespace(metadata=SimpleNamespace(id=parent_id), input={**payload, 'run_id': root, 'task_id': 'root', 'parent_run_id': None})
+    parent = SimpleNamespace(metadata=SimpleNamespace(id=parent_id), workflow_id='parent-workflow', input={**payload, 'run_id': root, 'task_id': 'root', 'parent_run_id': None})
     api.hatchet.runs = SimpleNamespace(get=lambda rid: SimpleNamespace(run=native, tasks=[SimpleNamespace(workflow_run_external_id=native_id, parent_task_external_id=parent_task)]) if rid == native_id else
-        SimpleNamespace(run=parent, tasks=[SimpleNamespace(task_external_id=parent_task)]))
+        SimpleNamespace(run=parent, tasks=[SimpleNamespace(task_external_id=parent_task, workflow_run_external_id=parent_id)]))
     api.hatchet.workflows = SimpleNamespace(get=lambda _: SimpleNamespace(name='autonomy-coordinator-v1'))
     proof = api.verify_child_native_identity(logical_run_id=child, native_run_id=native_id, native_parent_run_id=parent_id)
     assert proof == payload
@@ -228,3 +228,32 @@ def test_child_binding_checks_native_workflow_envelope_and_parent_task_edge():
     native.workflow_id = None
     with pytest.raises(GatewayError, match='identity missing'):
         api.verify_child_native_identity(logical_run_id=child, native_run_id=native_id, native_parent_run_id=parent_id)
+
+
+@pytest.mark.parametrize('defect', [None, 'parent_workflow', 'parent_task_owner', 'contradictory_edges', 'child_edge', 'reserved_parent', 'invalid_envelope'])
+def test_child_proof_checks_parent_workflow_and_real_sdk_null_run_edge(defect):
+    api, _, _ = adapter()
+    root, child, native_id, parent_id, parent_task = (str(uuid4()) for _ in range(5))
+    payload = dict(project_id='project', task_id='child', run_id=child, root_run_id=root, parent_run_id=root)
+    native = SimpleNamespace(metadata=SimpleNamespace(id=native_id), workflow_id='child-workflow',
+        parent_task_external_id=None, input=payload, additional_metadata={'hatchet__parent_workflow_run_id': parent_id})
+    parent = SimpleNamespace(metadata=SimpleNamespace(id=parent_id), workflow_id='parent-workflow',
+        input={**payload, 'run_id': root, 'task_id': 'root', 'parent_run_id': None})
+    child_task = SimpleNamespace(workflow_run_external_id=native_id, parent_task_external_id=parent_task)
+    parent_task_row = SimpleNamespace(task_external_id=parent_task, workflow_run_external_id=parent_id)
+    parent_details = SimpleNamespace(run=parent, tasks=[parent_task_row])
+    if defect == 'parent_task_owner': parent_task_row.workflow_run_external_id = 'wrong-parent-owner'
+    if defect == 'contradictory_edges':
+        other = str(uuid4()); native.parent_task_external_id = other
+        parent_details.tasks.append(SimpleNamespace(task_external_id=other, workflow_run_external_id=parent_id))
+    if defect == 'child_edge': child_task.parent_task_external_id = str(uuid4())
+    if defect == 'reserved_parent': native.additional_metadata['hatchet__parent_workflow_run_id'] = str(uuid4())
+    if defect == 'invalid_envelope': parent.input['task_id'] = {'sensitive': 'never expose native validation input'}
+    api.hatchet.runs = SimpleNamespace(get=lambda rid: SimpleNamespace(run=native, tasks=[child_task]) if rid == native_id else parent_details)
+    api.hatchet.workflows = SimpleNamespace(get=lambda wid: SimpleNamespace(name='wrong-workflow' if defect == 'parent_workflow' and wid == 'parent-workflow' else 'autonomy-coordinator-v1'))
+    if defect:
+        with pytest.raises(GatewayError) as rejected:
+            api.verify_child_native_identity(logical_run_id=child, native_run_id=native_id, native_parent_run_id=parent_id)
+        assert rejected.value.code == 'conflict' and 'sensitive' not in str(rejected.value)
+    else:
+        assert api.verify_child_native_identity(logical_run_id=child, native_run_id=native_id, native_parent_run_id=parent_id) == payload

@@ -199,6 +199,20 @@ class PinnedHatchetAdapter:
                 "root_run_id": value.root_run_id, "project_id": value.project_id,
                 "task_id": value.task_id}
 
+    def _require_coordinator_identity(self, native: Any, role: str) -> None:
+        name = (getattr(getattr(native, "metadata", None), "workflow_name", None)
+                or getattr(native, "workflow_name", None))
+        if name is None:
+            workflow_id = getattr(native, "workflow_id", None)
+            if not workflow_id:
+                raise GatewayError("conflict", "native " + role + " workflow identity missing")
+            try:
+                name = self.hatchet.workflows.get(workflow_id).name
+            except Exception as exc:
+                raise GatewayError("unavailable", "native workflow identity observation unavailable") from exc
+        if name != COORDINATOR_WORKFLOW:
+            raise GatewayError("conflict", "native " + role + " is not the registered coordinator")
+
     def verify_child_native_identity(self, *, logical_run_id: str,
                                      native_run_id: str, native_parent_run_id: str) -> dict[str, Any]:
         """Prove the engine's exact coordinator envelope and parent task edge."""
@@ -207,24 +221,27 @@ class PinnedHatchetAdapter:
         native = getattr(details, "run", None)
         if getattr(getattr(native, "metadata", None), "id", None) != native_run_id:
             raise GatewayError("conflict", "native child identity mismatch")
-        name = (getattr(getattr(native, "metadata", None), "workflow_name", None)
-                or getattr(native, "workflow_name", None))
-        if name is None:
-            workflow_id = getattr(native, "workflow_id", None)
-            if not workflow_id:
-                raise GatewayError("conflict", "native child workflow identity missing")
-            name = self.hatchet.workflows.get(workflow_id).name
-        if name != COORDINATOR_WORKFLOW:
-            raise GatewayError("conflict", "native child is not the registered coordinator")
-        payload = _unwrap_native_input(getattr(native, "input", None))
-        value = self.input_model.model_validate(payload)
+        self._require_coordinator_identity(native, "child")
+        try:
+            payload = _unwrap_native_input(getattr(native, "input", None))
+            value = self.input_model.model_validate(payload)
+        except GatewayError:
+            raise
+        except Exception as exc:
+            raise GatewayError("conflict", "native child coordinator envelope is invalid") from exc
         if value.run_id != logical_run_id or not value.parent_run_id or value.root_run_id == logical_run_id:
             raise GatewayError("conflict", "native child coordinator ancestry mismatch")
         parent_details = self.hatchet.runs.get(native_parent_run_id)
         parent = getattr(parent_details, "run", None)
         if getattr(getattr(parent, "metadata", None), "id", None) != native_parent_run_id:
             raise GatewayError("conflict", "native parent identity mismatch")
-        parent_input = self.input_model.model_validate(_unwrap_native_input(getattr(parent, "input", None)))
+        self._require_coordinator_identity(parent, "parent")
+        try:
+            parent_input = self.input_model.model_validate(_unwrap_native_input(getattr(parent, "input", None)))
+        except GatewayError:
+            raise
+        except Exception as exc:
+            raise GatewayError("conflict", "native parent coordinator envelope is invalid") from exc
         tasks = getattr(parent_details, "tasks", None) or []
         parent_task = getattr(native, "parent_task_external_id", None)
         parent_tasks = {getattr(task, "task_external_id", None) for task in tasks}
@@ -239,8 +256,9 @@ class PinnedHatchetAdapter:
         if (parent_input.run_id != value.parent_run_id
                 or parent_input.project_id != value.project_id
                 or parent_input.root_run_id != value.root_run_id
-                or not tasks or len(tasks) > 8 or not edge_proven
-                or (parent_task is not None and parent_task not in parent_tasks)
+                or len(tasks) != 1 or not edge_proven
+                or getattr(tasks[0], "workflow_run_external_id", None) != native_parent_run_id
+                or (parent_task is not None and parent_task != getattr(child_tasks[0], "parent_task_external_id", None))
                 or additional.get("hatchet__parent_workflow_run_id") != native_parent_run_id):
             raise GatewayError("conflict", "native child lacks the exact parent coordinator task edge")
         return {key: getattr(value, key) for key in
