@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 import uuid
 
 FIXTURE_REPOSITORY = "fixture/q5-continuity"
@@ -89,6 +90,14 @@ def read_restore_evidence(path: Path) -> tuple[dict, str]:
         raise RuntimeError("backup restore digest is absent, unequal, or unverified")
     return evidence, hashlib.sha256(path.read_bytes()).hexdigest()
 
+
+def final_state_digest(project: dict, receipts: list[dict]) -> str:
+    state = {key: project.get(key) for key in (
+        "project_id", "version", "objective", "checkpoint", "open_questions",
+        "next_action", "state", "artifact_refs")}
+    artifact_rows = sorted(receipts, key=lambda row: (row["run_id"], row["digest"]))
+    return hashlib.sha256(canonical({"project": state, "receipt_artifacts": artifact_rows})).hexdigest()
+
 def rpc(client, method, params=None):
     packet = {"jsonrpc": "2.0", "id": str(uuid.uuid4()), "method": method}
     if params is not None:
@@ -106,6 +115,11 @@ def call(client, name, args):
     if result.get("isError"):
         raise RuntimeError(f"MCP {name} failed")
     return result.get("structuredContent") or {}
+
+
+def call_allow_error(client, name, args):
+    result = rpc(client, "tools/call", {"name": name, "arguments": args})
+    return result.get("structuredContent") or {}, bool(result.get("isError"))
 
 
 def task(route, *, objective="Q5 continuity seed; no provider or creative work", context=None, parent_id=None):
@@ -241,11 +255,60 @@ def main(argv=None):
         child_status = call(op, "get_run_status", {"run_id": continuity["child_run_id"]})
         if child_status.get("state") != "succeeded":
             raise RuntimeError("architect child is not terminal succeeded")
+        artifact_pairs = [(continuity["prior_run_id"], continuity["prior_receipt_hash"]), (root2["run_id"], digest)]
+        refs = sorted({ref for _, ref in artifact_pairs})
+        already_raced = any(e["kind"] == "checkpoint_race_completed" for e in journal.rows)
+        if not already_raced and any(e["kind"] == "checkpoint_race_intent" for e in journal.rows):
+            raise RuntimeError("checkpoint race has an unknown disposition; reconcile persisted versions before any further write")
+        if not already_raced:
+            live = call(op, "get_project", {"project_id": project})
+            if len(refs) != 2:
+                raise RuntimeError("Q5 checkpoint race requires two distinct terminal receipt artifacts")
+            race_args = []
+            for side in ("left", "right"):
+                body = {"project_id": project, "expected_version": live["version"],
+                    "checkpoint": {"race_candidate": side, "root1_receipt": refs[0], "root2_receipt": refs[1]},
+                    "open_questions": ["Resolve the checkpoint race winner without losing either candidate receipt."],
+                    "next_action": "review winning checkpoint and preserved receipts", "state": "active",
+                    "artifact_refs": refs, "request_key": f"q5-race-{root2['run_id']}-{side}"}
+                journal.append("checkpoint_race_intent", body)
+                race_args.append(body)
+
+            def race_one(body):
+                with httpx.Client(base_url=url, headers=headers, verify=str(ca), timeout=20, trust_env=False) as client:
+                    return call_allow_error(client, "checkpoint_project", body)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                outcomes = list(pool.map(race_one, race_args))
+            successes = [data for data, failed in outcomes if not failed]
+            conflicts = [data for data, failed in outcomes if failed and (data.get("error") or {}).get("code") == "conflict"]
+            if len(successes) != 1 or len(conflicts) != 1:
+                raise RuntimeError("Q5 expected_version race did not yield exactly one success and one conflict")
+            winner = call(op, "get_project", {"project_id": project})
+            if not set(refs) <= set(winner.get("artifact_refs") or []):
+                raise RuntimeError("winning checkpoint lost one or more terminal receipt artifacts")
+            journal.append("checkpoint_race_completed", {"version": winner["version"],
+                "winning_candidate": winner["checkpoint"].get("race_candidate"),
+                "receipt_artifacts": refs, "conflict_count": len(conflicts)})
         expected = evidence["live_final_digest"]
+        project_final = call(op, "get_project", {"project_id": project})
+        final_receipts = []
+        for run_id, ref in artifact_pairs:
+            artifact = call(op, "get_result", {"run_id": run_id, "digest": ref})
+            try:
+                artifact_bytes = __import__("base64").b64decode(artifact.get("body_b64", ""), validate=True)
+            except Exception as exc:
+                raise RuntimeError("checkpoint race receipt artifact bytes are unavailable") from exc
+            body_hash = hashlib.sha256(artifact_bytes).hexdigest()
+            if artifact.get("digest") != ref or body_hash != ref:
+                raise RuntimeError("checkpoint race receipt artifact is missing or out of scope")
+            final_receipts.append({"run_id": run_id, "digest": ref, "body_sha256": body_hash})
+        actual_live_digest = final_state_digest(project_final, final_receipts)
+        if expected != actual_live_digest:
+            raise RuntimeError("operator live-state digest differs from current scoped MCP readback")
         journal.append("restore_verified", {"evidence_sha256": restore_hash, "final_digest": expected})
         print(json.dumps({"phase": "audit", "fixture_only": True, "native_q5_qualified": False,
                           "architect_run_id": root2["run_id"], "child_run_id": continuity["child_run_id"],
-                          "root1_receipt": continuity["prior_receipt_hash"], "restore_digest": expected}))
+                          "root1_receipt": continuity["prior_receipt_hash"], "live_restore_digest": actual_live_digest}))
         return 0
 
 

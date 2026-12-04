@@ -51,6 +51,17 @@ def test_q5_driver_fences_duplicate_unknown_and_missing_restart_restore_evidence
         q5_driver.read_restore_evidence(restore)
 
 
+def test_q5_final_digest_is_canonical_and_binds_project_and_receipt_artifacts():
+    project = {"project_id": "p", "version": 3, "objective": "o", "checkpoint": {"receipt": "a"},
+        "open_questions": [], "next_action": "done", "state": "active", "artifact_refs": ["a" * 64, "b" * 64]}
+    artifacts = [{"run_id": "r2", "digest": "b" * 64, "body_sha256": "b" * 64},
+                 {"run_id": "r1", "digest": "a" * 64, "body_sha256": "a" * 64}]
+    digest = q5_driver.final_state_digest(project, artifacts)
+    assert digest == q5_driver.final_state_digest(project, list(reversed(artifacts)))
+    project["version"] = 4
+    assert digest != q5_driver.final_state_digest(project, artifacts)
+
+
 def _task(TaskInput, objective="Q5 continuity seed; no provider or creative work"):
     return TaskInput(task_id=str(uuid4()), parent_id=None, objective=objective,
         repository="fixture/q5-continuity", branch="q5-fixture", base_commit="0" * 40,
