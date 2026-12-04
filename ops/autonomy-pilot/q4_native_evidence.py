@@ -55,7 +55,7 @@ MAX_PAGES_PER_SCHEDULE = 10
 MAX_TOTAL_RUNS_PER_SCHEDULE = PAGE_SIZE * MAX_PAGES_PER_SCHEDULE
 MAX_TASK_EVENT_PAGES = 10
 VALID_MISFIRE_CLASSIFICATIONS = frozenset({"skipped_no_backfill", "engine_delayed_fire"})
-DISABLED_TRIGGER_STATES = frozenset({"deleted_404", "disabled"})
+DISABLED_TRIGGER_STATES = frozenset({"deleted_404", "deleted_verified_absent", "disabled"})
 FORBIDDEN_PAYLOAD_KEYS = frozenset(
     {
         "prompt",
@@ -677,11 +677,18 @@ def _read_schedule_runs(
     return exported, True
 
 
-def inspect_native_trigger_state(hatchet: Any, native_trigger_id: str) -> dict[str, Any]:
-    """Authenticate exact trigger state; ONLY a definite HTTP 404 is treated as deleted.
+def inspect_native_trigger_state(
+    hatchet: Any,
+    native_trigger_id: str,
+    *,
+    schedule_id: str | None = None,
+) -> dict[str, Any]:
+    """Authenticate exact trigger state; ONLY a definite HTTP 404 or an HTTP 200 empty
+    scoped cron listing (after Hatchet Lite 0.120.24's 500 on deleted cron GET) is
+    treated as deleted.
 
-    Timeout, auth (401/403), 5xx, or other transport errors return ``unknown_error``
-    and NEVER pass as deleted or disabled.
+    Timeout, auth (401/403), unverified 5xx, or other transport errors return
+    ``unknown_error`` and NEVER pass as deleted or disabled.
     """
     kind, sep, ident = native_trigger_id.partition(":")
     if not sep or kind not in {"once", "cron"} or not ident.strip():
@@ -692,9 +699,26 @@ def inspect_native_trigger_state(hatchet: Any, native_trigger_id: str) -> dict[s
     except Exception as exc:
         if _is_definite_404(exc):
             return {"state": "deleted_404", "http_status": 404, "error_type": None}
+        status = _http_status_from_exception(exc)
+        if kind == "cron" and status == 500 and isinstance(schedule_id, str) and schedule_id.strip():
+            # Hatchet Lite 0.120.24 returns HTTP 500 on cron.get(deleted_id).
+            # Verify absence via an authenticated HTTP-200 scoped cron.list readback.
+            try:
+                listing = client.list(
+                    additional_metadata={"autonomy_schedule_id": schedule_id},
+                    limit=PAGE_SIZE,
+                )
+                rows = getattr(listing, "rows", None) or []
+                more = _has_more_pages(getattr(listing, "pagination", None), len(rows), PAGE_SIZE)
+                if not more and not any(
+                    getattr(getattr(row, "metadata", None), "id", None) == ident for row in rows
+                ):
+                    return {"state": "deleted_verified_absent", "http_status": 200, "error_type": None}
+            except Exception:
+                pass
         return {
             "state": "unknown_error",
-            "http_status": _http_status_from_exception(exc),
+            "http_status": status,
             "error_type": type(exc).__name__,
         }
     if ref is None:
@@ -887,8 +911,8 @@ def export_native_evidence(
         pagination_complete = pagination_complete and complete
         native_runs.extend(runs_for_sid)
 
-    once_trig = inspect_native_trigger_state(hatchet, once_native_trigger_id)
-    cron_trig = inspect_native_trigger_state(hatchet, cron_native_trigger_id)
+    once_trig = inspect_native_trigger_state(hatchet, once_native_trigger_id, schedule_id=once_schedule_id)
+    cron_trig = inspect_native_trigger_state(hatchet, cron_native_trigger_id, schedule_id=cron_schedule_id)
     schedules: dict[str, dict[str, Any]] = {
         once_schedule_id: {
             "kind": "once",
@@ -913,7 +937,7 @@ def export_native_evidence(
         restart_trigger_id = str(restart_window.get("restart_native_trigger_id") or "")
         if not restart_trigger_id:
             raise ValueError("restart_window.restart_native_trigger_id is required")
-        r_trig = inspect_native_trigger_state(hatchet, restart_trigger_id)
+        r_trig = inspect_native_trigger_state(hatchet, restart_trigger_id, schedule_id=restart_schedule_id)
         schedules[restart_schedule_id] = {
             "kind": "cron",
             "native_trigger_id": restart_trigger_id,
@@ -1073,7 +1097,7 @@ def validate_native_evidence(
         state = sched_obj.get("trigger_state")
         if state == "deleted_404":
             return sched_obj.get("trigger_http_status") == 404
-        if state == "disabled":
+        if state in {"deleted_verified_absent", "disabled"}:
             return sched_obj.get("trigger_http_status") == 200
         return False
 

@@ -1570,3 +1570,45 @@ def test_q4_real_postgres_schedule_and_actual_fixture_factory_lifecycle_without_
             os.environ["AUTONOMY_Q4_FIXTURE_ONLY"] = old_opt_in
         with psycopg.connect(dsn, autocommit=True) as conn:
             conn.execute(f'DROP SCHEMA "{schema}" CASCADE')
+
+
+def test_inspect_native_trigger_state_verifies_deleted_cron_via_scoped_list():
+    ev = q4_ev
+
+    class HttpErr(Exception):
+        def __init__(self, status):
+            super().__init__(f"HTTP {status}")
+            self.status = status
+
+    sid = str(uuid4())
+    tid = str(uuid4())
+    # 500 on cron.get + 200 empty scoped cron.list -> deleted_verified_absent
+    hatchet_absent = SimpleNamespace(
+        cron=SimpleNamespace(
+            get=lambda _id: (_ for _ in ()).throw(HttpErr(500)),
+            list=lambda **kw: SimpleNamespace(rows=[], pagination=SimpleNamespace(current_page=1, num_pages=0)),
+        )
+    )
+    res = ev.inspect_native_trigger_state(hatchet_absent, f"cron:{tid}", schedule_id=sid)
+    assert res == {"state": "deleted_verified_absent", "http_status": 200, "error_type": None}
+
+    # 500 on cron.get + 500 on cron.list -> still unknown_error (fail closed)
+    hatchet_broken = SimpleNamespace(
+        cron=SimpleNamespace(
+            get=lambda _id: (_ for _ in ()).throw(HttpErr(500)),
+            list=lambda **kw: (_ for _ in ()).throw(HttpErr(500)),
+        )
+    )
+    res2 = ev.inspect_native_trigger_state(hatchet_broken, f"cron:{tid}", schedule_id=sid)
+    assert res2["state"] == "unknown_error" and res2["http_status"] == 500
+
+    # 401 on cron.get -> never falls back to list, returns unknown_error
+    hatchet_unauth = SimpleNamespace(
+        cron=SimpleNamespace(
+            get=lambda _id: (_ for _ in ()).throw(HttpErr(401)),
+            list=lambda **kw: (_ for _ in ()).throw(AssertionError("should not call list on 401")),
+        )
+    )
+    res3 = ev.inspect_native_trigger_state(hatchet_unauth, f"cron:{tid}", schedule_id=sid)
+    assert res3["state"] == "unknown_error" and res3["http_status"] == 401
+
