@@ -95,8 +95,16 @@ def test_q5_real_postgres_checkpoint_cas_restart_readback_scope_and_replay(monke
         return conn
 
     try:
+        class StubNativeAdapter:
+            def verify_root_native_identity(self, *, logical_run_id, native_run_id):
+                with connect() as conn:
+                    row = conn.execute("SELECT project_id,task_id FROM autonomy_runs WHERE run_id=%s", (logical_run_id,)).fetchone()
+                return {"run_id": logical_run_id, "root_run_id": logical_run_id,
+                        "project_id": row["project_id"], "task_id": row["task_id"]}
+
         service = PostgresAutonomyService(connect, canonical_task_model=TaskInput,
-            canonical_output_model=TaskOutput, fixture_receipts_allowed=False)
+            canonical_output_model=TaskOutput, fixture_receipts_allowed=False,
+            native_adapter=StubNativeAdapter())
         service.bootstrap()
         project = "q5-" + uuid4().hex
         service.seed_project(project, "isolated", "Q5 continuity fixture", {"checkpoint": "initial"}, route_policy={
@@ -106,6 +114,7 @@ def test_q5_real_postgres_checkpoint_cas_restart_readback_scope_and_replay(monke
         service.grant_project("operator", project, ["submit", "read", "checkpoint"], ["limo"])
         service.grant_project("observer", project, ["read"], ["limo"])
         service.grant_project("architect", project, ["submit", "read", "checkpoint"], ["limo"])
+        service.grant_project("fixture-worker", project, ["spawn"], ["limo"])
         gateway = AutonomyMCPGateway(service=service, task_input_model=TaskInput,
             turn_capability=lambda *_: None)
 
@@ -122,7 +131,57 @@ def test_q5_real_postgres_checkpoint_cas_restart_readback_scope_and_replay(monke
         status1 = gateway.call("observer", "get_run_status", {"run_id": root1["run_id"]})
         assert status1["project_version_read"] == 1
 
-        receipt_hash = "1" * 64
+        service.bind_root_native(root1["run_id"], "q5-native-" + root1["run_id"])
+        from autonomy_hatchet import TurnInput
+        from autonomy_worker_runtime import BoundRunner, TrustedTurnContext, WorkerTurnContext
+        from tests.fixtures.runtime import q5_fixture_factory
+        from types import SimpleNamespace
+        from datetime import datetime, timedelta, timezone
+        import base64
+        import hashlib
+        import json
+        import subprocess
+        task_admitted = seed
+        deadline = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
+        value = TurnInput(project_id=project, task_id=task_admitted.task_id, run_id=root1["run_id"],
+            root_run_id=root1["run_id"], deadline_at=deadline, depth=0, turn=0, result_refs=[])
+        attempt_id = str(uuid4())
+        trusted = TrustedTurnContext(task=task_admitted, profile_id="limo", profile_mode="workbench",
+            hydration_mode="workbench", canonical_task_hydration_mode="workbench",
+            authorized_packet={"scope": "q5_fixture"}, attempt_id=attempt_id, attempt_no=1,
+            native_activity_id="act-" + attempt_id, native_coordinator_run_id="q5-native-" + root1["run_id"],
+            sandbox_id="sandbox-" + attempt_id, broker_url="https://127.0.0.1:30889/broker/mcp",
+            broker_token=None, broker_session_nonce="nonce-" + attempt_id,
+            root_deadline_at=deadline, requested_route={"model": "gpt-5.6-luna", "reasoning_effort": "medium"},
+            remaining_root_seconds=600)
+
+        class WorkerAdapter:
+            def open_turn_capability(self, run_id, turn, nonce, *, attempt_id):
+                return service.open_turn_capability("fixture-worker", run_id, turn, nonce, attempt_id=attempt_id)
+            def __getattr__(self, name):
+                return getattr(service, name)
+
+        read_fd, write_fd = os.pipe()
+        os.set_inheritable(read_fd, True)
+        monkeypatch.setenv("AUTONOMY_Q5_FIXTURE_ONLY", "1")
+        monkeypatch.setattr(q5_fixture_factory.stop_control, "execution_lock_fds", lambda: (read_fd,))
+        runner = BoundRunner(WorkerAdapter(), q5_fixture_factory.build_q5_fixture_turn, provider_kind="fixture")
+        worker_context = WorkerTurnContext(trusted=trusted, sdk_context=SimpleNamespace(is_cancelled=False))
+        try:
+            local = runner(value, task_admitted, "limo", worker_context)
+            assert local.output.status.value == "done"
+            service.commit_turn(value, task_admitted, local.output, local.receipt_ref)
+            runner.publish_terminal(value, local, worker_context)
+        finally:
+            os.close(read_fd)
+            os.close(write_fd)
+        assert local.receipt_ref == hashlib.sha256(worker_context.lifecycle.receipt_body).hexdigest()
+        receipt_hash = local.receipt_ref
+        result1 = gateway.call("observer", "get_result", {"run_id": root1["run_id"]})
+        assert result1["receipt_hash"] == receipt_hash
+        receipt_artifact = gateway.call("observer", "get_result", {"run_id": root1["run_id"], "digest": receipt_hash})
+        assert hashlib.sha256(base64.b64decode(receipt_artifact["body_b64"], validate=True)).hexdigest() == receipt_hash
+
         saved = gateway.call("operator", "checkpoint_project", {"project_id": project,
             "expected_version": 1, "checkpoint": {"prior_run_id": root1["run_id"],
                 "prior_receipt_hash": receipt_hash, "source_version": 1},

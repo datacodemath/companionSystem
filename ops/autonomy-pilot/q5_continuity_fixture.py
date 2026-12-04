@@ -161,6 +161,7 @@ def main(argv=None):
     parser.add_argument("phase", choices=("root1", "root2", "audit"))
     parser.add_argument("--restart-evidence", type=Path, help="operator-saved gateway/worker restart evidence JSON")
     parser.add_argument("--restore-evidence", type=Path, help="operator-saved isolated backup restore digest JSON")
+    parser.add_argument("--live-digest-output", type=Path, help="write the current scoped live-state digest when restore evidence is not yet available")
     args = parser.parse_args(argv)
     url, ca, project, persona, route, journal_path = config()
     journal = Journal(journal_path)
@@ -228,7 +229,6 @@ def main(argv=None):
             journal.append("root2_admitted", run2)
             print(json.dumps({"phase": "root2", "root1_receipt": result["receipt_hash"], "version_read": version, "new_run_id": run2["run_id"], "status": "independent root admitted; architect must assess question and spawn via native turn"}))
             return 0
-        evidence, restore_hash = read_restore_evidence(args.restore_evidence)
         root2 = next((e["data"] for e in journal.rows if e["kind"] == "root2_admitted"), None)
         if not root2:
             raise RuntimeError("Q5 journal has no root2 admission")
@@ -289,7 +289,6 @@ def main(argv=None):
             journal.append("checkpoint_race_completed", {"version": winner["version"],
                 "winning_candidate": winner["checkpoint"].get("race_candidate"),
                 "receipt_artifacts": refs, "conflict_count": len(conflicts)})
-        expected = evidence["live_final_digest"]
         project_final = call(op, "get_project", {"project_id": project})
         final_receipts = []
         for run_id, ref in artifact_pairs:
@@ -303,6 +302,20 @@ def main(argv=None):
                 raise RuntimeError("checkpoint race receipt artifact is missing or out of scope")
             final_receipts.append({"run_id": run_id, "digest": ref, "body_sha256": body_hash})
         actual_live_digest = final_state_digest(project_final, final_receipts)
+        if not args.restore_evidence:
+            if not args.live_digest_output:
+                raise RuntimeError("audit requires restore evidence or --live-digest-output for the restore-pending stage")
+            payload = {"live_final_digest": actual_live_digest}
+            args.live_digest_output.parent.mkdir(parents=True, exist_ok=True)
+            with args.live_digest_output.open("x", encoding="utf-8") as handle:
+                handle.write(json.dumps(payload, sort_keys=True, indent=2) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            print(json.dumps({"phase": "audit", "state": "restore_pending", "native_q5_qualified": False,
+                              "live_final_digest": actual_live_digest}))
+            return 3
+        evidence, restore_hash = read_restore_evidence(args.restore_evidence)
+        expected = evidence["live_final_digest"]
         if expected != actual_live_digest:
             raise RuntimeError("operator live-state digest differs from current scoped MCP readback")
         journal.append("restore_verified", {"evidence_sha256": restore_hash, "final_digest": expected})
