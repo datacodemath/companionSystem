@@ -1752,8 +1752,9 @@ class PostgresAutonomyService:
         elif native_id:
             native_reason = "native_status_unavailable"
         engine_state = observation.get("engine_state") if observation else None
-        workers = observation.get("workers", []) if observation else []
-        selected_worker = selected_observed_worker(observation)
+        worker_observation = self._execution_worker_observation(str(value["run_id"]), observation) if observe_native else observation
+        workers = worker_observation.get("workers", []) if worker_observation else []
+        selected_worker = selected_observed_worker(worker_observation)
         heartbeat = selected_worker.get("last_heartbeat_at")
         health = selected_worker.get("health", "unknown")
         result = dict(value)
@@ -1777,6 +1778,24 @@ class PostgresAutonomyService:
         # dispatch_seq is a ledger field and may be null; never infer it from
         # an SDK event ID.  The observer's STARTED ID is separately exposed.
         return result
+
+    def _execution_worker_observation(self, run_id: str, coordinator_observation: dict | None) -> dict | None:
+        """An active ordinary attempt owns execution health, independently of its durable coordinator."""
+        if self.status_observer is None:
+            return coordinator_observation
+        with self.connect() as conn:
+            attempt = conn.execute("""SELECT native_activity_id FROM autonomy_attempts
+                WHERE run_id=%s AND provider_started AND cleanup_state='active'
+                  AND native_activity_id IS NOT NULL
+                ORDER BY turn DESC,attempt_no DESC LIMIT 1""", (run_id,)).fetchone()
+        if not attempt:
+            return coordinator_observation
+        try:
+            return self.status_observer.observe(str(attempt['native_activity_id']), logical_run_id=run_id)
+        except Exception:
+            # A healthy coordinator cannot establish that its provider worker
+            # is alive when the actual activity observation is unavailable.
+            return None
 
     def _dependency_projection(self, run_id: str) -> list[dict[str, Any]]:
         """Expose verified immutable results consumed by an authorized run."""
@@ -1810,7 +1829,9 @@ class PostgresAutonomyService:
                       AND p.state NOT IN ('succeeded','partial','blocked','failed','cancelled','uncertain')) THEN 'pending'
                     ELSE 'satisfied' END AS prereq_state,
                 CASE WHEN EXISTS (SELECT 1 FROM autonomy_attempts a
-                    WHERE a.provider_started AND a.cleanup_state='active' AND a.run_id<>r.run_id)
+                    JOIN autonomy_runs holder ON holder.run_id=a.run_id
+                    WHERE a.provider_started AND a.cleanup_state='active' AND a.run_id<>r.run_id
+                      AND holder.state IN ('running','cancelling'))
                     THEN false ELSE NULL END AS host_slot_available,
                 EXISTS (SELECT 1 FROM autonomy_runs c WHERE c.parent_run_id=r.run_id
                     AND c.state NOT IN ('succeeded','partial','blocked','failed','cancelled','uncertain')) AS children_pending
@@ -1830,6 +1851,7 @@ class PostgresAutonomyService:
                 continue
             try:
                 observed = self.status_observer.observe(str(native_id), logical_run_id=str(record["run_id"]))
+                observed = self._execution_worker_observation(str(record["run_id"]), observed)
                 worker = selected_observed_worker(observed)
                 record["worker_id"] = worker.get("worker_id")
                 record["worker_health"] = worker.get("health", "unknown")
@@ -1851,7 +1873,12 @@ class PostgresAutonomyService:
             if not row:
                 raise GatewayError("not_found", "run not found")
             project_id, state, run_failure, run_receipt_hash = (row["project_id"],row["state"],row["failure"],row["receipt_hash"]) if isinstance(row, dict) else row
-            self.authorize(principal_id, project_id, "read")
+            try:
+                self.authorize(principal_id, project_id, "read")
+            except GatewayError as exc:
+                if exc.code == 'forbidden':
+                    raise GatewayError('not_found', 'run not found') from exc
+                raise
             if digest:
                 artifact = conn.execute("SELECT media_type,body FROM autonomy_artifacts WHERE project_id=%s AND digest=%s AND run_id=%s", (project_id,digest,run_id)).fetchone()
                 if artifact:
@@ -2464,6 +2491,14 @@ class PostgresAutonomyService:
                 (provider_pid,attempt_id))
             if getattr(cur,"rowcount",1)!=1: raise GatewayError("conflict","attempt cannot transition to supervised provider start")
             RootBudgetGuard.observe_provider_start(conn,attempt_id)
+            # Serialize first observed process starts per project. This is a
+            # ledger dispatch sequence, not an engine event ID or admission
+            # order. Continuations and duplicate callbacks preserve it.
+            project = conn.execute("SELECT project_id FROM autonomy_runs WHERE run_id=%s", (binding['run_id'],)).fetchone()['project_id']
+            conn.execute("SELECT project_id FROM autonomy_projects WHERE project_id=%s FOR UPDATE", (project,)).fetchone()
+            conn.execute("""UPDATE autonomy_runs SET dispatch_seq=(
+                SELECT COALESCE(max(dispatch_seq),0)+1 FROM autonomy_runs WHERE project_id=%s)
+                WHERE run_id=%s AND dispatch_seq IS NULL""", (project,binding['run_id']))
 
     def record_effective_route(self,attempt_id:str,*,session_id:str,model:str,reasoning_effort:str,
                                proof:dict[str,Any])->None:
@@ -2597,6 +2632,83 @@ class PostgresAutonomyService:
             conn.execute("UPDATE autonomy_attempts SET finished_at=%s,cleanup_state=%s,receipt_hash=%s,domain_status=%s,failure_code=%s,failure_detail=%s WHERE attempt_id=%s",
                          (finished_at,cleanup_state,receipt_hash,domain_status,failure_code,failure_detail,attempt_id))
 
+    def _apply_cancel_observation(self, data: dict, result: dict) -> None:
+        """Publish cancellation only after native termination and receipt cleanup proof."""
+        with self.connect() as conn:
+            from .autonomy_budgets import RootBudgetGuard
+            RootBudgetGuard.lock_root(conn,str(data["entity_id"]))
+            current = conn.execute('SELECT state FROM autonomy_outbox WHERE id=%s FOR UPDATE', (data['id'],)).fetchone()
+            if not current or current['state'] == 'bound':
+                return
+            state="cancelled" if result.get("applied") is True and result.get("cleanup_proven") is True else "cancelling"
+            rows=conn.execute("""WITH RECURSIVE tree(run_id) AS (
+                SELECT %s::uuid UNION ALL SELECT c.run_id FROM autonomy_runs c JOIN tree p ON c.parent_run_id=p.run_id)
+                SELECT r.run_id,r.task_id,r.state FROM autonomy_runs r JOIN tree USING(run_id)
+                ORDER BY r.run_id FOR UPDATE OF r""",(data["entity_id"],)).fetchall()
+            if state=="cancelled":
+                applied_at = datetime.now(timezone.utc).isoformat()
+                output_model=self.canonical_output_model
+                if output_model is None:
+                    try: from task_system.io_models import TaskOutput as output_model
+                    except ImportError:
+                        try: from io_models import TaskOutput as output_model
+                        except ImportError as exc: raise GatewayError("unavailable","canonical TaskOutput model is unavailable for cancellation receipt") from exc
+                for item in rows:
+                    run_id=str(item["run_id"]); task_id=item["task_id"]
+                    if item["state"] in {"succeeded","partial","blocked","failed","cancelled"}:
+                        continue
+                    blocker="Cancellation was applied and descendant cleanup was verified."
+                    summary="Execution stopped after cancellation cleanup was verified."
+                    status_type=output_model.model_fields["status"].annotation
+                    blocked_status=getattr(status_type,"BLOCKED","blocked")
+                    output=output_model.model_validate({"task_id":task_id,"status":blocked_status,
+                        "summary":summary,"blocker":blocker}).model_dump(mode="json")
+                    cleanup={"run_id":run_id,"status":"cancelled","cleanup_proven":True,
+                        "cause":"authorized subtree cancellation","source":"verified_cleanup_adapter",
+                        "verified_at":applied_at}
+                    cleanup_body=json.dumps(cleanup,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()
+                    cleanup_hash=hashlib.sha256(cleanup_body).hexdigest()
+                    conn.execute("INSERT INTO autonomy_results(run_id,task_output,receipt_hash,receipt) VALUES(%s,%s,%s,%s) ON CONFLICT(run_id) DO NOTHING",
+                        (run_id,json.dumps(output),cleanup_hash,json.dumps(cleanup)))
+                    conn.execute("UPDATE autonomy_runs SET receipt_hash=COALESCE(receipt_hash,%s) WHERE run_id=%s",
+                        (cleanup_hash,run_id))
+            conn.execute("WITH RECURSIVE tree(run_id) AS (SELECT %s::uuid UNION ALL SELECT c.run_id FROM autonomy_runs c JOIN tree p ON c.parent_run_id=p.run_id) UPDATE autonomy_runs SET admission_closed=true,state=CASE WHEN state IN ('succeeded','partial','blocked','failed','cancelled') THEN state ELSE %s END,finished_at=CASE WHEN %s='cancelled' THEN COALESCE(finished_at,now()) ELSE finished_at END WHERE run_id IN (SELECT run_id FROM tree)",(data["entity_id"],state,state))
+            if state == "cancelled":
+                conn.execute("""UPDATE autonomy_commands SET binding_state='bound',
+                    response=jsonb_set(response,'{applied_at}',to_jsonb(%s::text),true)
+                    WHERE operation='cancel_run' AND run_id=ANY(%s::uuid[])
+                      AND response->>'applied_at' IS NULL""",
+                    (applied_at,[str(item["run_id"]) for item in rows]))
+            conn.execute("UPDATE autonomy_outbox SET state=%s,bound_at=CASE WHEN %s THEN now() ELSE NULL END WHERE id=%s",("bound" if state=="cancelled" else "uncertain",state=="cancelled",data["id"]))
+
+    def _reconcile_pending_cancellation(self) -> bool:
+        inspect = getattr(self.native_adapter, 'inspect_subtree_cancellation', None)
+        if inspect is None:
+            return False
+        with self.connect() as conn:
+            row = conn.execute("SELECT id,entity_id FROM autonomy_outbox WHERE kind='cancel_run' AND state='uncertain' ORDER BY id LIMIT 1").fetchone()
+            if not row:
+                return False
+            data = self._row_dict(row)
+            roots = conn.execute("""WITH RECURSIVE tree(run_id) AS (
+                SELECT %s::uuid UNION ALL SELECT c.run_id FROM autonomy_runs c JOIN tree p ON c.parent_run_id=p.run_id)
+                SELECT r.run_id,r.native_run_id FROM autonomy_runs r JOIN tree USING(run_id)
+                ORDER BY r.run_id""", (data['entity_id'],)).fetchall()
+            activities = conn.execute("""WITH RECURSIVE tree(run_id) AS (
+                SELECT %s::uuid UNION ALL SELECT c.run_id FROM autonomy_runs c JOIN tree p ON c.parent_run_id=p.run_id)
+                SELECT DISTINCT a.native_activity_id FROM autonomy_attempts a JOIN tree USING(run_id)
+                WHERE a.native_activity_id IS NOT NULL ORDER BY a.native_activity_id LIMIT 513""", (data['entity_id'],)).fetchall()
+        root = next((r for r in roots if str(r['run_id']) == data['entity_id']), None)
+        if not root or not root['native_run_id']:
+            return False
+        result = inspect(run_id=data['entity_id'], native_run_id=root['native_run_id'],
+            native_run_ids=[r['native_run_id'] for r in roots if r['native_run_id']],
+            activity_ids=[r['native_activity_id'] for r in activities])
+        if result.get('applied') is not True or result.get('cleanup_proven') is not True:
+            return False
+        self._apply_cancel_observation(data, result)
+        return True
+
     def dispatch_outbox_once(self, outbox_id: int | None = None) -> bool:
         """Bind one durable outbox record to Hatchet; ambiguous starts are fenced."""
         if self.native_adapter is None:
@@ -2609,7 +2721,7 @@ class PostgresAutonomyService:
             query+=" ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED"
             row = conn.execute(query,params).fetchone()
             if not row:
-                return False
+                return self._reconcile_pending_cancellation()
             data = self._row_dict(row)
             conn.execute("UPDATE autonomy_outbox SET state='dispatching',attempts=attempts+1 WHERE id=%s", (data["id"],))
         try:
@@ -2676,49 +2788,7 @@ class PostgresAutonomyService:
                 result=self.native_adapter.cancel_subtree(run_id=data["entity_id"],native_run_id=native,
                     native_run_ids=native_run_ids,activity_ids=activity_ids,
                     idempotency_key=f"autonomy-cancel:{data['entity_id']}")
-                with self.connect() as conn:
-                    from .autonomy_budgets import RootBudgetGuard
-                    RootBudgetGuard.lock_root(conn,str(data["entity_id"]))
-                    state="cancelled" if result.get("applied") is True and result.get("cleanup_proven") is True else "cancelling"
-                    rows=conn.execute("""WITH RECURSIVE tree(run_id) AS (
-                        SELECT %s::uuid UNION ALL SELECT c.run_id FROM autonomy_runs c JOIN tree p ON c.parent_run_id=p.run_id)
-                        SELECT r.run_id,r.task_id,r.state FROM autonomy_runs r JOIN tree USING(run_id)
-                        ORDER BY r.run_id FOR UPDATE OF r""",(data["entity_id"],)).fetchall()
-                    if state=="cancelled":
-                        applied_at = datetime.now(timezone.utc).isoformat()
-                        output_model=self.canonical_output_model
-                        if output_model is None:
-                            try: from task_system.io_models import TaskOutput as output_model
-                            except ImportError:
-                                try: from io_models import TaskOutput as output_model
-                                except ImportError as exc: raise GatewayError("unavailable","canonical TaskOutput model is unavailable for cancellation receipt") from exc
-                        for item in rows:
-                            run_id=str(item["run_id"]); task_id=item["task_id"]
-                            if item["state"] in {"succeeded","partial","blocked","failed","cancelled"}:
-                                continue
-                            blocker="Cancellation was applied and descendant cleanup was verified."
-                            summary="Execution stopped after cancellation cleanup was verified."
-                            status_type=output_model.model_fields["status"].annotation
-                            blocked_status=getattr(status_type,"BLOCKED","blocked")
-                            output=output_model.model_validate({"task_id":task_id,"status":blocked_status,
-                                "summary":summary,"blocker":blocker}).model_dump(mode="json")
-                            cleanup={"run_id":run_id,"status":"cancelled","cleanup_proven":True,
-                                "cause":"authorized subtree cancellation","source":"verified_cleanup_adapter",
-                                "verified_at":applied_at}
-                            cleanup_body=json.dumps(cleanup,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()
-                            cleanup_hash=hashlib.sha256(cleanup_body).hexdigest()
-                            conn.execute("INSERT INTO autonomy_results(run_id,task_output,receipt_hash,receipt) VALUES(%s,%s,%s,%s) ON CONFLICT(run_id) DO NOTHING",
-                                (run_id,json.dumps(output),cleanup_hash,json.dumps(cleanup)))
-                            conn.execute("UPDATE autonomy_runs SET receipt_hash=COALESCE(receipt_hash,%s) WHERE run_id=%s",
-                                (cleanup_hash,run_id))
-                    conn.execute("WITH RECURSIVE tree(run_id) AS (SELECT %s::uuid UNION ALL SELECT c.run_id FROM autonomy_runs c JOIN tree p ON c.parent_run_id=p.run_id) UPDATE autonomy_runs SET admission_closed=true,state=CASE WHEN state IN ('succeeded','partial','blocked','failed','cancelled') THEN state ELSE %s END,finished_at=CASE WHEN %s='cancelled' THEN COALESCE(finished_at,now()) ELSE finished_at END WHERE run_id IN (SELECT run_id FROM tree)",(data["entity_id"],state,state))
-                    if state == "cancelled":
-                        conn.execute("""UPDATE autonomy_commands SET binding_state='bound',
-                            response=jsonb_set(response,'{applied_at}',to_jsonb(%s::text),true)
-                            WHERE operation='cancel_run' AND run_id=ANY(%s::uuid[])
-                              AND response->>'applied_at' IS NULL""",
-                            (applied_at,[str(item["run_id"]) for item in rows]))
-                    conn.execute("UPDATE autonomy_outbox SET state=%s,bound_at=CASE WHEN %s THEN now() ELSE NULL END WHERE id=%s",("bound" if state=="cancelled" else "uncertain",state=="cancelled",data["id"]))
+                self._apply_cancel_observation(data, result)
             elif data["kind"] == "disable_schedule":
                 with self.connect() as conn:
                     schedule=conn.execute("SELECT native_trigger_id FROM autonomy_schedules WHERE schedule_id=%s",(data["entity_id"],)).fetchone()

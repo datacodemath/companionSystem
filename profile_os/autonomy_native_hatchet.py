@@ -462,6 +462,22 @@ class PinnedHatchetAdapter:
             raise GatewayError("conflict","native cancellation acknowledged an unrequested task ID")
         # The Admin RPC echoes nonexistent IDs too, so its response alone is
         # never proof. Read back only these exact database-bound identities.
+        return self.inspect_subtree_cancellation(run_id=run_id, native_run_id=native_run_id,
+            native_run_ids=native_run_ids, activity_ids=activity_ids)
+
+    def inspect_subtree_cancellation(self, *, run_id: str, native_run_id: str,
+                                      native_run_ids: list[str] | None = None,
+                                      activity_ids: list[str] | None = None) -> dict:
+        """Reconcile only by readback; never repeat a fenced cancellation RPC."""
+        UUID(run_id)
+        engine_ids=[]
+        for value in [native_run_id,*(native_run_ids or []),*(activity_ids or [])]:
+            if not isinstance(value,str) or not value or len(value)>128:
+                raise GatewayError('invalid_input','native cancellation ID set is invalid')
+            if value not in engine_ids:
+                engine_ids.append(value)
+        if len(engine_ids)>512:
+            raise GatewayError('budget_exhausted','native cancellation set exceeds the bounded subtree limit')
         terminal={"CANCELLED","COMPLETED","FAILED"}
         try:
             statuses=[]

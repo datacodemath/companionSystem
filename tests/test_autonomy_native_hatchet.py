@@ -112,6 +112,23 @@ def test_cancel_ack_cannot_assert_descendant_cleanup(monkeypatch,tmp_path,activi
     assert status_ids==[native_run,child_run,activity]
 
 
+def test_cancel_reconciliation_only_reads_native_state_and_checks_cleanup():
+    api, calls, _ = adapter()
+    root = str(uuid4()); native = str(uuid4()); activity = str(uuid4())
+    states = {native: 'CANCELLED', activity: 'RUNNING'}
+    reads = []
+    api.hatchet.runs = SimpleNamespace(get_status=lambda identity: reads.append(identity) or states[identity])
+    checked = []
+    api.cleanup_verifier = lambda run_id: checked.append(run_id) or True
+    result = api.inspect_subtree_cancellation(run_id=root, native_run_id=native, activity_ids=[activity])
+    assert result == {'applied': False, 'cleanup_proven': False} and not checked
+    states[activity] = 'CANCELLED'
+    result = api.inspect_subtree_cancellation(run_id=root, native_run_id=native, activity_ids=[activity])
+    assert result == {'applied': True, 'cleanup_proven': True}
+    assert checked == [root] and reads == [native, activity, native, activity]
+    assert calls == []  # No cancel/create/replay operation exists in this path.
+
+
 def test_native_failure_reconciliation_requires_exact_logical_binding_and_hides_engine_diagnostic():
     logical=str(uuid4()); native_id="native-failed"
     native=SimpleNamespace(metadata=SimpleNamespace(id=native_id),

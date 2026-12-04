@@ -1304,6 +1304,114 @@ def test_public_status_and_queue_use_latest_worker_not_healthy_history(service):
     assert listed['health'] == 'stale' and listed['waiting_reason'] == 'nativeworkerunknown'
 
 
+@pytest.mark.parametrize('activity_available', [True, False])
+def test_active_provider_worker_health_is_independent_of_healthy_coordinator(service, activity_available):
+    svc, connect, _ = service
+    run = admit(svc)
+    with connect() as conn:
+        conn.execute("UPDATE autonomy_runs SET native_run_id='coordinator-healthy',state='running' WHERE run_id=%s", (run['run_id'],))
+        conn.execute("""INSERT INTO autonomy_attempts(attempt_id,run_id,turn,attempt_no,
+            native_activity_id,provider_started,cleanup_state) VALUES(%s,%s,0,1,'provider-stale',true,'active')""",
+            (str(uuid.uuid4()), run['run_id']))
+    class Observer:
+        def observe(self, nid, **kw):
+            if nid == 'provider-stale' and not activity_available:
+                raise RuntimeError('activity temporarily unavailable')
+            active = nid == 'provider-stale'
+            return {'engine_state': 'RUNNING', 'last_observed_worker_id': nid, 'workers': [{
+                'worker_id': nid, 'health': 'stale' if active else 'healthy',
+                'last_heartbeat_at': '2026-12-04T19:00:00Z',
+                'heartbeat_age_seconds': 45 if active else 1, 'heartbeat_threshold_seconds': 30}]}
+    svc.status_observer = Observer()
+    for status in (svc.get_run_status('owner', run['run_id']), svc.list_runs('owner', project_id='garden')['items'][0]):
+        assert status['health'] == ('stale' if activity_available else 'unknown')
+        assert status['last_observed_worker_id'] == ('provider-stale' if activity_available else None)
+        assert status['engine']['native_run_id'] == 'coordinator-healthy'
+
+
+def test_dispatch_sequence_tracks_actual_first_starts_and_serializes_concurrent_roots(service):
+    svc, connect, _ = service
+    roots = [admit(svc, key=f'dispatch-{i}', task_id=f'dispatch-task-{i}') for i in range(4)]
+    attempts = []
+    for run in roots:
+        aid = str(uuid.uuid4()); attempts.append(aid)
+        svc.start_attempt({'attempt_id': aid, 'run_id': run['run_id'], 'turn': 0, 'attempt_no': 1,
+            'cleanup_state': 'prepared', 'provider_started': False})
+        svc.admit_provider_turn(run['run_id'], 0, aid)
+        svc.authorize_provider_launch(aid)
+    # Dispatch in the opposite order to admission; event IDs are not involved.
+    svc.record_provider_pid(attempts[1], 5101, supervised=True)
+    svc.record_provider_pid(attempts[0], 5100, supervised=True)
+    barrier = threading.Barrier(2)
+    def started(index):
+        barrier.wait(timeout=10)
+        svc.record_provider_pid(attempts[index], 5100+index, supervised=True)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(started, [2, 3]))
+    svc.record_provider_pid(attempts[1], 5101, supervised=True)
+    with connect() as conn:
+        rows = conn.execute('SELECT run_id,dispatch_seq FROM autonomy_runs ORDER BY dispatch_seq').fetchall()
+    sequences = {str(r['run_id']): r['dispatch_seq'] for r in rows}
+    assert sequences[roots[1]['run_id']] == 1 and sequences[roots[0]['run_id']] == 2
+    assert sorted(sequences.values()) == [1, 2, 3, 4]
+
+
+def test_fenced_unknown_claim_does_not_assert_current_host_occupancy(service):
+    svc, connect, _ = service
+    old = admit(svc, key='fenced-claim', task_id='fenced-claim-task')
+    fresh = admit(svc, key='fresh-after-fence', task_id='fresh-after-fence-task')
+    with connect() as conn:
+        conn.execute("UPDATE autonomy_runs SET state='uncertain',admission_closed=true WHERE run_id=%s", (old['run_id'],))
+        conn.execute("INSERT INTO autonomy_attempts(attempt_id,run_id,turn,attempt_no,provider_started,cleanup_state) VALUES(%s,%s,0,1,true,'active')",
+            (str(uuid.uuid4()), old['run_id']))
+    snapshot = svc._queue_snapshot('garden')
+    assert fresh['run_id'] in {str(r['run_id']) for r in snapshot['eligible']}
+    with connect() as conn:
+        old_row = conn.execute('SELECT state,admission_closed FROM autonomy_runs WHERE run_id=%s', (old['run_id'],)).fetchone()
+    assert old_row == {'state': 'uncertain', 'admission_closed': True}
+
+
+def test_result_foreign_scope_is_indistinguishable_from_missing_run(service):
+    svc, _, _ = service
+    run = admit(svc)
+    for digest in (None, 'a'*64):
+        errors = []
+        for rid in (run['run_id'], str(uuid.uuid4())):
+            with pytest.raises(GatewayError) as denied:
+                svc.get_result('intruder', rid, digest)
+            errors.append((denied.value.code, str(denied.value)))
+        assert errors[0] == errors[1] == ('not_found', 'run not found')
+
+
+def test_uncertain_cancel_reconciles_verified_cleanup_without_another_native_cancel(service):
+    svc, connect, _ = service
+    class Native:
+        ready = False
+        cancels = 0
+        reads = 0
+        def start_root(self, **kw): return {'native_run_id': 'cancel-native'}
+        def cancel_subtree(self, **kw):
+            self.cancels += 1
+            return {'applied': True, 'cleanup_proven': False}
+        def inspect_subtree_cancellation(self, **kw):
+            self.reads += 1
+            assert kw['native_run_id'] == 'cancel-native'
+            return {'applied': self.ready, 'cleanup_proven': self.ready and svc.verify_subtree_cleanup(kw['run_id'])}
+    native = Native(); svc.native_adapter = native
+    run = admit(svc)
+    assert svc.dispatch_outbox_once()
+    ack = svc.cancel_run('owner', run['run_id'], 'cancel-readback-key')
+    assert ack['applied_at'] is None
+    assert svc.dispatch_outbox_once()
+    assert not svc.dispatch_outbox_once()
+    native.ready = True
+    assert svc.dispatch_outbox_once()
+    retry = svc.cancel_run('owner', run['run_id'], 'cancel-readback-key')
+    assert retry['requested_at'] == ack['requested_at'] and retry['applied_at']
+    assert native.cancels == 1 and native.reads == 2
+    assert svc.get_run_status('owner', run['run_id'])['state'] == 'cancelled'
+
+
 def test_queue_reads_real_deadline_dependency_and_active_execution_claim_facts(service):
     svc, connect, _ = service
     expired, producer, consumer, holder, candidate = [admit(svc, key=f'facts-{i}', task_id=f'facts-task-{i}')
