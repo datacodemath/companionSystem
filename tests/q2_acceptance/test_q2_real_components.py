@@ -70,18 +70,15 @@ class RealQueueProjection(unittest.TestCase):
         self.assertEqual({w["run_id"]: w["waiting_reason"] for w in q["waiting"]},
                          {"p": "pending_prereq", "f": "failed_prereq", "h": "hostslot", "c": "admission_closed"})
 
-    @unittest.expectedFailure
     def test_GAP_blocked_partial_uncertain_are_terminal_not_waiting(self):
         # store terminal set = succeeded/partial/blocked/failed/cancelled/uncertain
         q = project_queue([row("b", "blocked"), row("p", "partial"), row("u", "uncertain")])
         self.assertEqual(q["waiting"], [], "terminal runs must not appear as waiting with reason 'unknown'")
 
-    @unittest.expectedFailure
     def test_GAP_running_run_is_not_reported_as_waiting_unknown(self):
         q = project_queue([row("r", "running")])
         self.assertTrue(all(w["waiting_reason"] != "unknown" for w in q["waiting"]))
 
-    @unittest.expectedFailure
     def test_GAP_store_snapshot_supplies_prerequisite_and_hostslot_inputs(self):
         # Static: project_queue can only emit failed_prereq/pending_prereq/hostslot when rows carry
         # prereq_state/prereq_satisfied/host_slot_available; the service SQL must select them.
@@ -90,7 +87,6 @@ class RealQueueProjection(unittest.TestCase):
         for field in ("prereq", "host_slot"):
             self.assertIn(field, snapshot, f"_queue_snapshot never supplies {field}* to project_queue")
 
-    @unittest.expectedFailure
     def test_GAP_status_projection_reports_dependencies(self):
         source = (ROOT / "profile_os" / "autonomy_store.py").read_text()
         self.assertNotIn('"dependencies": []', source, "status.dependencies is hard-coded empty")
@@ -113,7 +109,6 @@ class RealWorkerHealth(unittest.TestCase):
         self.assertEqual(observe("ACTIVE", 30)["workers"][0]["health"], "healthy")
         self.assertEqual(observe("ACTIVE", 30.5)["workers"][0]["health"], "stale")
 
-    @unittest.expectedFailure
     def test_GAP_observation_exposes_heartbeat_age_and_threshold(self):
         w = observe("ACTIVE", 120)["workers"][0]
         self.assertIn("heartbeat_age_seconds", w)
