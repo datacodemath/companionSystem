@@ -334,7 +334,7 @@ def _valid_fixture_scenario(
                 _sdk_run_details(
                     native_run_id=str(uuid4()),
                     schedule_id=once_id,
-                    command_id="cmd-once",
+                    command_id=f"autonomy-schedule:{once_id}",
                     created_at=once_at,
                 )
             ],
@@ -342,14 +342,14 @@ def _valid_fixture_scenario(
                 _sdk_run_details(
                     native_run_id=str(uuid4()),
                     schedule_id=cron_id,
-                    command_id="cmd-cron",
+                    command_id=f"autonomy-schedule:{cron_id}",
                     created_at=datetime(2026, 12, 3, 10, 6, 0, tzinfo=timezone.utc),
                     cron_nominal_at=datetime(2026, 12, 3, 10, 6, 0, tzinfo=timezone.utc),
                 ),
                 _sdk_run_details(
                     native_run_id=str(uuid4()),
                     schedule_id=cron_id,
-                    command_id="cmd-cron",
+                    command_id=f"autonomy-schedule:{cron_id}",
                     created_at=datetime(2026, 12, 3, 10, 7, 0, tzinfo=timezone.utc),
                     cron_nominal_at=datetime(2026, 12, 3, 10, 7, 0, tzinfo=timezone.utc),
                 ),
@@ -389,8 +389,8 @@ def _valid_fixture_scenario(
         expected_bindings={
             "once_native_trigger_id": once_trig,
             "cron_native_trigger_id": cron_trig,
-            "once_command_id": "cmd-once",
-            "cron_command_id": "cmd-cron",
+            "once_command_id": f"autonomy-schedule:{once_id}",
+            "cron_command_id": f"autonomy-schedule:{cron_id}",
         },
     )
 
@@ -565,7 +565,7 @@ def test_pagination_reads_multiple_pages_and_fails_closed_at_cap():
         _sdk_run_details(
             native_run_id=str(uuid4()),
             schedule_id=sid,
-            command_id="cmd-cron",
+            command_id=f"autonomy-schedule:{sid}",
             created_at=datetime(2026, 12, 3, 10, 6 + i, 0, tzinfo=timezone.utc),
             cron_nominal_at=datetime(2026, 12, 3, 10, 6 + i, 0, tzinfo=timezone.utc),
         )
@@ -660,6 +660,7 @@ def test_pre_mutation_config_validation_rejects_wrong_scope_http_and_shared_toke
         "AUTONOMY_Q4_MODEL": "gpt-5.6-luna",
         "AUTONOMY_Q4_REASONING_EFFORT": "medium",
         "AUTONOMY_Q4_OPERATOR_TOKEN": "op-token-1",
+        "AUTONOMY_Q4_OPERATOR_PRINCIPAL": "commissioner",
         "AUTONOMY_Q4_OBSERVER_TOKEN": "obs-token-2",
         "AUTONOMY_Q4_NATIVE_EVIDENCE_FILE": str(tmp_path / "native.json"),
         "AUTONOMY_Q4_JOURNAL_FILE": str(tmp_path / "journal.json"),
@@ -741,6 +742,9 @@ class _FakeMCPServer:
                         rec = {
                             "schedule_id": sid,
                             "native_trigger_id": f"{kind}:{uuid4()}",
+                            # The core creates native metadata from its logical schedule UUID;
+                            # the external request key is a separate idempotency scope.
+                            "command_id": f"autonomy-schedule:{sid}",
                             "enabled": True,
                             "next_fire_at": args["when"].get("at"),
                         }
@@ -820,6 +824,7 @@ def _driver_config(tmp_path: Path) -> q4.Q4LiveConfig:
         model="gpt-5.6-luna",
         reasoning_effort="medium",
         operator_token="op-token-1",
+        operator_principal="commissioner",
         observer_token="obs-token-2",
         native_evidence_file=tmp_path / "native.json",
         journal_file=tmp_path / "journal.json",
@@ -827,6 +832,20 @@ def _driver_config(tmp_path: Path) -> q4.Q4LiveConfig:
         observation_timeout_seconds=10,
         max_retries=3,
     )
+
+
+def _trusted_reconciler(server):
+    def resolve(kind: str, request_key: str, context: dict):
+        row = server.schedules_by_key.get(request_key)
+        if row is None:
+            return None
+        return {
+            **context,
+            **row,
+            "kind": kind,
+            "logical_schedule_id": row["schedule_id"],
+        }
+    return resolve
 
 
 def test_crossed_minute_disable_rpc_observes_full_minute_after_confirmed_commit(tmp_path):
@@ -890,7 +909,7 @@ def test_crossed_minute_disable_rpc_observes_full_minute_after_confirmed_commit(
                             _sdk_run_details(
                                 native_run_id=str(uuid4()),
                                 schedule_id=once_rec["schedule_id"],
-                                command_id="cmd-once",
+                                command_id=f"autonomy-schedule:{once_rec['schedule_id']}",
                                 created_at=datetime(2026, 12, 3, 10, 5, 1, tzinfo=timezone.utc),
                             )
                         ],
@@ -898,14 +917,14 @@ def test_crossed_minute_disable_rpc_observes_full_minute_after_confirmed_commit(
                             _sdk_run_details(
                                 native_run_id=str(uuid4()),
                                 schedule_id=cron_rec["schedule_id"],
-                                command_id="cmd-cron",
+                                command_id=f"autonomy-schedule:{cron_rec['schedule_id']}",
                                 created_at=datetime(2026, 12, 3, 10, 6, 0, tzinfo=timezone.utc),
                                 cron_nominal_at=datetime(2026, 12, 3, 10, 6, 0, tzinfo=timezone.utc),
                             ),
                             _sdk_run_details(
                                 native_run_id=str(uuid4()),
                                 schedule_id=cron_rec["schedule_id"],
-                                command_id="cmd-cron",
+                                command_id=f"autonomy-schedule:{cron_rec['schedule_id']}",
                                 created_at=datetime(2026, 12, 3, 10, 7, 0, tzinfo=timezone.utc),
                                 cron_nominal_at=datetime(2026, 12, 3, 10, 7, 0, tzinfo=timezone.utc),
                             ),
@@ -961,6 +980,7 @@ def test_crossed_minute_disable_rpc_observes_full_minute_after_confirmed_commit(
     res = q4.run_live_fixture(
         cfg,
         client_factory=factory_with_data,
+        reconciler=_trusted_reconciler(server),
         now_utc=lambda: clock[0],
         monotonic=lambda: 0.0,
         sleep=fake_sleep,
@@ -976,31 +996,48 @@ def test_all_acks_lost_persists_unknown_cleanup_and_readonly_reconciliation_reco
     cfg = _driver_config(tmp_path)
     server = _FakeMCPServer(drop_all_cron_acks=True)
 
-    # Run 1: all 3 cron create ACKs are lost and NO reconciler is supplied -> cleanup marked unknown.
+    def once_only_reconciler(kind, request_key, context):
+        return _trusted_reconciler(server)(kind, request_key, context) if kind == "once" else None
+
+    # Run 1: first cron create ACK is lost and exact mapping is unavailable ->
+    # preserve unknown state instead of blindly replaying schedule creation.
     with pytest.raises(ConnectionError, match="simulated lost ACK"):
         q4.run_live_fixture(
             cfg,
             client_factory=server.client_factory,
-            reconciler=None,
+            reconciler=once_only_reconciler,
             now_utc=lambda: datetime(2026, 12, 3, 10, 4, 30, tzinfo=timezone.utc),
             monotonic=lambda: 0.0,
             sleep=lambda _s: None,
         )
     saved1 = json.loads(cfg.journal_file.read_text(encoding="utf-8"))
-    assert saved1["cron"]["attempts"] == 3
+    assert saved1["cron"]["attempts"] == 1
     assert saved1["cron"]["schedule_id"] is None
     assert saved1["cleanup"]["state"] == "unknown"
     assert saved1["phase"] == "cleanup_unknown"
     assert len(server.schedules_by_key) == 2  # once + orphan cron committed on server
 
-    # Run 2: resume with bounded READ-ONLY reconciler EVEN THOUGH attempts == max_retries!
+    # Resume without a lookup must not replay even with retry budget remaining.
+    attempted_calls = len(server.create_calls)
+    with pytest.raises(q4.Q4NativeBindingUnresolved):
+        q4.run_live_fixture(
+            cfg,
+            client_factory=server.client_factory,
+            reconciler=None,
+            now_utc=lambda: datetime(2026, 12, 3, 10, 5, 0, tzinfo=timezone.utc),
+            monotonic=lambda: 0.0,
+            sleep=lambda _s: None,
+        )
+    assert len(server.create_calls) == attempted_calls
+
+    # Run 3: resume with bounded READ-ONLY reconciler and recover the original binding.
     # Network recovers for replay, then observe fails so cleanup disables ONLY the recovered cron.
     server.drop_all_cron_acks = False
     server.fail_observe = TimeoutError("observe failed after recovery")
 
-    def readonly_reconciler(kind: str, request_key: str):
+    def readonly_reconciler(kind: str, request_key: str, context: dict):
         rec = server.schedules_by_key.get(request_key)
-        return dict(rec) if rec else None
+        return ({**context, **rec, "kind": kind, "logical_schedule_id": rec["schedule_id"]} if rec else None)
 
     with pytest.raises(TimeoutError, match="observe failed after recovery"):
         q4.run_live_fixture(
@@ -1032,6 +1069,7 @@ def test_exhausted_disable_budget_does_not_retry_noisily_and_preserves_original_
         q4.run_live_fixture(
             cfg,
             client_factory=server.client_factory,
+            reconciler=_trusted_reconciler(server),
             now_utc=lambda: datetime(2026, 12, 3, 10, 4, 30, tzinfo=timezone.utc),
             monotonic=lambda: 0.0,
             sleep=lambda _s: None,
@@ -1045,6 +1083,7 @@ def test_exhausted_disable_budget_does_not_retry_noisily_and_preserves_original_
         q4.run_live_fixture(
             cfg,
             client_factory=server.client_factory,
+            reconciler=_trusted_reconciler(server),
             now_utc=lambda: datetime(2026, 12, 3, 10, 5, 30, tzinfo=timezone.utc),
             monotonic=lambda: 0.0,
             sleep=lambda _s: None,
@@ -1087,18 +1126,90 @@ def test_reconcile_schedule_by_command_id_reads_hatchet_triggers():
     tid = str(uuid4())
     row = SimpleNamespace(
         metadata=SimpleNamespace(id=tid),
-        additional_metadata={"autonomy_schedule_id": sid, "autonomy_command_id": "q4-cron-abc"},
+        additional_metadata={"autonomy_schedule_id": sid, "autonomy_command_id": f"autonomy-schedule:{sid}"},
         enabled=True,
     )
     hatchet = _FakeHatchetSDK({}, cron_list_rows=[row])
-    found = q4_ev.reconcile_schedule_by_command_id(hatchet, kind="cron", command_id="q4-cron-abc")
+    found = q4_ev.reconcile_schedule_by_command_id(hatchet, kind="cron", command_id=f"autonomy-schedule:{sid}")
     assert found == {
         "schedule_id": sid,
         "native_trigger_id": f"cron:{tid}",
         "enabled": True,
         "next_fire_at": None,
     }
-    assert q4_ev.reconcile_schedule_by_command_id(hatchet, kind="cron", command_id="other") is None
+    assert q4_ev.reconcile_schedule_by_command_id(hatchet, kind="cron", command_id="autonomy-schedule:other") is None
+
+
+def test_default_reconciler_maps_exact_request_to_core_command_id_then_verifies_sdk(monkeypatch):
+    sid = str(uuid4())
+    tid = str(uuid4())
+    expected_command_id = f"autonomy-schedule:{sid}"
+    queried = []
+    row = SimpleNamespace(
+        metadata=SimpleNamespace(id=tid),
+        additional_metadata={"autonomy_schedule_id": sid, "autonomy_command_id": expected_command_id},
+        enabled=True,
+    )
+
+    class SDK:
+        def __init__(self):
+            self.cron = SimpleNamespace(
+                list=lambda **kwargs: (queried.append(kwargs) or SimpleNamespace(
+                    rows=[row],
+                    pagination=PaginationResponse(currentPage=1, nextPage=1, numPages=1),
+                ))
+            )
+            self.scheduled = self.cron
+
+    sdk = SDK()
+    monkeypatch.setattr(q4_ev, "build_authenticated_hatchet_client", lambda _env: sdk)
+    monkeypatch.setattr(q4, "_native_evidence_module", lambda: q4_ev)
+    lookup_context = {
+        "project_id": "garden-q4",
+        "principal": "commissioner",
+        "request_key": "q4-cron-client-key",
+        "payload_sha256": "a" * 64,
+    }
+
+    def trusted_lookup(**scope):
+        assert scope == {"kind": "cron", **lookup_context}
+        return {**lookup_context, "kind": "cron", "logical_schedule_id": sid, "command_id": expected_command_id}
+
+    reconcile = q4.build_default_readonly_reconciler(
+        {"HATCHET_SERVER_URL": "https://hatchet.invalid", "HATCHET_CLIENT_TOKEN": "synthetic"},
+        command_binding_lookup=trusted_lookup,
+        principal="commissioner",
+    )
+    assert reconcile is not None
+    verified = reconcile("cron", "q4-cron-client-key", lookup_context)
+    assert verified["command_id"] == expected_command_id
+    assert verified["schedule_id"] == sid
+    assert queried[0]["additional_metadata"] == {"autonomy_command_id": expected_command_id}
+    assert expected_command_id != lookup_context["request_key"]
+
+
+@pytest.mark.parametrize("lookup_result", [None, [{"ambiguous": True}]])
+def test_missing_or_ambiguous_operator_mapping_fails_closed_after_ack(tmp_path, lookup_result):
+    cfg = _driver_config(tmp_path)
+    server = _FakeMCPServer()
+
+    def no_valid_mapping(_kind, _request_key, _context):
+        return lookup_result
+
+    with pytest.raises((RuntimeError, ConnectionError)):
+        q4.run_live_fixture(
+            cfg,
+            client_factory=server.client_factory,
+            reconciler=no_valid_mapping,
+            now_utc=lambda: datetime(2026, 12, 3, 10, 4, 30, tzinfo=timezone.utc),
+            monotonic=lambda: 0.0,
+            sleep=lambda _s: None,
+        )
+    saved = json.loads(cfg.journal_file.read_text(encoding="utf-8"))
+    assert saved["once"]["schedule_id"] in saved["created_schedule_ids"]
+    assert saved["cleanup"]["state"] == "unknown"
+    assert saved["phase"] == "cleanup_unknown"
+    assert len(server.schedules_by_key) == 1
 
 
 def test_q4_real_postgres_schedule_and_actual_fixture_factory_lifecycle_without_bypass(monkeypatch):
@@ -1217,6 +1328,12 @@ def test_q4_real_postgres_schedule_and_actual_fixture_factory_lifecycle_without_
             "q4-cron-key",
         )
         assert cron_replay["schedule_id"] == cron_sched["schedule_id"]
+        # Actual core-service adapter contract: client request_key controls SQL
+        # replay, while native metadata receives core's schedule UUID idempotency key.
+        native_keys = {row[0]: row[2] for row in adapter.created}
+        assert native_keys[once_sched["schedule_id"]] == f"autonomy-schedule:{once_sched['schedule_id']}"
+        assert native_keys[cron_sched["schedule_id"]] == f"autonomy-schedule:{cron_sched['schedule_id']}"
+        assert native_keys[cron_sched["schedule_id"]] != "q4-cron-key"
 
         # Admit one once occurrence and two distinct cron occurrences; replay deduplicates.
         occ_once = svc.admit_scheduled_occurrence(once_sched["schedule_id"], once_at)

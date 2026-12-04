@@ -34,6 +34,10 @@ FIXTURE_ALLOWED_PERSONAS = frozenset({"limo"})
 PERSONA_REQUIRED_HYDRATION = {"limo": "workbench"}
 
 
+class Q4NativeBindingUnresolved(RuntimeError):
+    """The core native command binding was not proved; schedule mutation must stop."""
+
+
 def _load_sibling(module_name: str, filename: str) -> Any:
     path = Path(__file__).resolve().with_name(filename)
     spec = importlib.util.spec_from_file_location(module_name, path)
@@ -75,6 +79,7 @@ class Q4LiveConfig:
         "model",
         "reasoning_effort",
         "operator_token",
+        "operator_principal",
         "observer_token",
         "native_evidence_file",
         "journal_file",
@@ -94,6 +99,7 @@ class Q4LiveConfig:
         model: str,
         reasoning_effort: str,
         operator_token: str,
+        operator_principal: str | None = None,
         observer_token: str,
         native_evidence_file: Path,
         journal_file: Path,
@@ -109,6 +115,7 @@ class Q4LiveConfig:
         self.model = model
         self.reasoning_effort = reasoning_effort
         self.operator_token = operator_token
+        self.operator_principal = operator_principal
         self.observer_token = observer_token
         self.native_evidence_file = native_evidence_file
         self.journal_file = journal_file
@@ -145,6 +152,7 @@ def validate_live_config(environ: dict[str, str] | None = None) -> Q4LiveConfig:
         "AUTONOMY_Q4_MODEL",
         "AUTONOMY_Q4_REASONING_EFFORT",
         "AUTONOMY_Q4_OPERATOR_TOKEN",
+        "AUTONOMY_Q4_OPERATOR_PRINCIPAL",
         "AUTONOMY_Q4_OBSERVER_TOKEN",
         "AUTONOMY_Q4_NATIVE_EVIDENCE_FILE",
         "AUTONOMY_Q4_JOURNAL_FILE",
@@ -217,6 +225,7 @@ def validate_live_config(environ: dict[str, str] | None = None) -> Q4LiveConfig:
         model=model,
         reasoning_effort=effort,
         operator_token=vals["AUTONOMY_Q4_OPERATOR_TOKEN"],
+        operator_principal=vals["AUTONOMY_Q4_OPERATOR_PRINCIPAL"],
         observer_token=vals["AUTONOMY_Q4_OBSERVER_TOKEN"],
         native_evidence_file=Path(vals["AUTONOMY_Q4_NATIVE_EVIDENCE_FILE"]),
         journal_file=Path(vals["AUTONOMY_Q4_JOURNAL_FILE"]),
@@ -432,6 +441,7 @@ def _scope_descriptor(config: Q4LiveConfig) -> dict[str, Any]:
     return {
         "mcp_url": config.mcp_url,
         "project_id": config.project_id,
+        "operator_principal": config.operator_principal,
         "persona": config.persona,
         "hydration_mode": config.hydration_mode,
         "requested_route": {
@@ -444,17 +454,52 @@ def _scope_descriptor(config: Q4LiveConfig) -> dict[str, Any]:
 def _try_readonly_reconcile(
     journal: Any,
     kind: str,
-    reconciler: Callable[[str, str], dict[str, Any] | None] | None,
+    reconciler: Callable[[str, str, dict[str, Any]], dict[str, Any] | None] | None,
     *,
+    common: dict[str, Any],
+    principal: str | None,
     via: str,
 ) -> dict[str, Any] | None:
-    """Attempt bounded READ-ONLY reconciliation by durable request_key/autonomy_command_id."""
+    """Resolve client request identity through a trusted exact-scope operator lookup."""
     if reconciler is None:
         return None
     request_key = journal.state[kind]["request_key"]
-    recovered = reconciler(kind, request_key)
-    if not isinstance(recovered, dict) or not recovered.get("schedule_id"):
+    arguments = {
+        **common,
+        "when": journal.state[kind]["when"],
+        "request_key": request_key,
+    }
+    payload_for_hash = {key: value for key, value in arguments.items() if key != "request_key"}
+    binding_context = {
+        "project_id": journal.state["scope"]["project_id"],
+        "principal": principal,
+        "request_key": request_key,
+        "payload_sha256": _journal_module().canonical_sha256(payload_for_hash),
+    }
+    try:
+        recovered = reconciler(kind, request_key, binding_context)
+    except Exception as exc:
+        raise Q4NativeBindingUnresolved("trusted operator/native SDK binding verification failed") from exc
+    if recovered is None:
         return None
+    if not isinstance(recovered, dict) or not recovered.get("schedule_id"):
+        raise Q4NativeBindingUnresolved("trusted operator lookup returned an ambiguous or incomplete schedule binding")
+    command_id = recovered.get("command_id")
+    logical_id = recovered.get("logical_schedule_id")
+    if not isinstance(logical_id, str) or not isinstance(command_id, str):
+        raise Q4NativeBindingUnresolved("trusted operator lookup did not provide the core native idempotency key")
+    try:
+        canonical_logical_id = str(uuid.UUID(logical_id))
+    except (ValueError, AttributeError):
+        raise Q4NativeBindingUnresolved("trusted operator lookup returned an invalid logical schedule UUID") from None
+    if canonical_logical_id != logical_id or command_id != f"autonomy-schedule:{logical_id}":
+        raise Q4NativeBindingUnresolved("trusted operator lookup did not provide the core native idempotency key")
+    if recovered.get("project_id") != binding_context["project_id"] or recovered.get("principal") != principal:
+        raise Q4NativeBindingUnresolved("trusted operator lookup returned a binding outside the exact project/principal scope")
+    if recovered.get("request_key") != request_key or recovered.get("payload_sha256") != binding_context["payload_sha256"]:
+        raise Q4NativeBindingUnresolved("trusted operator lookup returned a binding for a different request or payload")
+    if not isinstance(logical_id, str) or recovered["schedule_id"] != logical_id:
+        raise Q4NativeBindingUnresolved("trusted operator lookup did not bind the logical schedule ID exactly")
     journal.record_schedule_created(
         kind,
         schedule_id=recovered["schedule_id"],
@@ -462,10 +507,12 @@ def _try_readonly_reconcile(
         next_fire_at=recovered.get("next_fire_at"),
         reconciled_via=via,
     )
+    journal.record_native_command_binding(kind, command_id=command_id)
     return {
         "schedule_id": journal.state[kind]["schedule_id"],
         "native_trigger_id": journal.state[kind].get("native_trigger_id"),
         "next_fire_at": journal.state[kind].get("next_fire_at"),
+        "command_id": command_id,
     }
 
 
@@ -475,7 +522,8 @@ def _reconcile_schedule_create(
     kind: str,
     common: dict[str, Any],
     *,
-    reconciler: Callable[[str, str], dict[str, Any] | None] | None = None,
+    reconciler: Callable[[str, str, dict[str, Any]], dict[str, Any] | None] | None = None,
+    principal: str | None = None,
 ) -> dict[str, Any]:
     """Durably journal intent BEFORE calling schedule_task and reconcile read-only on lost ACK.
 
@@ -483,6 +531,19 @@ def _reconcile_schedule_create(
     """
     slot = journal.state[kind]
     if slot["schedule_id"]:
+        if not slot.get("native_command_id"):
+            recovered = _try_readonly_reconcile(
+                journal, kind, reconciler, common=common, principal=principal,
+                via="readonly_binding_resume",
+            )
+            if recovered is None or recovered["schedule_id"] != slot["schedule_id"]:
+                journal.mark_cleanup_status(
+                    "unknown",
+                    note="trusted native command binding is unavailable for journal-owned schedule",
+                    schedule_id=slot["schedule_id"],
+                    native_trigger_id=slot.get("native_trigger_id"),
+                )
+                raise Q4NativeBindingUnresolved("trusted operator command binding lookup is required to qualify native scheduling")
         return {
             "schedule_id": slot["schedule_id"],
             "native_trigger_id": slot.get("native_trigger_id"),
@@ -491,9 +552,18 @@ def _reconcile_schedule_create(
 
     # If a previous attempt was made and ACK was lost, reconcile read-only FIRST.
     if slot["attempts"] > 0:
-        recovered = _try_readonly_reconcile(journal, kind, reconciler, via="readonly_resume_reconciler")
+        recovered = _try_readonly_reconcile(journal, kind, reconciler, common=common, principal=principal, via="readonly_resume_reconciler")
         if recovered is not None:
             return recovered
+        journal.mark_cleanup_status(
+            "unknown",
+            note="prior schedule mutation has no trusted native command binding; refusing another create call",
+            schedule_id=slot.get("schedule_id"),
+            native_trigger_id=slot.get("native_trigger_id"),
+        )
+        raise Q4NativeBindingUnresolved(
+            "prior schedule mutation is unresolved; trusted read-only binding lookup is required before any replay"
+        )
 
     if slot["attempts"] >= journal.state["max_retries"]:
         raise RuntimeError(
@@ -504,15 +574,12 @@ def _reconcile_schedule_create(
     last_exc: Exception | None = None
     while journal.state[kind]["attempts"] < journal.state["max_retries"]:
         recorded = journal.begin_schedule_create(kind)
+        arguments = {**common, "when": recorded["when"], "request_key": recorded["request_key"]}
         try:
             response = _call(
                 operator,
                 "schedule_task",
-                {
-                    **common,
-                    "when": recorded["when"],
-                    "request_key": recorded["request_key"],
-                },
+                arguments,
             )
             journal.record_schedule_created(
                 kind,
@@ -520,18 +587,29 @@ def _reconcile_schedule_create(
                 native_trigger_id=response.get("native_trigger_id"),
                 next_fire_at=response.get("next_fire_at"),
             )
+            recovered = _try_readonly_reconcile(journal, kind, reconciler, common=common, principal=principal, via="readonly_binding_lookup")
+            if recovered is None or recovered["schedule_id"] != response.get("schedule_id"):
+                journal.mark_cleanup_status("unknown", note="trusted native command binding is unavailable or does not match acknowledged schedule", schedule_id=response.get("schedule_id"))
+                raise Q4NativeBindingUnresolved("trusted operator command binding lookup is required to qualify native scheduling")
             return response
+        except Q4NativeBindingUnresolved:
+            raise
         except Exception as exc:
             last_exc = exc
             journal.record_error(f"schedule_create_{kind}", exc, slot=kind)
             # Attempt read-only reconciliation immediately after a lost ACK before retrying!
             recovered = _try_readonly_reconcile(
-                journal, kind, reconciler, via="readonly_post_error_reconciler"
+                journal, kind, reconciler, common=common, principal=principal, via="readonly_post_error_reconciler"
             )
             if recovered is not None:
                 return recovered
-            if journal.state[kind]["attempts"] >= journal.state["max_retries"]:
-                raise
+            journal.mark_cleanup_status(
+                "unknown",
+                note="schedule create result is unknown and trusted read-only lookup found no binding; refusing replay",
+                schedule_id=journal.state[kind].get("schedule_id"),
+                native_trigger_id=journal.state[kind].get("native_trigger_id"),
+            )
+            raise
     if last_exc is not None:
         raise last_exc
     raise RuntimeError(f"Q4 schedule creation for {kind} could not complete within retry budget")
@@ -586,16 +664,42 @@ def _reconcile_disable(
 
 def build_default_readonly_reconciler(
     environ: dict[str, str] | None = None,
-) -> Callable[[str, str], dict[str, Any] | None] | None:
-    """Build a bounded read-only Hatchet reconciler if Hatchet TLS env vars are configured."""
+    *,
+    command_binding_lookup: Callable[..., dict[str, Any] | None] | None = None,
+    principal: str | None = None,
+) -> Callable[[str, str, dict[str, Any]], dict[str, Any] | None] | None:
+    """Build SDK verification only when the integrator injects its trusted read-only DB lookup."""
     env = os.environ if environ is None else environ
-    if not env.get("HATCHET_SERVER_URL", "").strip() or not env.get("HATCHET_CLIENT_TOKEN", "").strip():
+    if command_binding_lookup is None or not principal or not env.get("HATCHET_SERVER_URL", "").strip() or not env.get("HATCHET_CLIENT_TOKEN", "").strip():
         return None
     ev_mod = _native_evidence_module()
     hatchet = ev_mod.build_authenticated_hatchet_client(env)
 
-    def _reconcile(kind: str, request_key: str) -> dict[str, Any] | None:
-        return ev_mod.reconcile_schedule_by_command_id(hatchet, kind=kind, command_id=request_key)
+    def _reconcile(kind: str, request_key: str, context: dict[str, Any]) -> dict[str, Any] | None:
+        binding = command_binding_lookup(
+            kind=kind,
+            project_id=context["project_id"],
+            principal=principal,
+            request_key=request_key,
+            payload_sha256=context["payload_sha256"],
+        )
+        if binding is None:
+            return None
+        if not isinstance(binding, dict):
+            raise RuntimeError("trusted operator lookup must return exactly one binding object")
+        if any(binding.get(key) != context.get(key) for key in ("project_id", "principal", "request_key", "payload_sha256")):
+            raise RuntimeError("trusted operator lookup returned a binding outside the exact request scope")
+        if binding.get("kind") != kind:
+            raise RuntimeError("trusted operator lookup returned a binding for the wrong schedule kind")
+        command_id = binding.get("command_id")
+        if not isinstance(command_id, str) or not command_id.strip():
+            raise RuntimeError("trusted operator lookup returned an ambiguous or incomplete binding")
+        native = ev_mod.reconcile_schedule_by_command_id(hatchet, kind=kind, command_id=command_id)
+        if native is None:
+            return None
+        if native["schedule_id"] != binding.get("logical_schedule_id"):
+            raise RuntimeError("Hatchet SDK binding does not match trusted logical schedule ID")
+        return {**binding, **native, "command_id": command_id}
 
     return _reconcile
 
@@ -604,7 +708,7 @@ def run_live_fixture(
     config: Q4LiveConfig,
     *,
     client_factory: Callable[[str, str, str], Any] = _default_client_factory,
-    reconciler: Callable[[str, str], dict[str, Any] | None] | None = None,
+    reconciler: Callable[[str, str, dict[str, Any]], dict[str, Any] | None] | None = None,
     now_utc: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     monotonic: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
@@ -654,10 +758,10 @@ def run_live_fixture(
         with client_factory(config.mcp_url, config.operator_token, config.ca_file) as operator:
             try:
                 once = _reconcile_schedule_create(
-                    operator, journal, "once", common, reconciler=reconciler
+                    operator, journal, "once", common, reconciler=reconciler, principal=config.operator_principal
                 )
                 cron = _reconcile_schedule_create(
-                    operator, journal, "cron", common, reconciler=reconciler
+                    operator, journal, "cron", common, reconciler=reconciler, principal=config.operator_principal
                 )
                 once_id = once["schedule_id"]
                 cron_id = cron["schedule_id"]
@@ -719,8 +823,12 @@ def run_live_fixture(
                 expected_bindings: dict[str, str] = {}
                 if journal.state["once"].get("native_trigger_id"):
                     expected_bindings["once_native_trigger_id"] = journal.state["once"]["native_trigger_id"]
+                if journal.state["once"].get("native_command_id"):
+                    expected_bindings["once_command_id"] = journal.state["once"]["native_command_id"]
                 if journal.state["cron"].get("native_trigger_id"):
                     expected_bindings["cron_native_trigger_id"] = journal.state["cron"]["native_trigger_id"]
+                if journal.state["cron"].get("native_command_id"):
+                    expected_bindings["cron_command_id"] = journal.state["cron"]["native_command_id"]
 
                 qualified = qualify(
                     after_disable,
@@ -752,12 +860,22 @@ def run_live_fixture(
                 }
             except BaseException as original_exc:
                 journal.record_error("run_live_fixture", original_exc)
+                for unresolved_kind in ("once", "cron"):
+                    unresolved = journal.state[unresolved_kind]
+                    if unresolved["attempts"] > 0 and unresolved.get("schedule_id") and not unresolved.get("native_command_id"):
+                        journal.mark_cleanup_status(
+                            "unknown",
+                            note=f"{unresolved_kind} native command binding is unresolved; trusted operator lookup required",
+                            schedule_id=unresolved["schedule_id"],
+                            native_trigger_id=unresolved.get("native_trigger_id"),
+                        )
                 cron_id = journal.state["cron"].get("schedule_id")
                 # If cron create was attempted and all ACKs were lost, attempt read-only reconciliation!
                 if not cron_id and journal.state["cron"]["attempts"] > 0:
                     try:
                         recovered = _try_readonly_reconcile(
-                            journal, "cron", reconciler, via="readonly_cleanup_reconciler"
+                            journal, "cron", reconciler, common=common,
+                            principal=config.operator_principal, via="readonly_cleanup_reconciler"
                         )
                         if recovered:
                             cron_id = recovered["schedule_id"]
@@ -809,7 +927,12 @@ def run_live_fixture(
 
 def _live() -> dict[str, Any]:
     config = validate_live_config()
-    reconciler = build_default_readonly_reconciler()
+    reconciler = build_default_readonly_reconciler(principal=config.operator_principal)
+    if reconciler is None:
+        raise RuntimeError(
+            "live Q4 mode requires an integrator-injected trusted read-only command binding lookup; "
+            "use run_live_fixture(reconciler=...) with the exact operator scope and SDK verification"
+        )
     return run_live_fixture(config, reconciler=reconciler)
 
 

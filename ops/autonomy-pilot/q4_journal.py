@@ -223,6 +223,7 @@ class Q4MutationJournal:
                     "intent_recorded_at": None,
                     "schedule_id": None,
                     "native_trigger_id": None,
+                    "native_command_id": None,
                     "next_fire_at": None,
                     "attempts": 0,
                     "last_error": None,
@@ -234,6 +235,7 @@ class Q4MutationJournal:
                     "intent_recorded_at": None,
                     "schedule_id": None,
                     "native_trigger_id": None,
+                    "native_command_id": None,
                     "next_fire_at": None,
                     "replay_verified": False,
                     "replay_attempts": 0,
@@ -391,6 +393,18 @@ class Q4MutationJournal:
         if schedule_id not in self.state["created_schedule_ids"]:
             self.state["created_schedule_ids"].append(schedule_id)
         self.state["phase"] = f"{kind}_created"
+        self.save()
+
+    def record_native_command_binding(self, kind: str, *, command_id: str) -> None:
+        """Persist the core-generated native idempotency key verified by trusted lookup + SDK."""
+        if kind not in {"once", "cron"} or not isinstance(command_id, str) or not command_id.strip():
+            raise ValueError("native command binding is invalid")
+        self._assert_writable()
+        slot = self.state[kind]
+        prior = slot.get("native_command_id")
+        if prior is not None and prior != command_id:
+            raise RuntimeError("native command binding changed for a journal-owned schedule")
+        slot["native_command_id"] = command_id
         self.save()
 
     def begin_cron_replay(self) -> None:

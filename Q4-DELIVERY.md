@@ -155,3 +155,18 @@ All 5 audit remediation areas are implemented and tested in `gateway` (no core s
    ```
 
 **Native Q4 remains UNQUALIFIED** until root executes both the real-PG suite and the isolated pilot live run.
+
+## Q4 Native Command Binding Defect Repair — 2026-12-04
+
+The audit found a real identifier mismatch in the earlier default lost-ACK reconciler. The MCP client request key (for example `q4-cron-<task UUID>`) is the application replay key. The core store invokes its native adapter with `idempotency_key="autonomy-schedule:<logical schedule UUID>"`; the pinned Hatchet adapter writes that value as `additional_metadata.autonomy_command_id`. Searching Hatchet metadata with the client request key could never recover a core-created schedule.
+
+The gateway fixture now fails closed around this boundary:
+
+- `build_default_readonly_reconciler()` is disabled unless the integrator injects a trusted read-only `command_binding_lookup` and the explicit `AUTONOMY_Q4_OPERATOR_PRINCIPAL` is configured. The normal live CLI rejects before any scheduling mutation if this hook is not injected.
+- The hook is called with exact `kind`, `project_id`, `principal`, client `request_key`, and SHA-256 of the canonical schedule payload (the exact MCP payload with `request_key` omitted; request key is matched separately). It must return exactly one mapping with those same fields plus `logical_schedule_id` and the core `command_id` (`autonomy-schedule:<logical schedule UUID>`). Missing mapping returns no recovery; ambiguous, mismatched, or incomplete mappings fail closed.
+- The returned core command ID is then used for a bounded, read-only Hatchet SDK query. The SDK response must bind the same logical schedule ID and native trigger. The verified command ID is journaled as `native_command_id` and is the ID supplied to native evidence validation; it is never substituted with the client request key.
+- When the lookup is absent or invalid, the fixture retains `cleanup.state=pending/unknown`, does not retry blindly after an ACK loss, rejects qualification, and cleanup can disable only a schedule ID already owned by this journal.
+
+The remaining integrator hookup is to provide a trusted operator-side read-only function to `run_live_fixture(reconciler=build_default_readonly_reconciler(command_binding_lookup=..., principal=...))`. That function must resolve one row from the authorized schedule store using the exact project, principal, request key, and canonical payload hash, and return the mapping shape above. No database lookup implementation or credentials are bundled in this handoff. Until that hook is available, live Q4 scheduling and qualification remain unavailable and **native Q4 remains UNQUALIFIED**.
+
+Focused gateway result after this repair: `.venv/bin/python -m pytest -q tests/test_q4_mcp_schedule_fixture.py` — **15 passed, 1 skipped**, 4 SDK deprecation warnings. The skipped case is the real PostgreSQL integration case because this sandbox has no configured test DSN; this result does not establish native Hatchet Q4 acceptance.
