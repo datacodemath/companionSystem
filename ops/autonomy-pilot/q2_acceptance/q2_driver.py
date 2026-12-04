@@ -551,9 +551,22 @@ def check_count_reconciliation(pages: list[dict], filtered: dict[str, list[str]]
         counts_claim = {}
     if not pages or any(not isinstance(p.get("items"), list) or "next_cursor" not in p for p in pages):
         problems.append("full pagination evidence incomplete")
-    snapshots = [p.get("as_of") for p in pages]
-    if any(not isinstance(value, str) or not value for value in snapshots) or len(set(snapshots)) != 1:
-        problems.append("full pagination pages do not share one stable as_of snapshot")
+    # Native cursors freeze admission membership, not the observation clock or
+    # mutable states. Older substitute projections use as_of for both. Never
+    # fall back if just one native page omits its admission snapshot.
+    snapshot_key = ("admission_snapshot_at" if any("admission_snapshot_at" in p for p in pages)
+                    else "as_of")
+    snapshots = [p.get(snapshot_key) for p in pages]
+    if any(_utc_time(value) is None for value in snapshots) or len(set(snapshots)) != 1:
+        problems.append(f"full pagination pages do not share one stable {snapshot_key} snapshot")
+    observations = [_utc_time(p.get("as_of")) for p in pages]
+    if any(value is None for value in observations):
+        problems.append("pagination observation timestamps missing or invalid")
+    elif observations != sorted(observations):
+        problems.append("pagination observation timestamps moved backwards")
+    elif snapshot_key == "admission_snapshot_at" and snapshots and _utc_time(snapshots[0]) is not None:
+        if any(value < _utc_time(snapshots[0]) for value in observations):
+            problems.append("pagination observation precedes admission snapshot")
     required_counts = {"total", "by_state", "eligible", "waiting", "running", "cancelling"}
     if not isinstance(counts_claim, dict) or not required_counts <= counts_claim.keys():
         problems.append(f"queue counts missing fields {sorted(required_counts - set(counts_claim or {}))}")
@@ -604,7 +617,8 @@ def check_count_reconciliation(pages: list[dict], filtered: dict[str, list[str]]
         if counts_claim.get(key) != actual:
             problems.append(f"counts.{key} {counts_claim.get(key)} != exact listed queue class {actual}")
     return _fail_first(rec, problems, "total, by_state, eligible+waiting and state filters reconcile",
-                       listed=len(ids), by_state=states)
+                       listed=len(ids), by_state=states, snapshot_key=snapshot_key,
+                       pages=pages, filtered=filtered, counts_claim=counts_claim)
 
 
 # --------------------------------------------------------------------------- orchestration
