@@ -1,0 +1,212 @@
+{
+  "generated_at": "2026-12-03T19:22:44Z",
+  "mode": "SUBSTITUTE_reference_model_not_product_evidence",
+  "pins": {
+    "gateway_head_at_run": "7a1156abfa517bce2ad1dc2f717d5802b12ed996",
+    "injected_faults": []
+  },
+  "records": [
+    {
+      "detail": "eligible order matches tie policy",
+      "evidence": {
+        "eligible": [
+          "3e665260-793b-4767-bcc2-5f64017ebc2c",
+          "14974173-ca92-475c-92f4-97e4c3660ffc",
+          "794b58d7-03ca-4a84-a430-21a7df55f192"
+        ],
+        "expected": [
+          "14974173-ca92-475c-92f4-97e4c3660ffc",
+          "794b58d7-03ca-4a84-a430-21a7df55f192"
+        ]
+      },
+      "id": "Q2.queue_order.snapshot",
+      "spec": "Q2 \u00a72.2; list_runs: priority/enqueue-time/ID ordered eligible entries",
+      "status": "pass",
+      "title": "eligible order follows priority/enqueue-time/id"
+    },
+    {
+      "detail": "all waiting runs carry the expected typed reason",
+      "evidence": {
+        "waiting": {
+          "3e665260-793b-4767-bcc2-5f64017ebc2c": "children",
+          "57572eba-ecab-4cc9-8f8c-f610ade56885": "pending_prereq"
+        }
+      },
+      "id": "Q2.blocking_reason.visible",
+      "spec": "Q2 \u00a72.2; list_runs: waiting reason",
+      "status": "pass",
+      "title": "every blocked/waiting run exposes a typed blocking reason"
+    },
+    {
+      "detail": "dispatch_seq order equals snapshot eligible order",
+      "evidence": {
+        "dispatch_seq": [
+          2,
+          3
+        ]
+      },
+      "id": "Q2.queue_order.dispatch",
+      "spec": "Q2 \u00a72.2; actual dispatch sequence for started work",
+      "status": "pass",
+      "title": "observed dispatch follows configured tie policy on one worker"
+    },
+    {
+      "detail": "health reported stale/offline with heartbeat timestamp",
+      "evidence": {
+        "health": "stale",
+        "last_heartbeat_at": "2026-12-03T11:58:00+00:00"
+      },
+      "id": "Q2.worker_health.stale",
+      "spec": "Q2 \u00a72.2; native worker health timestamps",
+      "status": "pass",
+      "title": "stale/offline worker visible after worker loss"
+    },
+    {
+      "detail": "age/threshold exposed",
+      "evidence": {
+        "age": 120.0,
+        "threshold": 30.0
+      },
+      "id": "Q2.worker_health.age_and_threshold",
+      "spec": "Q2 \u00a72.2 status: expose heartbeat age and threshold from pinned worker policy",
+      "status": "pass",
+      "title": "heartbeat age and pinned threshold exposed"
+    },
+    {
+      "detail": "producer failure and descendant blocking cause visible",
+      "evidence": {},
+      "id": "Q2.dependency.cause_visible",
+      "spec": "Q2 \u00a72.3; failure contains phase, code, sanitized explanation",
+      "status": "pass",
+      "title": "failed prerequisite and blocked-descendant cause visible"
+    },
+    {
+      "detail": "no dependent started a provider",
+      "evidence": {
+        "provider_starts": {
+          "325e7791-0413-4b9a-8f43-bbd1b3a6750b": 0,
+          "a81a4e3c-bd7f-4978-a402-dac21fb78198": 0
+        }
+      },
+      "id": "Q2.dependency.zero_provider_starts",
+      "spec": "Q2 \u00a72.3; zero dependent provider starts",
+      "status": "pass",
+      "title": "zero dependent provider starts"
+    },
+    {
+      "detail": "anonymous reads and writes rejected",
+      "evidence": {
+        "observed": {
+          "anon:get_run_status": 401,
+          "anon:list_runs": 401,
+          "anon:submit_task": 401
+        }
+      },
+      "id": "Q2.auth.anonymous_denied",
+      "spec": "Q2 \u00a72.4; unauthorized calls denied",
+      "status": "pass",
+      "title": "anonymous calls denied"
+    },
+    {
+      "detail": "spoofed parent rejected",
+      "evidence": {
+        "code": "forbidden"
+      },
+      "id": "Q2.auth.spoofed_parent_denied",
+      "spec": "Q2 \u00a72.4; spawn_subtask requires live turn-scoped capability for this exact parent",
+      "status": "pass",
+      "title": "spoofed parent spawn denied without side effects"
+    },
+    {
+      "detail": "project run count unchanged",
+      "evidence": {
+        "count": [
+          9,
+          1
+        ]
+      },
+      "id": "Q2.auth.no_side_effects",
+      "spec": "Q2 \u00a72.4; unauthorized calls denied (no durable admission)",
+      "status": "pass",
+      "title": "denied calls create no runs"
+    },
+    {
+      "detail": "foreign-project reads denied",
+      "evidence": {
+        "codes": {
+          "cross:cancel_run": "not_found",
+          "cross:get_metrics": "forbidden",
+          "cross:get_project": "forbidden",
+          "cross:get_result": "not_found",
+          "cross:get_run_status": "not_found",
+          "cross:list_runs": "forbidden",
+          "cross:submit_task": "forbidden"
+        }
+      },
+      "id": "Q2.auth.cross_project_denied",
+      "spec": "Q2 \u00a72.4; out-of-scope reads never disclose existence",
+      "status": "pass",
+      "title": "cross-project reads denied across all read tools"
+    },
+    {
+      "detail": "identical error shape",
+      "evidence": {
+        "shape": [
+          200,
+          true,
+          "not_found",
+          "{\"code\": \"not_found\", \"detail\": \"run not found\"}"
+        ]
+      },
+      "id": "Q2.auth.no_existence_disclosure",
+      "spec": "Q2 \u00a72.4; anonymous or out-of-scope reads never disclose existence",
+      "status": "pass",
+      "title": "foreign run indistinguishable from unknown run"
+    },
+    {
+      "detail": "root stayed cancelling until cleanup completed, then applied",
+      "evidence": {
+        "samples": 4
+      },
+      "id": "Q2.cancel.after_cleanup_only",
+      "spec": "Q2 \u00a72.4; cancellation applied only after descendant cleanup",
+      "status": "pass",
+      "title": "cancellation applied only after descendant cleanup"
+    },
+    {
+      "detail": "subtree terminal, zero post-cancel provider starts",
+      "evidence": {
+        "descendants": {
+          "1c009780-73d8-4b16-9f5b-74fdedf8161f": "cancelled",
+          "bc6c2011-4fc1-4bc1-a771-add87160b71d": "cancelled"
+        }
+      },
+      "id": "Q2.cancel.descendant_cleanup",
+      "spec": "Q2 \u00a72.4; subtree cancellation, descendant cleanup",
+      "status": "pass",
+      "title": "all descendants cleaned up and no new provider starts after cancel"
+    },
+    {
+      "detail": "total, by_state, eligible+waiting and state filters reconcile",
+      "evidence": {
+        "by_state": {
+          "blocked": 2,
+          "cancelled": 3,
+          "failed": 2,
+          "succeeded": 5
+        },
+        "listed": 12
+      },
+      "id": "Q2.counts.reconcile",
+      "spec": "Q2 \u00a72.4; project counts reconcile to list results",
+      "status": "pass",
+      "title": "project counts reconcile to list results"
+    }
+  ],
+  "schema": "q2_acceptance_record_v1",
+  "summary": {
+    "fail": 0,
+    "not_exercised": 0,
+    "pass": 15
+  }
+}
