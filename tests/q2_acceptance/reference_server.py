@@ -31,7 +31,8 @@ class Model:
     def _new(self, project, parent=None, deps=(), root=None):
         rid = str(uuid.uuid4())
         self.order += 1
-        run = {"run_id": rid, "task_id": str(uuid.uuid4()), "project_id": project, "parent_run_id": parent,
+        run = {"run_id": rid, "task_id": str(uuid.uuid4()), "native_run_id": f"fixture-native-{rid}",
+               "project_id": project, "parent_run_id": parent,
                "root_run_id": root or rid, "state": "queued", "priority": 0, "dispatch_seq": None,
                "accepted_at": (EPOCH + timedelta(milliseconds=self.order)).isoformat(), "failure": None,
                "deps": list(deps), "attempts": [], "pinned": False, "admission_closed": False,
@@ -102,10 +103,81 @@ class Model:
                         r["state"] = "succeeded"; r["failure"] = None
                         r["attempts"].append({"attempt_id": str(uuid.uuid4()), "provider_started": True})
                     changed = True
+            for r in self.runs.values():
+                children = self._children(r["run_id"])
+                if (r["state"] in {"queued", "waiting", "accepted"} and children and
+                        all(c["state"] in TERMINAL for c in children) and
+                        any(c["state"] in {"blocked", "failed", "cancelled"} for c in children)):
+                    r["state"] = "blocked"
+                    r["failure"] = {"phase": "dependency", "code": "child_dependency_failed",
+                                    "caused_by": next(c["run_id"] for c in children
+                                                      if c["state"] in {"blocked", "failed", "cancelled"})}
+                    changed = True
 
     # ---- controller verbs (stand in for fixture infrastructure)
     def control(self, verb, **a):
         with self.lock:
+            if verb == "observe_slot":
+                return {"source": "substitute_fixture", "held": self.held,
+                        "native_task_id": "fixture-slot-task", "event_id": "fixture-slot-event",
+                        "observed_at": EPOCH.isoformat()}
+            if verb == "observe_auth_state":
+                project_ids = set(a["project_ids"])
+                return {"source": "substitute_fixture", "state": {
+                    "commands": sorted((str(key), value["live"].get("requested_at"),
+                                         value["live"].get("applied_at")) for key, value in self.commands.items()),
+                    "outbox": [],
+                    "tasks": sorted((r["run_id"], r["task_id"]) for r in self.runs.values()
+                                    if r["project_id"] in project_ids),
+                    "attempts": sorted((r["run_id"], tuple((at.get("attempt_id"), at.get("provider_started"))
+                                     for at in r["attempts"])) for r in self.runs.values()
+                                       if r["project_id"] in project_ids),
+                    "grants": sorted((project, can_write) for project, can_write in TOKENS.values()
+                                     if project in project_ids)}}
+            if verb == "live_turn_parent":
+                active = self._new("A")
+                other = self._new("A")
+                active["state"] = "running"
+                active["pinned"] = True
+                active["attempts"].append({"attempt_id": f"fixture-{active['run_id']}",
+                                            "provider_started": True})
+                return {"active_parent_run_id": active["run_id"],
+                        "other_parent_run_id": other["run_id"],
+                        "substitute_task_parent_id": other["task_id"]}
+            if verb == "probe_spawn_subtask":
+                parent = self.runs[a["parent_run_id"]]
+                if "spoof_allowed" in self.faults:
+                    child = self._new(parent["project_id"], parent["run_id"], a["depends_on"], parent["root_run_id"])
+                    return {"http_status": 200, "is_error": False, "content": {"run_id": child["run_id"]}}
+                return {"http_status": 200, "is_error": True,
+                        "content": {"error": {"code": "forbidden", "detail": "parent identity mismatch"}}}
+            if verb == "observe_dispatch":
+                events = []
+                for rid in a["run_ids"]:
+                    run = self.runs[rid]
+                    events.append({"event": "started", "run_id": rid,
+                                   "native_run_id": f"fixture-native-{rid}",
+                                   "native_workflow": "substitute-fixture-workflow",
+                                   "event_id": f"fixture-event-{rid}",
+                                   "observed_at": (EPOCH + timedelta(milliseconds=run["dispatch_seq"])).isoformat()})
+                return {"source": "substitute_fixture", "events": events}
+            if verb == "observe_failure":
+                run = self.runs[a["run_id"]]
+                return {"source": "substitute_fixture", "run_id": run["run_id"],
+                        "native_run_id": run["native_run_id"], "state": run["state"],
+                        "code": (run.get("failure") or {}).get("code"),
+                        "event_id": f"fixture-failure-{run['run_id']}", "observed_at": EPOCH.isoformat()}
+            if verb == "observe_cleanup":
+                rows = []
+                for rid in [a["root_run_id"], *a["descendant_run_ids"]]:
+                    run = self.runs[rid]
+                    rows.append({"run_id": rid, "process_id": f"fixture-pid-{rid}",
+                                 "native_run_id": f"fixture-native-{rid}",
+                                 "event_id": f"fixture-reaped-{rid}",
+                                 "reaped": not run["pinned"],
+                                 "reaped_at": EPOCH.isoformat() if not run["pinned"] else None,
+                                 "observed_at": EPOCH.isoformat()})
+                return {"source": "substitute_fixture", "processes": rows}
             if verb == "hold_slot": self.held = True
             elif verb == "release_slot": self.held = False; self._pump(); self._propagate(); self._pump()
             elif verb == "lose_worker": self.worker_lost = True
@@ -155,7 +227,7 @@ class Model:
         health = "unknown"
         if running or r["state"] == "cancelling":
             health = "stale" if self.worker_lost and "stale_reports_healthy" not in self.faults else "healthy"
-        out = {k: r[k] for k in ("run_id", "task_id", "project_id", "root_run_id", "parent_run_id", "state",
+        out = {k: r[k] for k in ("run_id", "task_id", "native_run_id", "project_id", "root_run_id", "parent_run_id", "state",
                                  "accepted_at", "priority", "dispatch_seq", "failure")}
         out["dependencies"] = [{"run_id": d, "state": self.runs[d]["state"]} for d in r["deps"]]
         out.update(health=health, worker_id="worker-1" if running else None,
