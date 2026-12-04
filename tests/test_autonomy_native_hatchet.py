@@ -188,17 +188,19 @@ def test_schedule_entry_uses_only_exact_native_fire_record():
             SimpleNamespace(**{**vars(context),"workflow_run_id":"different-run"}),runs)
 
 
-def test_prerequisite_failure_reads_completed_bound_coordinator_only():
+@pytest.mark.parametrize('native_parent', [None, '', 'native-parent'])
+def test_prerequisite_failure_reads_completed_bound_coordinator_only(native_parent):
     api, _, _ = adapter()
     root, child, native_id = str(uuid4()), str(uuid4()), 'native-join'
     native = SimpleNamespace(metadata=SimpleNamespace(id=native_id),
         input={'run_id': root, 'root_run_id': root, 'project_id': 'garden', 'task_id': 'root', 'parent_run_id': None},
         status=SimpleNamespace(value='COMPLETED'), finished_at=None,
         output={'status': 'blocked', 'failure_code': 'prerequisite_failed:' + child,
-                'receipt_ref': 'e'*64, 'native_run_id': native_id, 'native_parent_run_id': None})
+                'receipt_ref': 'e'*64, 'native_run_id': native_id, 'native_parent_run_id': native_parent})
     api.hatchet.runs = SimpleNamespace(get=lambda _: SimpleNamespace(run=native))
     proof = api.inspect_prerequisite_failure(logical_run_id=root, native_run_id=native_id)
     assert proof['child_run_id'] == child and proof['receipt_ref'] == 'e'*64
+    assert proof['native_parent_run_id'] == (None if native_parent == '' else native_parent)
     native.status.value = 'RUNNING'
     assert api.inspect_prerequisite_failure(logical_run_id=root, native_run_id=native_id) is None
     native.status.value = 'COMPLETED'

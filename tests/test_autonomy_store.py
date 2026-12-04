@@ -1258,6 +1258,32 @@ def test_scoping_and_signed_cursor_filter_binding(service):
         svc.list_runs("owner",project_id="garden",state="failed",cursor="tampered")
 
 
+def test_paginated_runs_do_not_skip_rows_or_admit_later_insertions_and_bind_caller(service, monkeypatch):
+    monkeypatch.setenv('AUTONOMY_CURSOR_KEY', 'synthetic-pagination-test-key-not-a-credential')
+    svc, connect, _ = service
+    original = [admit(svc, key=f'page-{i}', task_id=f'page-task-{i}')['run_id'] for i in range(5)]
+    tied = datetime.now(timezone.utc)
+    with connect() as conn:
+        conn.execute('UPDATE autonomy_runs SET accepted_at=%s WHERE project_id=%s', (tied, 'garden'))
+    svc.grant_project('another-reader', 'garden', ['read'], ['trace'])
+    first = svc.list_runs('owner', project_id='garden', limit=2)
+    cursor = first['next_cursor']
+    assert cursor
+    with pytest.raises(GatewayError, match='cursor'):
+        svc.list_runs('another-reader', project_id='garden', limit=2, cursor=cursor)
+    with pytest.raises(GatewayError, match='cursor'):
+        svc.list_runs('owner', project_id='garden', limit=2, state='failed', cursor=cursor)
+    later = admit(svc, key='later-admission', task_id='later-task')['run_id']
+    seen = [row['run_id'] for row in first['items']]
+    while cursor:
+        page = svc.list_runs('owner', project_id='garden', limit=1, cursor=cursor)
+        assert page['admission_snapshot_at'] == first['admission_snapshot_at']
+        seen.extend(row['run_id'] for row in page['items'])
+        cursor = page['next_cursor']
+    assert len(seen) == len(set(seen)) == 5
+    assert seen == sorted(original) and later not in seen
+
+
 def test_result_artifact_and_terminal_receipt_are_immutable(service):
     svc,connect,_=service
     run=admit(svc)
@@ -1577,7 +1603,7 @@ def test_metrics_project_stable_unknown_launch_claim_until_receipt_usage_reconci
     assert pre_metrics["runs"][0]["attempts"][0]["usage"]==[]
 
 
-@pytest.mark.parametrize('defect', [None, 'receipt', 'child', 'native_parent', 'project', 'cleanup', 'active_sibling'])
+@pytest.mark.parametrize('defect', [None, 'partial_child', 'receipt', 'child', 'native_parent', 'project', 'cleanup', 'active_sibling'])
 def test_native_join_failure_preserves_partial_without_continuation(service, defect):
     svc, connect, _ = service
     root = admit(svc)
@@ -1587,7 +1613,7 @@ def test_native_join_failure_preserves_partial_without_continuation(service, def
                'task_id': root['task_id'], 'parent_run_id': None}
     with connect() as conn:
         conn.execute("update autonomy_runs set state='waiting',native_run_id=%s where run_id=%s", (native, root['run_id']))
-        for cid, child_state in [(child_id, 'failed'), (sibling_id, 'running' if defect == 'active_sibling' else 'succeeded')]:
+        for cid, child_state in [(child_id, 'partial' if defect == 'partial_child' else 'failed'), (sibling_id, 'running' if defect == 'active_sibling' else 'succeeded')]:
             conn.execute("insert into autonomy_tasks(task_id,project_id,parent_task_id,persona,canonical_input,canonical_input_hash) values(%s,'garden',%s,'trace','{}',%s)", (cid, root['task_id'], 'a'*64))
             conn.execute("""insert into autonomy_runs(run_id,task_id,project_id,root_run_id,parent_run_id,native_run_id,native_parent_run_id,state,origin,failure,project_version_read)
                 values(%s,%s,'garden',%s,%s,%s,%s,%s,'agent_spawn',%s,1)""",
@@ -1610,10 +1636,14 @@ def test_native_join_failure_preserves_partial_without_continuation(service, def
             return proof if kw['logical_run_id'] == root['run_id'] else None
     svc.native_adapter = Native()
     status = svc.get_run_status('owner', root['run_id'])
-    assert status['state'] == ('waiting' if defect else 'blocked')
-    if not defect:
+    valid = defect in (None, 'partial_child')
+    assert status['state'] == ('blocked' if valid else 'waiting')
+    if valid:
         assert status['failure']['child_run_id'] == child_id
-        assert status['failure']['cause']['code'] == 'fixture_prerequisite_failure'
+        if defect == 'partial_child':
+            assert status['failure']['child_state'] == 'partial' and status['failure']['cause'] is None
+        else:
+            assert status['failure']['cause']['code'] == 'fixture_prerequisite_failure'
         result = svc.get_result('owner', root['run_id'], None)
         assert result['state'] == 'blocked' and 'task_output' not in result
         assert result['last_partial_task_output'] == partial and result['receipt_hash'] == 'e'*64

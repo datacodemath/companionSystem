@@ -337,7 +337,12 @@ class PinnedHatchetAdapter:
         if (output.get("native_run_id") != native_run_id
                 or not re.fullmatch(r"[0-9a-f]{64}", str(output.get("receipt_ref", "")))):
             raise GatewayError("conflict", "native prerequisite outcome binding mismatch")
-        return {"binding": payload, "native_parent_run_id": output.get("native_parent_run_id"),
+        # SDK 1.46.0 DurableContext reports an absent root parent as "".
+        # Persisted root ancestry uses None; non-empty child IDs stay exact.
+        native_parent = output.get("native_parent_run_id")
+        if native_parent == "":
+            native_parent = None
+        return {"binding": payload, "native_parent_run_id": native_parent,
                 "child_run_id": child_id, "receipt_ref": output["receipt_ref"],
                 "finished_at": getattr(native, "finished_at", None)}
 

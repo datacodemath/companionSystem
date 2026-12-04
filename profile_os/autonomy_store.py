@@ -1616,7 +1616,7 @@ class PostgresAutonomyService:
                     c.native_parent_run_id,c.parent_run_id,c.root_run_id,c.project_id
                 FROM autonomy_turn_children j JOIN autonomy_runs c ON c.run_id=j.child_run_id
                 WHERE j.parent_run_id=%s AND j.turn=%s""", (run_id, turn["turn"])).fetchall()
-            terminal = {"succeeded", "failed", "blocked", "cancelled", "uncertain"}
+            terminal = {"succeeded", "partial", "failed", "blocked", "cancelled", "uncertain"}
             if not children or any(c["state"] not in terminal for c in children):
                 return False
             child = next((c for c in children if str(c["run_id"]) == outcome.get("child_run_id")), None)
@@ -1691,14 +1691,15 @@ class PostgresAutonomyService:
         # Signed cursor is bound to the exact project and filter set.
         limit = filters.get("limit", 50)
         cursor = filters.get("cursor")
-        after = self._decode_cursor(cursor, project_id, filters) if cursor else None
-        where = ["project_id=%s"]
-        values: list[Any] = [project_id]
+        after = self._decode_cursor(cursor, principal_id, project_id, filters) if cursor else None
+        snapshot_at = after[2] if after else datetime.now(timezone.utc)
+        where = ["project_id=%s", "accepted_at<=%s"]
+        values: list[Any] = [project_id, snapshot_at]
         for key, col in (("root_run_id", "root_run_id"), ("parent_run_id", "parent_run_id"), ("state", "state")):
             if filters.get(key) is not None:
                 where.append(f"{col}=%s"); values.append(filters[key])
         if after:
-            where.append("(accepted_at,run_id)>(%s,%s)"); values.extend(after)
+            where.append("(accepted_at,run_id)>(%s,%s)"); values.extend(after[:2])
         with self.connect() as conn:
             rows = conn.execute("SELECT run_id,task_id,project_id,root_run_id,parent_run_id,native_run_id,native_parent_run_id,state,accepted_at,started_at,finished_at,priority,dispatch_seq,failure,receipt_hash,origin,caller_run_id,spawn_attempt_id,project_version_read FROM autonomy_runs WHERE " + " AND ".join(where) + " ORDER BY accepted_at,run_id LIMIT %s", (*values, limit+1)).fetchall()
             # Queue rank/counts are always reconciled against the complete,
@@ -1712,8 +1713,11 @@ class PostgresAutonomyService:
             item["queue_rank"] = ranks.get(str(item["run_id"]))
             item["waiting_reason"] = waiting.get(str(item["run_id"]))
             items.append(item)
-        nxt = self._encode_cursor(project_id, filters, rows[limit]) if len(rows)>limit else None
+        nxt = self._encode_cursor(principal_id, project_id, filters, rows[limit-1], snapshot_at) if len(rows)>limit else None
+        # Admission membership is stable across pages. States and project
+        # queue counts are current observations, not an MVCC history snapshot.
         return {"items": items, "next_cursor": nxt, "as_of": datetime.now(timezone.utc).isoformat(),
+                "admission_snapshot_at": snapshot_at.isoformat(),
                 "queue": queue_data}
 
     def _status_projection(self, row: dict[str, Any], *, observe_native: bool = True) -> dict[str, Any]:
@@ -3132,19 +3136,25 @@ class PostgresAutonomyService:
             raise GatewayError("unavailable", "pagination signing key is not configured")
         return secret.encode()
 
-    def _encode_cursor(self, project_id: str, filters: dict, row: Any) -> str:
-        values = list(row.values()) if isinstance(row,dict) else list(row)
-        # accepted_at,run_id are the first selected fields in our page row.
-        payload = {"project_id":project_id,"filters":{k:filters.get(k) for k in ("root_run_id","parent_run_id","state")},"accepted_at":values[8].isoformat(),"run_id":str(values[0])}
+    def _encode_cursor(self, principal_id: str, project_id: str, filters: dict, row: Any,
+                       snapshot_at: datetime) -> str:
+        accepted_at = row["accepted_at"] if isinstance(row, dict) else row[8]
+        run_id = row["run_id"] if isinstance(row, dict) else row[0]
+        payload = {"principal_id":principal_id,"project_id":project_id,
+            "filters":{k:filters.get(k) for k in ("root_run_id","parent_run_id","state")},
+            "accepted_at":accepted_at.isoformat(),"run_id":str(run_id),"snapshot_at":snapshot_at.isoformat()}
         raw=json.dumps(payload,sort_keys=True,separators=(",",":")).encode(); mac=hmac.new(self._cursor_key(),raw,hashlib.sha256).digest()
         return base64.urlsafe_b64encode(raw+mac).decode().rstrip("=")
 
-    def _decode_cursor(self, token: str, project_id: str, filters: dict) -> tuple[str,str]:
+    def _decode_cursor(self, token: str, principal_id: str, project_id: str, filters: dict) -> tuple[datetime,str,datetime]:
         try:
             rawmac=base64.urlsafe_b64decode(token+"="*((4-len(token)%4)%4)); raw,mac=rawmac[:-32],rawmac[-32:]
             if not hmac.compare_digest(mac,hmac.new(self._cursor_key(),raw,hashlib.sha256).digest()): raise ValueError
             data=json.loads(raw)
-            if data["project_id"]!=project_id or data["filters"]!={k:filters.get(k) for k in ("root_run_id","parent_run_id","state")}: raise ValueError
-            return datetime.fromisoformat(data["accepted_at"]),data["run_id"]
+            if (data["principal_id"]!=principal_id or data["project_id"]!=project_id
+                    or data["filters"]!={k:filters.get(k) for k in ("root_run_id","parent_run_id","state")}): raise ValueError
+            accepted_at, snapshot_at = datetime.fromisoformat(data["accepted_at"]), datetime.fromisoformat(data["snapshot_at"])
+            if accepted_at.tzinfo is None or snapshot_at.tzinfo is None or accepted_at > snapshot_at: raise ValueError
+            return accepted_at,data["run_id"],snapshot_at
         except Exception as exc:
             raise GatewayError("invalid_input","cursor is invalid or scoped to different filters") from exc
