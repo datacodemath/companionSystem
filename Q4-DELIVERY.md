@@ -17,6 +17,8 @@
 - Hatchet Engine: `0.120.24`
 - PostgreSQL: `17.7`
 - Hatchet Python SDK: `1.46.0`
+- Hatchet Lite image: `ghcr.io/hatchet-dev/hatchet/hatchet-lite@sha256:81ae82598faa8bb14ce01e6fa18d26b156eff8e427dd88b4063dded28028f7fc`
+- PostgreSQL image: `docker.io/library/postgres@sha256:86e0b703649d7a792bd9243ee28afc9d8f7c6b2b5638077c9d6882d4d472bbfd`
 - Native workflow input wrapper `{input, parents, triggers}` unwrapped strictly.
 - `V1WorkflowRunDetails.task_events` is empty on Engine `0.120.24`; `q4_native_evidence.py` reads actual events via `TaskApi(api_client).v1_task_event_list(task.task_external_id, offset=0, limit=100)`.
 - `autonomy_schedule_id`, `autonomy_command_id`, and reserved `hatchet__cron_scheduled_at` / `hatchet__cron_expression` / `hatchet__cron_name` are verified directly against SDK responses.
@@ -106,7 +108,7 @@ All 5 audit remediation areas are implemented and tested in `gateway` (no core s
    - `_reconcile_disable()` records `disable.requested_at` before RPC and derives `disabled_at` / `confirmed_at` ONLY AFTER server commit so a `:59.9 -> :00.2` RPC observes a FULL further UTC minute + dispatch deadline.
    - `verify_occurrences()` and `qualify()` enforce `accepted_at <= dispatched_at` and `within_dispatch_deadline` (no fire admitted/dispatched outside `nominal_at + dispatch_deadline_seconds` or `observation_end`).
 3. **Trusted operator restart/misfire provenance (`q4_native_evidence.py`)**:
-   - Implemented fixed read-only `probe_isolated_engine_state()` (`systemctl show` + `podman/docker inspect`, `shell=False`, strict isolated-unit allow-guard rejecting protected services) and `validate_restart_provenance()` verifying distinct `InvocationID`, positive `MainPID`, `ActiveState=active`, `ActiveEnterTimestamp` bracketed against `engine_stopped_at`/`engine_started_at`, matching `correlation_id`, and observed `0.120.24` / `17.7` / `1.46.0` versions. Missing or untrusted provenance fails qualification.
+   - Implemented fixed read-only `probe_isolated_engine_state()` (`systemctl [--user] show` + `podman/docker inspect`, `shell=False`, strict isolated-unit allow-guard rejecting protected services) and `validate_restart_provenance()` verifying consistent `unit_scope`, distinct `InvocationID`, positive `MainPID`, `ActiveState=active`, `ActiveEnterTimestamp` bracketed against `engine_stopped_at`/`engine_started_at`, matching `correlation_id`, exact Hatchet/PostgreSQL immutable `Config.Image` references from the reviewed TLS evidence manifest, and SDK `1.46.0`. Version-looking image tags and wrong digests fail qualification.
 4. **All-ACK-loss read-only reconciliation & orphan cleanup (`q4_mcp_schedule_fixture.py`, `q4_native_evidence.py`)**:
    - Added bounded read-only `reconcile_schedule_by_command_id()` hook and wired `reconciler` into `_reconcile_schedule_create()` and error cleanup. Bounded mutation retry exhaustion NEVER blocks read-only reconciliation on resume and never hits `assert last_exc is not None`. Persists `cleanup.state` (`pending`/`unknown`/`confirmed`), skips noisy repeat disable calls when the disable budget is already exhausted, disables ONLY journal-owned schedules, and always preserves the original error.
 5. **Exclusive per-journal writer lock (`q4_journal.py`)**:
@@ -128,7 +130,7 @@ All 5 audit remediation areas are implemented and tested in `gateway` (no core s
    # Before stopping isolated pilot engine:
    AUTONOMY_Q4_FIXTURE_ONLY=1 .venv/bin/python ops/autonomy-pilot/q4_native_evidence.py \
      --probe-unit --correlation-id "$CORR_ID" \
-     --isolated-engine-unit "$ISOLATED_ENGINE_UNIT" \
+     --isolated-engine-unit autonomy-v1-hatchet.service --unit-scope user \
      --engine-container "$ISOLATED_ENGINE_CONTAINER" \
      --postgres-container "$ISOLATED_PG_CONTAINER" \
      --output "$BEFORE_PROBE_JSON"
@@ -136,7 +138,7 @@ All 5 audit remediation areas are implemented and tested in `gateway` (no core s
    # After restarting isolated pilot engine and disabling the restart-test cron:
    AUTONOMY_Q4_FIXTURE_ONLY=1 .venv/bin/python ops/autonomy-pilot/q4_native_evidence.py \
      --probe-unit --correlation-id "$CORR_ID" \
-     --isolated-engine-unit "$ISOLATED_ENGINE_UNIT" \
+     --isolated-engine-unit autonomy-v1-hatchet.service --unit-scope user \
      --engine-container "$ISOLATED_ENGINE_CONTAINER" \
      --postgres-container "$ISOLATED_PG_CONTAINER" \
      --output "$AFTER_PROBE_JSON"

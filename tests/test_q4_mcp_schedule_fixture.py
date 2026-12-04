@@ -59,8 +59,9 @@ def _trusted_provenance(
     after_probed: str = "2026-12-03T10:13:30Z",
     enter_before: str = "2026-12-03T09:00:00Z",
     enter_after: str = "2026-12-03T10:13:20Z",
-    engine_image: str = "ghcr.io/hatchet-dev/hatchet/hatchet-engine:v0.120.24",
-    postgres_image: str = "docker.io/library/postgres:17.7",
+    unit_scope: str = "user",
+    engine_image: str = "ghcr.io/hatchet-dev/hatchet/hatchet-lite@sha256:81ae82598faa8bb14ce01e6fa18d26b156eff8e427dd88b4063dded28028f7fc",
+    postgres_image: str = "docker.io/library/postgres@sha256:86e0b703649d7a792bd9243ee28afc9d8f7c6b2b5638077c9d6882d4d472bbfd",
     sdk_version: str = "1.46.0",
 ) -> dict:
     corr = correlation_id or str(uuid4())
@@ -74,6 +75,7 @@ def _trusted_provenance(
         "correlation_id": corr,
         "probed_at": before_probed,
         "unit_id": unit_id,
+        "unit_scope": unit_scope,
         "active_state": "active",
         "sub_state": "running",
         "main_pid": before_pid,
@@ -86,6 +88,7 @@ def _trusted_provenance(
         "correlation_id": corr,
         "probed_at": after_probed,
         "unit_id": unit_id,
+        "unit_scope": unit_scope,
         "active_state": "active",
         "sub_state": "running",
         "main_pid": after_pid,
@@ -609,6 +612,45 @@ def test_restart_provenance_rejects_missing_unchanged_invocation_and_wrong_versi
     scen_ver = _valid_fixture_scenario(provenance=wrong_ver)
     assert q4.qualify(**scen_ver)["passed"] is False
 
+    # A version-looking tag is not proof of the reviewed immutable digest.
+    version_lookalike = _trusted_provenance(
+        engine_image="ghcr.io/hatchet-dev/hatchet/hatchet-lite:v0.120.24"
+    )
+    assert q4_ev.validate_restart_provenance(
+        version_lookalike,
+        engine_stopped_at=datetime(2026, 12, 3, 10, 11, 20, tzinfo=timezone.utc),
+        engine_started_at=datetime(2026, 12, 3, 10, 13, 20, tzinfo=timezone.utc),
+    )[0] is False
+    wrong_digest = _trusted_provenance(
+        engine_image="ghcr.io/hatchet-dev/hatchet/hatchet-lite@sha256:" + "0" * 64
+    )
+    assert q4_ev.validate_restart_provenance(
+        wrong_digest,
+        engine_stopped_at=datetime(2026, 12, 3, 10, 11, 20, tzinfo=timezone.utc),
+        engine_started_at=datetime(2026, 12, 3, 10, 13, 20, tzinfo=timezone.utc),
+    )[0] is False
+    wrong_pg_digest = _trusted_provenance(
+        postgres_image="docker.io/library/postgres@sha256:" + "0" * 64
+    )
+    assert q4_ev.validate_restart_provenance(
+        wrong_pg_digest,
+        engine_stopped_at=datetime(2026, 12, 3, 10, 11, 20, tzinfo=timezone.utc),
+        engine_started_at=datetime(2026, 12, 3, 10, 13, 20, tzinfo=timezone.utc),
+    )[0] is False
+    good_digest = _trusted_provenance()
+    assert q4_ev.validate_restart_provenance(
+        good_digest,
+        engine_stopped_at=datetime(2026, 12, 3, 10, 11, 20, tzinfo=timezone.utc),
+        engine_started_at=datetime(2026, 12, 3, 10, 13, 20, tzinfo=timezone.utc),
+    )[0] is True
+    mismatched_scope = _trusted_provenance()
+    mismatched_scope["after"]["unit_scope"] = "system"
+    assert q4_ev.validate_restart_provenance(
+        mismatched_scope,
+        engine_stopped_at=datetime(2026, 12, 3, 10, 11, 20, tzinfo=timezone.utc),
+        engine_started_at=datetime(2026, 12, 3, 10, 13, 20, tzinfo=timezone.utc),
+    )[0] is False
+
     # Trusted operator probe parses fixed systemctl/podman output with shell=False.
     recorded_cmds = []
 
@@ -618,7 +660,7 @@ def test_restart_provenance_rejects_missing_unchanged_invocation_and_wrong_versi
         if cmd[0] == "systemctl":
             return SimpleNamespace(
                 stdout=(
-                    "Id=hatchet-isolated-pilot.service\n"
+                "Id=autonomy-v1-hatchet.service\n"
                     "ActiveState=active\n"
                     "SubState=running\n"
                     "MainPID=51234\n"
@@ -626,22 +668,39 @@ def test_restart_provenance_rejects_missing_unchanged_invocation_and_wrong_versi
                     "ActiveEnterTimestamp=Thu 2026-12-03 10:13:20 UTC\n"
                 )
             )
-        if "hatchet" in cmd[-1]:
-            return SimpleNamespace(stdout="ghcr.io/hatchet-dev/hatchet/hatchet-engine:v0.120.24\n")
-        return SimpleNamespace(stdout="docker.io/library/postgres:17.7\n")
+        if cmd[-1] == "hatchet-pilot-engine":
+            return SimpleNamespace(stdout=q4_ev.EXPECTED_PINS["hatchet_engine_image_ref"] + "\n")
+        return SimpleNamespace(stdout=q4_ev.EXPECTED_PINS["postgres_image_ref"] + "\n")
 
     probe = q4_ev.probe_isolated_engine_state(
-        "hatchet-isolated-pilot.service",
+        "autonomy-v1-hatchet.service",
         correlation_id="corr-1",
+        unit_scope="user",
         engine_container="hatchet-pilot-engine",
         postgres_container="hatchet-pilot-pg",
         runner=fake_runner,
         now_utc=lambda: datetime(2026, 12, 3, 10, 13, 25, tzinfo=timezone.utc),
     )
     assert probe["provenance_source"] == "trusted_operator_probe"
+    assert probe["unit_scope"] == "user"
     assert probe["main_pid"] == 51234 and probe["invocation_id"] == "abcd1234"
     assert probe["observed_versions"]["hatchet_sdk"] == "1.46.0"
+    assert probe["observed_versions"]["hatchet_engine_image"] == q4_ev.EXPECTED_PINS["hatchet_engine_image_ref"]
+    assert probe["observed_versions"]["postgres_image"] == q4_ev.EXPECTED_PINS["postgres_image_ref"]
+    assert "--user" in recorded_cmds[0]
     assert len(recorded_cmds) == 3
+
+    # System scope uses the system manager and is explicitly recorded as such.
+    recorded_cmds.clear()
+    system_probe = q4_ev.probe_isolated_engine_state(
+        "hatchet-isolated-pilot.service",
+        correlation_id="corr-system",
+        unit_scope="system",
+        runner=fake_runner,
+        now_utc=lambda: datetime(2026, 12, 3, 10, 13, 25, tzinfo=timezone.utc),
+    )
+    assert system_probe["unit_scope"] == "system"
+    assert "--user" not in recorded_cmds[0]
 
     # Protected service name rejected.
     with pytest.raises(ValueError, match="isolated pilot engine unit"):

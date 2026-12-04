@@ -18,7 +18,8 @@ On this pinned engine:
   with remaining pages fails closed rather than silently truncating history.
 - Restart/misfire qualification requires trusted operator before/after unit provenance
   (isolated unit ID, InvocationID change, PID/ActiveEnterTimestamp, observed engine/PG/SDK
-  versions, and fresh correlation ID) paired with authenticated native fire history.
+  identity, explicit system/user scope, immutable image digests, SDK version, and fresh
+  correlation ID) paired with authenticated native fire history.
 
 Default CLI mode is read-only / dry-run. Never executes arbitrary shell commands.
 """
@@ -44,6 +45,9 @@ EXPECTED_PINS = {
     "hatchet_engine": "0.120.24",
     "postgres": "17.7",
     "hatchet_sdk": "1.46.0",
+    # Immutable Config.Image references from the reviewed foundation-tls-evidence.json.
+    "hatchet_engine_image_ref": "ghcr.io/hatchet-dev/hatchet/hatchet-lite@sha256:81ae82598faa8bb14ce01e6fa18d26b156eff8e427dd88b4063dded28028f7fc",
+    "postgres_image_ref": "docker.io/library/postgres@sha256:86e0b703649d7a792bd9243ee28afc9d8f7c6b2b5638077c9d6882d4d472bbfd",
 }
 SCHEDULE_ENTRY_WORKFLOW = "autonomy-schedule-entry-v1"
 PAGE_SIZE = 100
@@ -253,31 +257,38 @@ def probe_isolated_engine_state(
     unit_name: str,
     *,
     correlation_id: str,
+    unit_scope: str = "system",
     engine_container: str | None = None,
     postgres_container: str | None = None,
     container_runtime: str = "podman",
     runner: Callable[..., Any] = subprocess.run,
     now_utc: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
 ) -> dict[str, Any]:
-    """Fixed read-only trusted operator probe for isolated pilot unit identity and observed versions.
+    """Fixed read-only trusted operator probe for isolated unit identity and pinned images.
 
     Uses fixed argument vectors only (never ``shell=True``, never model-supplied commands).
+    ``unit_scope`` explicitly selects ``systemctl show`` or ``systemctl --user show`` and is
+    carried into the trusted provenance record for before/after scope consistency checks.
     Intended to be executed by the root operator outside any attempt sandbox before and after
     restarting the isolated pilot engine.
     """
     unit = _validate_isolated_unit_name(unit_name)
+    if unit_scope not in {"user", "system"}:
+        raise ValueError("unit_scope must be 'user' or 'system'")
     if not isinstance(correlation_id, str) or not correlation_id.strip():
         raise ValueError("correlation_id must be a non-empty string")
     if container_runtime not in {"podman", "docker"}:
         raise ValueError("container_runtime must be podman or docker")
 
-    systemctl_cmd = [
-        "systemctl",
+    systemctl_cmd = ["systemctl"]
+    if unit_scope == "user":
+        systemctl_cmd.append("--user")
+    systemctl_cmd.extend([
         "show",
         unit,
         "--property=Id,ActiveState,SubState,MainPID,InvocationID,ActiveEnterTimestamp",
         "--no-pager",
-    ]
+    ])
     proc = runner(
         systemctl_cmd,
         check=True,
@@ -334,6 +345,7 @@ def probe_isolated_engine_state(
         "correlation_id": correlation_id,
         "probed_at": _iso_z(now_utc()),
         "unit_id": props["Id"],
+        "unit_scope": unit_scope,
         "active_state": props.get("ActiveState", ""),
         "sub_state": props.get("SubState", ""),
         "main_pid": main_pid,
@@ -373,6 +385,7 @@ def build_restart_provenance(
     return {
         "provenance_source": "trusted_operator_probe",
         "correlation_id": correlation_id,
+        "unit_scope": before_probe.get("unit_scope"),
         "before": dict(before_probe),
         "after": dict(after_probe),
     }
@@ -403,6 +416,12 @@ def validate_restart_provenance(
         or after.get("correlation_id") != corr
     ):
         return False, "before/after probe correlation_id or source mismatch"
+
+    unit_scope = provenance.get("unit_scope")
+    if unit_scope not in {"user", "system"}:
+        return False, "restart_provenance unit_scope must be 'user' or 'system'"
+    if before.get("unit_scope") != unit_scope or after.get("unit_scope") != unit_scope:
+        return False, "before/after unit_scope does not match trusted provenance scope"
 
     unit_before = before.get("unit_id")
     unit_after = after.get("unit_id")
@@ -454,10 +473,10 @@ def validate_restart_provenance(
         eng_img = obs.get("hatchet_engine_image")
         pg_img = obs.get("postgres_image")
         sdk_ver = obs.get("hatchet_sdk")
-        if not isinstance(eng_img, str) or EXPECTED_PINS["hatchet_engine"] not in eng_img:
-            return False, f"{label} observed hatchet_engine_image does not match {EXPECTED_PINS['hatchet_engine']}"
-        if not isinstance(pg_img, str) or EXPECTED_PINS["postgres"] not in pg_img:
-            return False, f"{label} observed postgres_image does not match {EXPECTED_PINS['postgres']}"
+        if eng_img != EXPECTED_PINS["hatchet_engine_image_ref"]:
+            return False, f"{label} observed hatchet_engine_image does not match the reviewed immutable digest"
+        if pg_img != EXPECTED_PINS["postgres_image_ref"]:
+            return False, f"{label} observed postgres_image does not match the reviewed immutable digest"
         if sdk_ver != EXPECTED_PINS["hatchet_sdk"]:
             return False, f"{label} observed hatchet_sdk does not match {EXPECTED_PINS['hatchet_sdk']}"
 
@@ -1302,6 +1321,7 @@ def validate_native_evidence(
 def build_restart_misfire_plan(
     *,
     isolated_engine_unit: str,
+    unit_scope: str = "system",
     project_id: str,
     schedule_id: str,
     dispatch_deadline_seconds: int = 120,
@@ -1309,6 +1329,8 @@ def build_restart_misfire_plan(
 ) -> dict[str, Any]:
     """Build a reproducible, read-only plan for a NEW isolated pilot engine restart/misfire test."""
     unit = _validate_isolated_unit_name(isolated_engine_unit)
+    if unit_scope not in {"user", "system"}:
+        raise ValueError("unit_scope must be 'user' or 'system'")
     if type(missed_minutes_count) is not int or not 1 <= missed_minutes_count <= 5:
         raise ValueError("missed_minutes_count must be between 1 and 5")
     if type(dispatch_deadline_seconds) is not int or not 1 <= dispatch_deadline_seconds <= 300:
@@ -1320,12 +1342,13 @@ def build_restart_misfire_plan(
         "fixture_only": True,
         "pins": dict(EXPECTED_PINS),
         "isolated_engine_unit": unit,
+        "unit_scope": unit_scope,
         "project_id": project_id,
         "schedule_id": schedule_id,
         "missed_minutes_count": missed_minutes_count,
         "dispatch_deadline_seconds": dispatch_deadline_seconds,
         "steps": [
-            "1. Generate a fresh correlation_id and capture trusted operator BEFORE probe via q4_native_evidence.py --probe-unit (records unit ID, MainPID, InvocationID, ActiveEnterTimestamp, observed engine/PG/SDK versions outside attempt sandbox).",
+            f"1. Generate a fresh correlation_id and capture trusted operator BEFORE probe via q4_native_evidence.py --probe-unit --isolated-engine-unit {unit} --unit-scope {unit_scope} (records unit ID, scope, MainPID, InvocationID, ActiveEnterTimestamp, immutable image refs, and SDK version outside attempt sandbox).",
             "2. Confirm at least one pre-restart native cron occurrence has fired for schedule_id.",
             f"3. Stop ONLY the isolated engine unit ({unit}) mid-minute (e.g. :20Z) and record exact UTC engine_stopped_at.",
             f"4. Keep {unit} stopped across at least {missed_minutes_count} full UTC minute boundaries.",
@@ -1344,7 +1367,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--probe-unit",
         action="store_true",
-        help="Run fixed read-only systemctl/container inspect probe for an isolated pilot unit",
+        help="Run fixed read-only systemctl [--user]/container inspect probe for an isolated pilot unit",
     )
     parser.add_argument(
         "--export",
@@ -1370,6 +1393,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--engine-started-at", default="")
     parser.add_argument("--post-restart-observed-until", default="")
     parser.add_argument("--isolated-engine-unit", default="hatchet-isolated-pilot.service")
+    parser.add_argument("--unit-scope", choices=("user", "system"), default="system")
     parser.add_argument("--project-id", default="synthetic-garden-dry-run")
     parser.add_argument("--output", default="")
     args = parser.parse_args(argv)
@@ -1394,6 +1418,7 @@ def main(argv: list[str] | None = None) -> int:
         probe = probe_isolated_engine_state(
             args.isolated_engine_unit,
             correlation_id=corr,
+            unit_scope=args.unit_scope,
             engine_container=args.engine_container or None,
             postgres_container=args.postgres_container or None,
             container_runtime=args.container_runtime,
@@ -1404,6 +1429,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.export:
         plan = build_restart_misfire_plan(
             isolated_engine_unit=args.isolated_engine_unit,
+            unit_scope=args.unit_scope,
             project_id=args.project_id,
             schedule_id=args.cron_schedule_id or "00000000-0000-4000-8000-000000000000",
             dispatch_deadline_seconds=args.dispatch_deadline_seconds,
