@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS autonomy_runs (
  parent_run_id uuid REFERENCES autonomy_runs(run_id), native_run_id text UNIQUE,
  native_parent_run_id text, schedule_id uuid, occurrence_at timestamptz,
  project_version_read bigint NOT NULL, accepted_at timestamptz NOT NULL DEFAULT now(),
+ admission_xid xid8,
  started_at timestamptz, finished_at timestamptz, state text NOT NULL,
  priority integer NOT NULL DEFAULT 0, dispatch_seq bigint, failure jsonb,
  receipt_hash char(64), origin text NOT NULL, caller_run_id uuid, spawn_attempt_id uuid,
@@ -64,6 +65,14 @@ CREATE TABLE IF NOT EXISTS autonomy_runs (
  FOREIGN KEY(project_id,project_version_read) REFERENCES autonomy_project_versions(project_id,version),
  FOREIGN KEY(root_run_id) REFERENCES autonomy_runs(run_id) DEFERRABLE INITIALLY DEFERRED
 );
+-- Stable list_runs membership across independently committed page requests.
+-- The backfill runs under a table lock so rows inserted during migration are
+-- assigned either the migration xid or the default xid, never left NULL.
+ALTER TABLE autonomy_runs ADD COLUMN IF NOT EXISTS admission_xid xid8;
+LOCK TABLE autonomy_runs IN ACCESS EXCLUSIVE MODE;
+UPDATE autonomy_runs SET admission_xid=pg_current_xact_id() WHERE admission_xid IS NULL;
+ALTER TABLE autonomy_runs ALTER COLUMN admission_xid SET DEFAULT pg_current_xact_id();
+ALTER TABLE autonomy_runs ALTER COLUMN admission_xid SET NOT NULL;
 CREATE TABLE IF NOT EXISTS autonomy_dependencies (
  consumer_run_id uuid NOT NULL REFERENCES autonomy_runs(run_id), producer_run_id uuid NOT NULL REFERENCES autonomy_runs(run_id),
  result_hash char(64) NOT NULL, consumed_turn integer NOT NULL, PRIMARY KEY(consumer_run_id,producer_run_id,consumed_turn,result_hash)
@@ -1712,23 +1721,47 @@ class PostgresAutonomyService:
             raise GatewayError("invalid_input", "limit must be an integer between 1 and 100")
         cursor = filters.get("cursor")
         after = self._decode_cursor(cursor, principal_id, project_id, filters) if cursor else None
-        if after:
-            snapshot_at = after[2]
-        else:
-            # Use the same clock as PostgreSQL accepted_at. This is an
-            # admission-time cutoff, not a persisted MVCC visibility snapshot.
-            with self.connect() as conn:
-                row = conn.execute("SELECT clock_timestamp() AS snapshot_at").fetchone()
-                snapshot_at = row["snapshot_at"] if isinstance(row, dict) else row[0]
-        where = ["project_id=%s", "accepted_at<=%s"]
-        values: list[Any] = [project_id, snapshot_at]
+        # A materialized one-row CTE captures both the clock cutoff and MVCC
+        # snapshot inside the same SQL statement that reads page one. That
+        # avoids a commit slipping between a separate snapshot query and scan.
+        # Later pages bind those exact values into the same short-lived query.
+        cursor_snapshot_at, cursor_membership_snapshot = (after[2], after[3]) if after else (None, None)
+        where = ["r.project_id=%s", "r.accepted_at<=admission_snapshot.snapshot_at",
+                 "pg_visible_in_snapshot(r.admission_xid,admission_snapshot.membership_snapshot)"]
+        values: list[Any] = [cursor_snapshot_at, cursor_membership_snapshot, project_id]
         for key, col in (("root_run_id", "root_run_id"), ("parent_run_id", "parent_run_id"), ("state", "state")):
             if filters.get(key) is not None:
-                where.append(f"{col}=%s"); values.append(filters[key])
+                where.append(f"r.{col}=%s"); values.append(filters[key])
         if after:
-            where.append("(accepted_at,run_id)>(%s,%s)"); values.extend(after[:2])
+            where.append("(r.accepted_at,r.run_id)>(%s,%s)"); values.extend(after[:2])
         with self.connect() as conn:
-            rows = conn.execute("SELECT run_id,task_id,project_id,root_run_id,parent_run_id,native_run_id,native_parent_run_id,state,accepted_at,started_at,finished_at,priority,dispatch_seq,failure,receipt_hash,origin,caller_run_id,spawn_attempt_id,project_version_read FROM autonomy_runs WHERE " + " AND ".join(where) + " ORDER BY accepted_at,run_id LIMIT %s", (*values, limit+1)).fetchall()
+            query = """WITH admission_snapshot AS MATERIALIZED (
+                    SELECT COALESCE(%s::timestamptz,clock_timestamp()) AS snapshot_at,
+                           COALESCE(%s::pg_snapshot,pg_current_snapshot()) AS membership_snapshot
+                )
+                SELECT r.run_id,r.task_id,r.project_id,r.root_run_id,r.parent_run_id,r.native_run_id,
+                    r.native_parent_run_id,r.state,r.accepted_at,r.started_at,r.finished_at,r.priority,
+                    r.dispatch_seq,r.failure,r.receipt_hash,r.origin,r.caller_run_id,r.spawn_attempt_id,
+                    r.project_version_read,admission_snapshot.snapshot_at,
+                    admission_snapshot.membership_snapshot::text AS membership_snapshot
+                FROM autonomy_runs AS r CROSS JOIN admission_snapshot WHERE """ + " AND ".join(where) + " ORDER BY r.accepted_at,r.run_id LIMIT %s"
+            rows = conn.execute(query, (*values, limit+1)).fetchall()
+            if rows:
+                if isinstance(rows[0], dict):
+                    snapshot_at, membership_snapshot = rows[0]["snapshot_at"], rows[0]["membership_snapshot"]
+                else:
+                    snapshot_at, membership_snapshot = rows[0][19], rows[0][20]
+            else:
+                # Empty first pages have no continuation cursor, so a separate
+                # metadata read is sufficient for the informational response.
+                if after:
+                    snapshot_at, membership_snapshot = after[2], after[3]
+                else:
+                    meta = conn.execute("SELECT clock_timestamp() AS snapshot_at, pg_current_snapshot()::text AS membership_snapshot").fetchone()
+                    if isinstance(meta, dict):
+                        snapshot_at, membership_snapshot = meta["snapshot_at"], meta["membership_snapshot"]
+                    else:
+                        snapshot_at, membership_snapshot = meta
             # Queue rank/counts are always reconciled against the complete,
             # authorized project snapshot, not merely this page/filter.
         queue_data = self._queue_snapshot(project_id)
@@ -1736,11 +1769,15 @@ class PostgresAutonomyService:
         waiting = {str(item["run_id"]): item["waiting_reason"] for item in queue_data["waiting"]}
         items = []
         for row in rows[:limit]:
-            item = self._status_projection(self._row_dict(row), observe_native=True)
+            run = self._row_dict(row)
+            run.pop("snapshot_at", None)
+            run.pop("membership_snapshot", None)
+            item = self._status_projection(run, observe_native=True)
             item["queue_rank"] = ranks.get(str(item["run_id"]))
             item["waiting_reason"] = waiting.get(str(item["run_id"]))
             items.append(item)
-        nxt = self._encode_cursor(principal_id, project_id, filters, rows[limit-1], snapshot_at) if len(rows)>limit else None
+        nxt = self._encode_cursor(principal_id, project_id, filters, rows[limit-1], snapshot_at,
+                                  membership_snapshot) if len(rows)>limit else None
         # Admission membership is stable across pages. States and project
         # queue counts are current observations, not an MVCC history snapshot.
         return {"items": items, "next_cursor": nxt, "as_of": datetime.now(timezone.utc).isoformat(),
@@ -3246,24 +3283,30 @@ class PostgresAutonomyService:
         return secret.encode()
 
     def _encode_cursor(self, principal_id: str, project_id: str, filters: dict, row: Any,
-                       snapshot_at: datetime) -> str:
+                       snapshot_at: datetime, membership_snapshot: str) -> str:
         accepted_at = row["accepted_at"] if isinstance(row, dict) else row[8]
         run_id = row["run_id"] if isinstance(row, dict) else row[0]
-        payload = {"principal_id":principal_id,"project_id":project_id,
+        payload = {"version":2,"principal_id":principal_id,"project_id":project_id,
             "filters":{k:filters.get(k) for k in ("root_run_id","parent_run_id","state")},
-            "accepted_at":accepted_at.isoformat(),"run_id":str(run_id),"snapshot_at":snapshot_at.isoformat()}
+            "accepted_at":accepted_at.isoformat(),"run_id":str(run_id),"snapshot_at":snapshot_at.isoformat(),
+            "membership_snapshot":membership_snapshot}
         raw=json.dumps(payload,sort_keys=True,separators=(",",":")).encode(); mac=hmac.new(self._cursor_key(),raw,hashlib.sha256).digest()
         return base64.urlsafe_b64encode(raw+mac).decode().rstrip("=")
 
-    def _decode_cursor(self, token: str, principal_id: str, project_id: str, filters: dict) -> tuple[datetime,str,datetime]:
+    def _decode_cursor(self, token: str, principal_id: str, project_id: str, filters: dict) -> tuple[datetime,str,datetime,str]:
         try:
             rawmac=base64.urlsafe_b64decode(token+"="*((4-len(token)%4)%4)); raw,mac=rawmac[:-32],rawmac[-32:]
             if not hmac.compare_digest(mac,hmac.new(self._cursor_key(),raw,hashlib.sha256).digest()): raise ValueError
             data=json.loads(raw)
-            if (data["principal_id"]!=principal_id or data["project_id"]!=project_id
+            if (data.get("version") != 2 or not isinstance(data.get("membership_snapshot"), str)
+                    or data["principal_id"]!=principal_id or data["project_id"]!=project_id
                     or data["filters"]!={k:filters.get(k) for k in ("root_run_id","parent_run_id","state")}): raise ValueError
             accepted_at, snapshot_at = datetime.fromisoformat(data["accepted_at"]), datetime.fromisoformat(data["snapshot_at"])
             if accepted_at.tzinfo is None or snapshot_at.tzinfo is None or accepted_at > snapshot_at: raise ValueError
-            return accepted_at,data["run_id"],snapshot_at
+            # Validate the PostgreSQL snapshot text before it reaches the query.
+            # A parameter cast will also reject malformed values, but decoding
+            # fails closed at the cursor boundary for consistent API errors.
+            if not re.fullmatch(r"\d+:\d+:(?:\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)?", data["membership_snapshot"]): raise ValueError
+            return accepted_at,data["run_id"],snapshot_at,data["membership_snapshot"]
         except Exception as exc:
             raise GatewayError("invalid_input","cursor is invalid or scoped to different filters") from exc
