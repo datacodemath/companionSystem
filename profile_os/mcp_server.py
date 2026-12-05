@@ -3002,7 +3002,12 @@ def create_mcp_app(
         if auth_error and app.state.autonomy_broker_only and app.state.autonomy_gateway is not None:
             header=request.headers.get("authorization","")
             token=header[7:] if header.startswith("Bearer ") else ""
-            identity=app.state.autonomy_gateway.service.authenticate_turn_token(token) if token else None
+            identity = (
+                await run_in_threadpool(
+                    app.state.autonomy_gateway.service.authenticate_turn_token, token
+                )
+                if token else None
+            )
             if identity:
                 caller=AuthenticatedCaller(principal_id=identity["principal_id"],
                     auth_method="turn_capability",session_id=identity["session_id"],
@@ -3071,6 +3076,8 @@ def create_mcp_app(
             response = await run_in_threadpool(
                 staging.dispatch, message, caller, lambda: _handle_rpc(message, app, caller),
             )
+        elif app.state.autonomy_only or app.state.autonomy_broker_only:
+            response = await run_in_threadpool(_handle_rpc, message, app, caller)
         else:
             response = _handle_rpc(message, app, caller)
         if initializing:
