@@ -15,6 +15,7 @@ import json
 import os
 import re
 import uuid
+from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from typing import Any, Callable
 
@@ -110,10 +111,12 @@ CREATE TABLE IF NOT EXISTS autonomy_turn_capabilities (
  capability_hash char(64) PRIMARY KEY, principal_id text NOT NULL,
  run_id uuid NOT NULL REFERENCES autonomy_runs(run_id), turn integer NOT NULL,
  session_id text NOT NULL, attempt_id uuid, expires_at timestamptz NOT NULL, committed_at timestamptz,
+ broker_scope text NOT NULL DEFAULT 'turn' CHECK (broker_scope IN ('turn','own_status')),
  UNIQUE(run_id,turn)
 );
 ALTER TABLE autonomy_turn_capabilities ADD COLUMN IF NOT EXISTS session_id text NOT NULL DEFAULT '';
 ALTER TABLE autonomy_turn_capabilities ADD COLUMN IF NOT EXISTS attempt_id uuid;
+ALTER TABLE autonomy_turn_capabilities ADD COLUMN IF NOT EXISTS broker_scope text NOT NULL DEFAULT 'turn' CHECK (broker_scope IN ('turn','own_status'));
 CREATE TABLE IF NOT EXISTS autonomy_commands (
  principal_id text NOT NULL, operation text NOT NULL, request_key text NOT NULL,
  payload_hash char(64) NOT NULL, run_id uuid, schedule_id uuid, binding_state text NOT NULL,
@@ -692,6 +695,40 @@ class PostgresAutonomyService:
                          (digest,principal_id,run_id,turn,session_id,attempt_id,expires))
         return token
 
+    def restrict_turn_capability(self, principal_id: str, run_id: str, turn: int,
+                                 attempt_id: str, scope: str = "own_status") -> dict[str, Any]:
+        """Irreversibly narrow a current prepared attempt's broker to own status reads."""
+        if scope != "own_status":
+            raise GatewayError("invalid_input", "only the own_status broker restriction is supported")
+        with self.connect() as conn:
+            run = conn.execute("SELECT state,admission_closed FROM autonomy_runs WHERE run_id=%s FOR UPDATE",
+                               (run_id,)).fetchone()
+            if not run:
+                raise GatewayError("forbidden", "restriction requires the current active attempt capability")
+            run_state, admission_closed = (run["state"],run["admission_closed"]) if isinstance(run,dict) else run
+            row = conn.execute("""SELECT c.broker_scope,c.expires_at,c.committed_at,
+                    a.cleanup_state,a.provider_started,a.effective_route_verified
+                FROM autonomy_turn_capabilities c
+                JOIN autonomy_attempts a ON a.attempt_id=c.attempt_id AND a.run_id=c.run_id AND a.turn=c.turn
+                WHERE c.principal_id=%s AND c.run_id=%s AND c.turn=%s AND c.attempt_id=%s
+                  AND c.expires_at>now() AND c.committed_at IS NULL
+                FOR UPDATE OF c,a""", (principal_id,run_id,turn,attempt_id)).fetchone()
+            if not row:
+                raise GatewayError("forbidden", "restriction requires the current active attempt capability")
+            value = row if isinstance(row, dict) else dict(zip(
+                ("broker_scope","expires_at","committed_at","cleanup_state","provider_started",
+                 "effective_route_verified"), row))
+            if (run_state != "running" or admission_closed
+                    or value["cleanup_state"] != "prepared" or value["provider_started"]
+                    or value["effective_route_verified"]):
+                raise GatewayError("forbidden", "restriction requires a prepared pre-start attempt")
+            if value["broker_scope"] == "own_status":
+                return {"restricted": True, "scope": "own_status"}
+            conn.execute("UPDATE autonomy_turn_capabilities SET broker_scope='own_status' "
+                         "WHERE principal_id=%s AND run_id=%s AND turn=%s AND attempt_id=%s AND broker_scope='turn'",
+                         (principal_id,run_id,turn,attempt_id))
+        return {"restricted": True, "scope": "own_status"}
+
     @staticmethod
     def _turn_key() -> bytes:
         key=os.environ.get("AUTONOMY_TURN_CAPABILITY_KEY")
@@ -755,7 +792,7 @@ class PostgresAutonomyService:
             row=conn.execute("""SELECT r.run_id,r.project_id,r.task_id,r.root_run_id,r.parent_run_id,
                 t.persona,c.turn,c.attempt_id,a.profile_mode,a.hydration_mode,a.observed_profile,
                 a.provider_session_id,a.sandbox_id,a.hydration_proof,a.effective_route_verified,
-                a.provider_started,a.cleanup_state
+                a.provider_started,a.cleanup_state,c.broker_scope
                 FROM autonomy_turn_capabilities c JOIN autonomy_runs r USING(run_id)
                 JOIN autonomy_tasks t ON t.task_id=r.task_id AND t.project_id=r.project_id
                 LEFT JOIN autonomy_attempts a ON a.attempt_id=c.attempt_id
@@ -3284,6 +3321,40 @@ class PostgresAutonomyService:
         if not secret:
             raise GatewayError("unavailable", "pagination signing key is not configured")
         return secret.encode()
+
+    @staticmethod
+    def _release_manifest_path() -> Path:
+        """The immutable manifest paired with this release's installed app tree."""
+        return Path(__file__).resolve().parents[2] / "release.json"
+
+    @staticmethod
+    def _parse_release_pins(raw: bytes) -> dict[str, str]:
+        def object_without_duplicate_keys(pairs):
+            value = {}
+            for key, item in pairs:
+                if key in value:
+                    raise ValueError("duplicate key in release manifest")
+                value[key] = item
+            return value
+        try:
+            manifest = json.loads(raw, object_pairs_hook=object_without_duplicate_keys)
+        except (UnicodeDecodeError, ValueError, TypeError) as exc:
+            raise GatewayError("unavailable", "immutable release pins are unavailable") from exc
+        if not isinstance(manifest, dict):
+            raise GatewayError("unavailable", "immutable release pins are unavailable")
+        gateway_pin, task_pin = manifest.get("gateway_pin"), manifest.get("task_pin")
+        if (not isinstance(gateway_pin, str) or not re.fullmatch(r"[0-9a-f]{40}", gateway_pin)
+                or not isinstance(task_pin, str) or not re.fullmatch(r"[0-9a-f]{40}", task_pin)):
+            raise GatewayError("unavailable", "immutable release pins are unavailable")
+        return {"gateway_pin": gateway_pin, "task_pin": task_pin}
+
+    def get_release_pins(self, run_id: str) -> dict[str, str]:
+        """Read exact release pins from this installed gateway release manifest."""
+        try:
+            raw = self._release_manifest_path().read_bytes()
+        except OSError as exc:
+            raise GatewayError("unavailable", "immutable release pins are unavailable") from exc
+        return self._parse_release_pins(raw)
 
     def _encode_cursor(self, principal_id: str, project_id: str, filters: dict, row: Any,
                        snapshot_at: datetime, membership_snapshot: str) -> str:

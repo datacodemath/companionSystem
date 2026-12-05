@@ -19,6 +19,7 @@ class Service:
     calls=0
     stop_calls=[]
     binding_calls=[]
+    pin_calls=[]
     @contextmanager
     def connect(self):
         class Conn:
@@ -39,6 +40,9 @@ class Service:
     def bind_root_native(self,run_id,native_run_id):
         self.binding_calls.append((run_id,native_run_id))
         return {"run_id":run_id,"native_run_id":native_run_id,"state":"queued","replayed":False}
+    def get_release_pins(self,run_id):
+        self.pin_calls.append(run_id)
+        return {"gateway_pin":"a"*40,"task_pin":"b"*40}
 
 
 def app_for(project="project"):
@@ -101,6 +105,39 @@ def test_worker_stop_poll_is_scoped_read_only_rpc():
                            headers={"Authorization":"Bearer model-turn-capability"})
         assert denied.status_code==403
     assert service.stop_calls==["attempt-1"]
+
+
+def test_release_pin_read_is_worker_authenticated_and_run_scoped():
+    app=FastAPI();service=Service();service.pin_calls=[]
+    grant=WorkerGrant("pilot","worker-owner",frozenset({"project"}),frozenset({"get_release_pins"}))
+    install_worker_routes(app,service=service,settings=None,
+        grants={("pilot","provider"):grant},canonical_task_model=models.TaskInput,
+        canonical_output_model=models.TaskOutput,
+        binding_matcher=lambda settings,token:SimpleNamespace(route="pilot",worker_id="provider") if token=="worker-only" else None)
+    with TestClient(app) as client:
+        denied=client.post("/autonomy-worker/get_release_pins",json={"arguments":{"run_id":"run"}},
+            headers={"Authorization":"Bearer model-turn-capability"})
+        assert denied.status_code==403
+        allowed=client.post("/autonomy-worker/get_release_pins",json={"arguments":{"run_id":"run"}},
+            headers={"Authorization":"Bearer worker-only"})
+        assert allowed.status_code==200
+        assert allowed.json()["result"]=={"gateway_pin":"a"*40,"task_pin":"b"*40}
+        extra=client.post("/autonomy-worker/get_release_pins",json={"arguments":{"run_id":"run","path":"/tmp/fake"}},
+            headers={"Authorization":"Bearer worker-only"})
+        assert extra.status_code==400
+    assert service.pin_calls==["run"]
+
+    app=FastAPI();service=Service();service.pin_calls=[]
+    wrong_project=WorkerGrant("pilot","worker-owner",frozenset({"other-project"}),frozenset({"get_release_pins"}))
+    install_worker_routes(app,service=service,settings=None,
+        grants={("pilot","provider"):wrong_project},canonical_task_model=models.TaskInput,
+        canonical_output_model=models.TaskOutput,
+        binding_matcher=lambda settings,token:SimpleNamespace(route="pilot",worker_id="provider") if token=="worker-only" else None)
+    with TestClient(app) as client:
+        response=client.post("/autonomy-worker/get_release_pins",json={"arguments":{"run_id":"run"}},
+            headers={"Authorization":"Bearer worker-only"})
+        assert response.status_code==403
+    assert service.pin_calls==[]
 
 
 def test_lost_worker_write_ack_is_indeterminate_and_never_retried():
@@ -194,3 +231,30 @@ def test_root_native_binding_rpc_is_explicitly_scoped_and_preserves_wire_shape()
             headers={"Authorization":"Bearer worker-only"})
         assert denied.status_code==403
     assert service.binding_calls==[("run","native-root")]
+
+
+def test_release_pin_client_calls_read_only_rpc():
+    calls=[]
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(200,json={"result":{"gateway_pin":"a"*40,"task_pin":"b"*40}})
+    client=WorkerGatewayClient("https://127.0.0.1:30889","worker-only",
+        canonical_task_model=models.TaskInput,transport=httpx.MockTransport(respond))
+    try:
+        assert client.get_release_pins(run_id="run")=={"gateway_pin":"a"*40,"task_pin":"b"*40}
+        assert calls[0].url.path=="/autonomy-worker/get_release_pins"
+    finally:
+        client.close()
+
+
+def test_release_pin_read_timeout_is_classified_as_retryable_read_failure():
+    def timeout(_request):
+        raise httpx.ReadTimeout("fixture read timed out")
+    client=WorkerGatewayClient("https://127.0.0.1:30889","worker-only",
+        canonical_task_model=models.TaskInput,transport=httpx.MockTransport(timeout))
+    try:
+        with pytest.raises(GatewayError) as error:
+            client.get_release_pins(run_id="run")
+        assert error.value.code=="unavailable"
+    finally:
+        client.close()

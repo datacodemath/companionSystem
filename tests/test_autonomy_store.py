@@ -660,6 +660,184 @@ def test_pending_broker_token_carries_exact_run_and_turn_and_is_list_only(servic
         svc.broker_context("owner","broker-nonce",str(uuid.uuid4()),3,identity["capability_id"])
 
 
+def test_worker_can_irreversibly_restrict_prepared_turn_to_own_status_only(service,monkeypatch):
+    from fastapi import FastAPI
+    from types import SimpleNamespace
+    from profile_os.autonomy_worker_http import WorkerGrant,install_worker_routes
+    from profile_os.mcp_server import MCPSettings,create_mcp_app
+
+    svc,connect,_=service
+    root=admit(svc,key="own-status-root",task_id="own-status-root")
+    foreign=admit(svc,key="own-status-foreign",task_id="own-status-foreign")
+    with connect() as conn:
+        conn.execute("UPDATE autonomy_runs SET state='running' WHERE run_id=%s",(root["run_id"],))
+    attempt_id=str(uuid.uuid4()); session="own-status-session"
+    svc.start_attempt({"attempt_id":attempt_id,"run_id":root["run_id"],"turn":0,"attempt_no":1,
+        "observed_profile":"trace","profile_mode":"conversation","hydration_mode":"conversation",
+        "sandbox_id":"own-status-sandbox","provider_session_id":session,
+        "requested_route":"gpt-5.6-luna/medium","started_at":datetime.now(timezone.utc),
+        "cleanup_state":"prepared","provider_started":False,"effective_route_verified":False})
+    monkeypatch.setenv("AUTONOMY_TURN_CAPABILITY_KEY","test-only-own-status-turn-key")
+    token=svc.open_turn_capability("owner",root["run_id"],0,session,attempt_id=attempt_id)
+
+    worker_app=FastAPI()
+    grants={("pilot","agent"):WorkerGrant("isolated","owner",frozenset({"garden"}),
+                frozenset({"restrict_turn_capability"})),
+            ("pilot","limited"):WorkerGrant("isolated","owner",frozenset({"garden"}),
+                frozenset({"start_attempt"}))}
+    install_worker_routes(worker_app,service=svc,settings=SimpleNamespace(),grants=grants,
+        canonical_task_model=CanonicalTaskInput,canonical_output_model=_MODULE.TaskOutput,
+        binding_matcher=lambda _settings,bearer:SimpleNamespace(route="pilot",worker_id=bearer))
+    packet={"arguments":{"run_id":root["run_id"],"turn":0,"attempt_id":attempt_id,"scope":"own_status"}}
+    with TestClient(worker_app) as client:
+        unauth=client.post("/autonomy-worker/restrict_turn_capability",json=packet)
+        assert unauth.status_code==403
+        not_granted=client.post("/autonomy-worker/restrict_turn_capability",
+            headers={"Authorization":"Bearer limited"},json=packet)
+        assert not_granted.status_code==403
+        fake=client.post("/autonomy-worker/restrict_turn_capability",
+            headers={"Authorization":"Bearer agent"},json={"arguments":{**packet["arguments"],
+                "attempt_id":str(uuid.uuid4())}})
+        assert fake.status_code==403
+        bad_scope=client.post("/autonomy-worker/restrict_turn_capability",
+            headers={"Authorization":"Bearer agent"},json={"arguments":{**packet["arguments"],
+                "scope":"turn"}})
+        assert bad_scope.status_code==409
+        restricted=client.post("/autonomy-worker/restrict_turn_capability",
+            headers={"Authorization":"Bearer agent"},json=packet)
+        assert restricted.status_code==200 and restricted.json()["result"]=={
+            "restricted":True,"scope":"own_status"}
+        replay=client.post("/autonomy-worker/restrict_turn_capability",
+            headers={"Authorization":"Bearer agent"},json=packet)
+        assert replay.status_code==200 and replay.json()["result"]=={
+            "restricted":True,"scope":"own_status"}
+
+    with connect() as conn:
+        scope=conn.execute("SELECT broker_scope FROM autonomy_turn_capabilities WHERE run_id=%s AND turn=0",
+                           (root["run_id"],)).fetchone()["broker_scope"]
+    assert scope=="own_status"
+    # Replacing/reissuing the same turn capability must preserve the narrower
+    # scope; normal open capability upserts never widen it back to turn scope.
+    token=svc.open_turn_capability("owner",root["run_id"],0,session,attempt_id=attempt_id)
+    with connect() as conn:
+        scope=conn.execute("SELECT broker_scope FROM autonomy_turn_capabilities WHERE run_id=%s AND turn=0",
+                           (root["run_id"],)).fetchone()["broker_scope"]
+    assert scope=="own_status"
+    # Replacing/reissuing the same turn capability must preserve the narrower
+    # scope; normal open capability upserts never widen it back to turn scope.
+    token=svc.open_turn_capability("owner",root["run_id"],0,session,attempt_id=attempt_id)
+    with connect() as conn:
+        scope=conn.execute("SELECT broker_scope FROM autonomy_turn_capabilities WHERE run_id=%s AND turn=0",
+                           (root["run_id"],)).fetchone()["broker_scope"]
+    assert scope=="own_status"
+    # Model the provider-start callback after the task agent has applied the
+    # restriction and before it begins its first MCP call.
+    with connect() as conn:
+        conn.execute("UPDATE autonomy_attempts SET provider_started=true,effective_route_verified=true,cleanup_state='active' WHERE attempt_id=%s",
+                     (attempt_id,))
+    context=svc.broker_context("owner",session,root["run_id"],0,hashlib.sha256(token.encode()).hexdigest())
+    assert context["broker_scope"]=="own_status"
+
+    broker_app=create_mcp_app(settings=MCPSettings(auth_required=True,oauth_signing_key="test-only-own-status-oauth-key"),
+        autonomy_gateway=build_turn_broker_gateway(svc,CanonicalTaskInput),autonomy_broker_only=True)
+    with TestClient(broker_app) as client:
+        headers={"Authorization":"Bearer "+token,"Accept":"application/json"}
+        def call(name,args,request_id):
+            response=client.post("/mcp",headers=headers,json={"jsonrpc":"2.0","id":request_id,
+                "method":"tools/call","params":{"name":name,"arguments":args}})
+            assert response.status_code==200,(name,response.json())
+            payload=response.json()
+            assert "result" in payload,(name,payload)
+            return payload["result"]
+        own=call("get_run_status",{"run_id":root["run_id"]},1)
+        assert own["isError"] is False and own["structuredContent"]["run_id"]==root["run_id"]
+        denied_calls=[
+            ("spawn_subtask",{"parent_run_id":root["run_id"],"persona":"actor","task":task("forbidden-child","root"),"depends_on":[],"request_key":"forbidden-spawn"}),
+            ("get_result",{"run_id":root["run_id"]}),
+            ("get_project",{"project_id":"garden"}),
+            ("checkpoint_project",{"project_id":"garden","expected_version":1,"checkpoint":{"goal":"denied"},
+                "open_questions":[],"next_action":"continue","state":"active","artifact_refs":[],"request_key":"forbidden-checkpoint"}),
+            ("read_reference",{"run_id":root["run_id"],"digest":"a"*64}),
+            ("publish_artifact",{"run_id":root["run_id"],"stage":"draft","body":"denied",
+                "media_type":"text/plain","inputs":[],"detail":{"assembly_note":"denied"}}),
+            ("closeout",{"run_id":root["run_id"],"profile_id":"trace","category":"conversational"}),
+            ("get_run_status",{"run_id":foreign["run_id"]}),
+        ]
+        for request_id,(name,args) in enumerate(denied_calls,2):
+            denied=call(name,args,request_id)
+            assert denied["isError"] is True and denied["structuredContent"]["error"]["code"]=="forbidden",name
+    gateway=build_turn_broker_gateway(svc,CanonicalTaskInput)
+    capability_id=hashlib.sha256(token.encode()).hexdigest()
+    for name,args in [
+        ("submit_task",{"project_id":"garden","persona":"trace","task":task("direct-denied-root"),"request_key":"direct-denied-submit"}),
+        ("list_runs",{"project_id":"garden"}),
+        ("schedule_task",{"project_id":"garden","persona":"trace","task":task("direct-denied-schedule"),
+            "request_key":"direct-denied-schedule","when":{"cron":"0 0 * * *","timezone":"UTC"}}),
+        ("get_metrics",{"project_id":"garden"}),
+        ("cancel_run",{"run_id":root["run_id"],"request_key":"direct-denied-cancel"}),
+        ("disable_schedule",{"schedule_id":str(uuid.uuid4()),"request_key":"direct-denied-disable"}),
+    ]:
+        with pytest.raises(GatewayError) as denied:
+            gateway.call("owner",name,args,session,root["run_id"],0,capability_id)
+        assert denied.value.code=="forbidden",name
+    with connect() as conn:
+        assert conn.execute("SELECT count(*) AS n FROM autonomy_commands WHERE request_key LIKE 'forbidden-%'").fetchone()["n"]==0
+        assert conn.execute("SELECT count(*) AS n FROM autonomy_checkpoint_candidates WHERE run_id=%s",
+                            (root["run_id"],)).fetchone()["n"]==0
+        assert conn.execute("SELECT count(*) AS n FROM autonomy_artifacts WHERE run_id=%s",
+                            (root["run_id"],)).fetchone()["n"]==0
+        assert conn.execute("SELECT count(*) AS n FROM autonomy_closeouts WHERE run_id=%s",
+                            (root["run_id"],)).fetchone()["n"]==0
+        assert conn.execute("SELECT count(*) AS n FROM autonomy_project_versions WHERE project_id='garden'").fetchone()["n"]==1
+        states={row["run_id"]:row["state"] for row in conn.execute(
+            "SELECT run_id,state FROM autonomy_runs WHERE run_id IN (%s,%s)",(root["run_id"],foreign["run_id"])).fetchall()}
+        assert {str(run_id):state for run_id,state in states.items()}=={
+            root["run_id"]:"running",foreign["run_id"]:"accepted"}
+
+
+def test_new_broker_scope_defaults_to_full_turn_and_cannot_be_restricted_after_start(service,monkeypatch):
+    svc,connect,_=service
+    root=admit(svc,key="own-status-full-turn",task_id="own-status-full-turn")
+    with connect() as conn:
+        conn.execute("UPDATE autonomy_runs SET state='running' WHERE run_id=%s",(root["run_id"],))
+    attempt_id=str(uuid.uuid4()); session="full-turn-scope-session"
+    svc.start_attempt({"attempt_id":attempt_id,"run_id":root["run_id"],"turn":0,"attempt_no":1,
+        "observed_profile":"trace","profile_mode":"conversation","hydration_mode":"conversation",
+        "sandbox_id":"full-turn-sandbox","provider_session_id":session,
+        "requested_route":"gpt-5.6-luna/medium","started_at":datetime.now(timezone.utc),
+        "cleanup_state":"active","provider_started":True,"effective_route_verified":True})
+    monkeypatch.setenv("AUTONOMY_TURN_CAPABILITY_KEY","test-only-full-turn-scope-key")
+    token=svc.open_turn_capability("owner",root["run_id"],0,session,attempt_id=attempt_id)
+    with connect() as conn:
+        scope=conn.execute("SELECT broker_scope FROM autonomy_turn_capabilities WHERE run_id=%s AND turn=0",
+                           (root["run_id"],)).fetchone()["broker_scope"]
+    assert scope=="turn"
+    with pytest.raises(GatewayError,match="prepared"):
+        svc.restrict_turn_capability("owner",root["run_id"],0,attempt_id)
+    context=svc.broker_context("owner",session,root["run_id"],0,hashlib.sha256(token.encode()).hexdigest())
+    assert context["broker_scope"]=="turn"
+
+
+def test_release_pin_reader_uses_fixed_manifest_and_fails_closed(service,monkeypatch,tmp_path):
+    svc,_,_=service
+    manifest=tmp_path/"release.json"
+    monkeypatch.setattr(PostgresAutonomyService,"_release_manifest_path",staticmethod(lambda:manifest))
+    manifest.write_text(json.dumps({"gateway_pin":"a"*40,"task_pin":"b"*40,"other":"ignored"}))
+    assert svc.get_release_pins("run") == {"gateway_pin":"a"*40,"task_pin":"b"*40}
+    for raw in (b"not json",b"[]",json.dumps({"gateway_pin":"a"*40}).encode(),
+                json.dumps({"gateway_pin":"A"*40,"task_pin":"b"*40}).encode(),
+                json.dumps({"gateway_pin":"a"*40,"task_pin":"b"*39}).encode(),
+                (b'{"gateway_pin":"'+b'a'*40+b'","gateway_pin":"'+b'b'*40+b'","task_pin":"'+b'c'*40+b'"}')):
+        manifest.write_bytes(raw)
+        with pytest.raises(GatewayError) as error:
+            svc.get_release_pins("run")
+        assert error.value.code=="unavailable"
+    manifest.unlink()
+    with pytest.raises(GatewayError) as missing:
+        svc.get_release_pins("run")
+    assert missing.value.code=="unavailable"
+
+
 def test_real_turn_bearer_gets_no_companions_resource_surface(service,monkeypatch):
     pytest.importorskip("cryptography.hazmat.primitives.asymmetric.ed25519")
     from profile_os.mcp_server import MCPSettings, create_mcp_app

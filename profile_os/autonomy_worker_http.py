@@ -26,6 +26,7 @@ PARAMETERS = {
     "bind_child_native": ("child_run_id", "native_run_id", "native_parent_run_id"),
     "start_attempt": ("attempt",),
     "check_attempt_stop": ("attempt_id",),
+    "get_release_pins": ("run_id",),
     "collect_turn_artifacts": ("attempt_id",),
     "admit_provider_turn": ("run_id", "turn", "attempt_id"),
     "authorize_provider_launch": ("attempt_id",),
@@ -34,12 +35,13 @@ PARAMETERS = {
     "record_effective_route": ("attempt_id",),
     "finish_provider_attempt": ("attempt_id",),
     "open_turn_capability": ("run_id", "turn", "session_id"),
+    "restrict_turn_capability": ("run_id", "turn", "attempt_id", "scope"),
     "publish_authorized_references": ("run_id", "references"),
     "commit_result": ("run_id", "task_output", "receipt", "artifacts"),
     "append_attempt_usage": ("attempt", "invocations"),
     "record_native_status": ("run_id", "native_run_id", "state"),
 }
-READS = {"load_turn_task", "load_turn_context", "check_attempt_stop", "collect_turn_artifacts"}
+READS = {"load_turn_task", "load_turn_context", "check_attempt_stop", "collect_turn_artifacts", "get_release_pins"}
 
 
 @dataclass(frozen=True)
@@ -127,7 +129,7 @@ def install_worker_routes(app, *, service, settings, grants, canonical_task_mode
             project, environment = await run_in_threadpool(_scope, service, arguments)
             if project not in grant.project_ids or environment != grant.environment:
                 raise GatewayError("forbidden", "worker project scope denied")
-            if operation == "open_turn_capability":
+            if operation in {"open_turn_capability", "restrict_turn_capability"}:
                 arguments["principal_id"] = grant.principal_id
             if operation in {"load_turn_task", "load_turn_context", "commit_turn"}:
                 value = arguments.get("value")

@@ -205,6 +205,9 @@ class AutonomyMCPGateway:
                 raise GatewayError("expired_capability","exact authenticated turn capability is required")
             broker_context=self.service.broker_context(principal_id,caller_session_id,caller_run_id,
                 caller_turn_id,caller_capability_id)
+            if broker_context.get("broker_scope") == "own_status" and (
+                    name != "get_run_status" or args.get("run_id") != broker_context["run_id"]):
+                raise GatewayError("forbidden", "own_status capability permits only its bound run status")
             if (name in {"spawn_subtask","get_project","checkpoint_project"}
                     and broker_context.get("profile_mode") not in {"conversation","workbench"}):
                 raise GatewayError("forbidden",
