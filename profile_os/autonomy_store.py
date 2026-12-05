@@ -1577,6 +1577,9 @@ class PostgresAutonomyService:
             if getattr(exc, "code", None) == "forbidden":
                 raise GatewayError("not_found", "run not found") from exc
             raise
+        # admission_xid is internal pagination metadata, never a public status
+        # field (the query above intentionally uses r.* for the full ledger row).
+        d.pop("admission_xid", None)
         native_id=d.get("native_run_id")
         inspect_join = getattr(self.native_adapter, "inspect_prerequisite_failure", None)
         if native_id and inspect_join and d["state"] in {"accepted", "queued", "running", "waiting"}:

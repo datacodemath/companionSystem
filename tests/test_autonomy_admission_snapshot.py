@@ -109,7 +109,8 @@ def test_list_runs_uses_pg_visibility_snapshot_with_fresh_rows(service, monkeypa
 
     # Existing membership survives a normal mutable state update, and the
     # later page returns that latest state.
-    changed = members[-1]
+    page_one_ids = {row["run_id"] for row in page["items"]}
+    changed = next(run_id for run_id in members if run_id not in page_one_ids)
     with connect() as conn:
         conn.execute("UPDATE autonomy_runs SET state='failed' WHERE run_id=%s", (changed,))
 
@@ -140,3 +141,18 @@ def test_bootstrap_backfills_preexisting_runs_under_migration(service):
                            (legacy,)).fetchone()
     assert row == {"populated": True, "xid_type": "xid8"}
     assert legacy in [item["run_id"] for item in svc.list_runs("owner", project_id="garden")["items"]]
+    status = svc.get_run_status("owner", legacy)
+    assert "admission_xid" not in status
+
+    # A new row uses the default after migration. Repeated owner bootstrap
+    # must preserve the immutable transaction IDs for both rows.
+    new_run = _admit(svc, "garden", "after-migration")["run_id"]
+    with connect() as conn:
+        before = conn.execute("SELECT run_id,admission_xid FROM autonomy_runs "
+                              "WHERE run_id IN (%s,%s) ORDER BY run_id", (legacy, new_run)).fetchall()
+    assert len(before) == 2 and all(row["admission_xid"] is not None for row in before)
+    svc.bootstrap()
+    with connect() as conn:
+        after = conn.execute("SELECT run_id,admission_xid FROM autonomy_runs "
+                             "WHERE run_id IN (%s,%s) ORDER BY run_id", (legacy, new_run)).fetchall()
+    assert after == before
