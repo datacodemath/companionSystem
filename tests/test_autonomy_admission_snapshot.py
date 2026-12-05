@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import hashlib
+import base64
+import hmac
 import importlib.util
 import json
 import os
@@ -97,6 +99,15 @@ def test_list_runs_uses_pg_visibility_snapshot_with_fresh_rows(service, monkeypa
         page = svc.list_runs("owner", project_id="garden", limit=1)
         cursor = page["next_cursor"]
         assert cursor
+        decoded = base64.urlsafe_b64decode(cursor + "=" * ((4-len(cursor)%4)%4))
+        raw, mac = decoded[:-32], decoded[-32:]
+        # An older timestamp-only reader must reject this v2 cursor, even
+        # while the configured signing key is unchanged across rollback.
+        legacy_mac = hmac.new(svc._cursor_key(), raw, hashlib.sha256).digest()
+        assert not hmac.compare_digest(mac, legacy_mac)
+        legacy_signed = base64.urlsafe_b64encode(raw + legacy_mac).decode().rstrip("=")
+        with pytest.raises(GatewayError, match="cursor"):
+            svc.list_runs("owner", project_id="garden", limit=1, cursor=legacy_signed)
         with pytest.raises(GatewayError, match="cursor"):
             svc.list_runs("different-caller", project_id="garden", limit=1, cursor=cursor)
         with pytest.raises(GatewayError, match="cursor"):

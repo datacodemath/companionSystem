@@ -3293,13 +3293,15 @@ class PostgresAutonomyService:
             "filters":{k:filters.get(k) for k in ("root_run_id","parent_run_id","state")},
             "accepted_at":accepted_at.isoformat(),"run_id":str(run_id),"snapshot_at":snapshot_at.isoformat(),
             "membership_snapshot":membership_snapshot}
-        raw=json.dumps(payload,sort_keys=True,separators=(",",":")).encode(); mac=hmac.new(self._cursor_key(),raw,hashlib.sha256).digest()
+        # Domain separation makes v2 cursors fail authentication on older
+        # timestamp-only readers, including during an isolated rollback.
+        raw=json.dumps(payload,sort_keys=True,separators=(",",":")).encode(); mac=hmac.new(self._cursor_key(),b"autonomy-runs-v2\0"+raw,hashlib.sha256).digest()
         return base64.urlsafe_b64encode(raw+mac).decode().rstrip("=")
 
     def _decode_cursor(self, token: str, principal_id: str, project_id: str, filters: dict) -> tuple[datetime,str,datetime,str]:
         try:
             rawmac=base64.urlsafe_b64decode(token+"="*((4-len(token)%4)%4)); raw,mac=rawmac[:-32],rawmac[-32:]
-            if not hmac.compare_digest(mac,hmac.new(self._cursor_key(),raw,hashlib.sha256).digest()): raise ValueError
+            if not hmac.compare_digest(mac,hmac.new(self._cursor_key(),b"autonomy-runs-v2\0"+raw,hashlib.sha256).digest()): raise ValueError
             data=json.loads(raw)
             if (data.get("version") != 2 or not isinstance(data.get("membership_snapshot"), str)
                     or data["principal_id"]!=principal_id or data["project_id"]!=project_id

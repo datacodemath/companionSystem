@@ -10,7 +10,10 @@ Schema bootstrap adds `autonomy_runs.admission_xid`, takes a table lock, and
 backfills existing rows before making the column non-null with a
 `pg_current_xact_id()` default. This is an idempotent native PostgreSQL
 migration. Cursor payload version 2 intentionally rejects prior cursors; a
-cursor signing key rotation has the same fail-closed effect. A cursor can
+cursor signing key rotation has the same fail-closed effect. V2 signatures
+also use a distinct HMAC domain, so older timestamp-only readers reject new
+cursors rather than silently dropping the membership boundary on rollback.
+A cursor can
 continue only while its signing key is retained and the PostgreSQL snapshot
 text remains valid for the server version. The snapshot is a visibility
 boundary, not a long-lived transaction or a historical copy of row state.
