@@ -205,11 +205,11 @@ def test_schedule_entry_uses_only_exact_native_fire_record():
             SimpleNamespace(**{**vars(context),"workflow_run_id":"different-run"}),runs)
 
 
-@pytest.mark.parametrize('native_parent', [None, '', 'native-parent'])
+@pytest.mark.parametrize('native_parent', [None, ''])
 def test_prerequisite_failure_reads_completed_bound_coordinator_only(native_parent):
     api, _, _ = adapter()
     root, child, native_id = str(uuid4()), str(uuid4()), 'native-join'
-    native = SimpleNamespace(metadata=SimpleNamespace(id=native_id),
+    native = SimpleNamespace(metadata=SimpleNamespace(id=native_id, workflow_name='autonomy-coordinator-v1'),
         input={'run_id': root, 'root_run_id': root, 'project_id': 'garden', 'task_id': 'root', 'parent_run_id': None},
         status=SimpleNamespace(value='COMPLETED'), finished_at=None,
         output={'status': 'blocked', 'failure_code': 'prerequisite_failed:' + child,
@@ -226,6 +226,57 @@ def test_prerequisite_failure_reads_completed_bound_coordinator_only(native_pare
         with pytest.raises(GatewayError):
             api.inspect_prerequisite_failure(logical_run_id=root, native_run_id=native_id)
         native.output[key] = saved
+    native.output['native_parent_run_id'] = 'unexpected-root-parent'
+    with pytest.raises(GatewayError, match='unexpected parent'):
+        api.inspect_prerequisite_failure(logical_run_id=root, native_run_id=native_id)
+
+
+@pytest.mark.parametrize('workflow', [None, 'autonomy-agent-turn-v1', 'resolved'])
+def test_prerequisite_failure_requires_independent_workflow_identity(workflow):
+    api, _, _ = adapter()
+    root, child = str(uuid4()), str(uuid4())
+    native = SimpleNamespace(metadata=SimpleNamespace(id='native', workflow_name=workflow if workflow != 'resolved' else None),
+        workflow_id='resolved-workflow' if workflow == 'resolved' else None,
+        status='COMPLETED', input={'run_id': root, 'root_run_id': root, 'project_id': 'garden',
+            'task_id': 'root', 'parent_run_id': None},
+        output={'status': 'blocked', 'failure_code': 'prerequisite_failed:'+child,
+            'receipt_ref': 'e'*64, 'native_run_id': 'native', 'native_parent_run_id': None})
+    api.hatchet.runs = SimpleNamespace(get=lambda _: SimpleNamespace(run=native))
+    api.hatchet.workflows = SimpleNamespace(get=lambda _: SimpleNamespace(name='autonomy-coordinator-v1'))
+    if workflow == 'resolved':
+        assert api.inspect_prerequisite_failure(logical_run_id=root, native_run_id='native')['child_run_id'] == child
+    else:
+        with pytest.raises(GatewayError, match='identity missing|registered coordinator'):
+            api.inspect_prerequisite_failure(logical_run_id=root, native_run_id='native')
+
+
+@pytest.mark.parametrize('defect', [None, 'wrong_edge', 'parent_lookup', 'missing_parent'])
+def test_nested_prerequisite_requires_exact_native_parent_and_sanitizes_lookup(defect):
+    api, _, _ = adapter()
+    root, child, failed = (str(uuid4()) for _ in range(3))
+    native = SimpleNamespace(metadata=SimpleNamespace(id='child', workflow_name='autonomy-coordinator-v1'),
+        status='COMPLETED', input={'project_id':'garden', 'task_id':'child-task', 'run_id':child,
+            'root_run_id':root, 'parent_run_id':root}, parent_task_external_id='',
+        additional_metadata={'hatchet__parent_workflow_run_id':'parent'},
+        output={'status':'blocked', 'failure_code':'prerequisite_failed:'+failed, 'receipt_ref':'e'*64,
+            'native_run_id':'child', 'native_parent_run_id':None if defect == 'missing_parent' else 'parent'})
+    parent = SimpleNamespace(metadata=SimpleNamespace(id='parent', workflow_name='autonomy-coordinator-v1'),
+        input={'project_id':'garden', 'task_id':'root-task', 'run_id':root,'root_run_id':root,'parent_run_id':None})
+    def get(run):
+        if run == 'child':
+            return SimpleNamespace(run=native, tasks=[SimpleNamespace(workflow_run_external_id='child',
+                parent_task_external_id='wrong' if defect == 'wrong_edge' else 'parent-task')])
+        if defect == 'parent_lookup':
+            raise RuntimeError('sensitive provider observation detail')
+        return SimpleNamespace(run=parent, tasks=[SimpleNamespace(task_external_id='parent-task', workflow_run_external_id='parent')])
+    api.hatchet.runs = SimpleNamespace(get=get)
+    if defect:
+        with pytest.raises(GatewayError) as error:
+            api.inspect_prerequisite_failure(logical_run_id=child, native_run_id='child')
+        assert 'sensitive' not in str(error.value)
+        assert error.value.code == ('unavailable' if defect == 'parent_lookup' else 'conflict')
+    else:
+        assert api.inspect_prerequisite_failure(logical_run_id=child, native_run_id='child')['native_parent_run_id'] == 'parent'
 
 
 def test_child_binding_checks_native_workflow_envelope_and_parent_task_edge():

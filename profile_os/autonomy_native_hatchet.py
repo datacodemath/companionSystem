@@ -178,6 +178,12 @@ class PinnedHatchetAdapter:
         self.schedule_entry_name = schedule_entry_name
         self.cleanup_verifier = cleanup_verifier
 
+    def _observe_native(self, native_run_id: str) -> Any:
+        try:
+            return self.hatchet.runs.get(native_run_id)
+        except Exception as exc:
+            raise GatewayError("unavailable", "native run observation unavailable") from exc
+
     def verify_root_native_identity(self, *, logical_run_id: str,
                                     native_run_id: str) -> dict[str, Any]:
         """Read and validate the native coordinator before accepting a callback.
@@ -192,7 +198,7 @@ class PinnedHatchetAdapter:
         UUID(logical_run_id)
         if not isinstance(native_run_id, str) or not native_run_id.strip():
             raise GatewayError("invalid_input", "native run identity is required")
-        details = self.hatchet.runs.get(native_run_id)
+        details = self._observe_native(native_run_id)
         native = getattr(details, "run", None)
         metadata = getattr(native, "metadata", None)
         if native is None or getattr(metadata, "id", None) != native_run_id:
@@ -238,7 +244,7 @@ class PinnedHatchetAdapter:
                                      native_run_id: str, native_parent_run_id: str) -> dict[str, Any]:
         """Prove the engine's exact coordinator envelope and parent task edge."""
         UUID(logical_run_id)
-        details = self.hatchet.runs.get(native_run_id)
+        details = self._observe_native(native_run_id)
         native = getattr(details, "run", None)
         if getattr(getattr(native, "metadata", None), "id", None) != native_run_id:
             raise GatewayError("conflict", "native child identity mismatch")
@@ -252,7 +258,7 @@ class PinnedHatchetAdapter:
             raise GatewayError("conflict", "native child coordinator envelope is invalid") from exc
         if value.run_id != logical_run_id or not value.parent_run_id or value.root_run_id == logical_run_id:
             raise GatewayError("conflict", "native child coordinator ancestry mismatch")
-        parent_details = self.hatchet.runs.get(native_parent_run_id)
+        parent_details = self._observe_native(native_parent_run_id)
         parent = getattr(parent_details, "run", None)
         if getattr(getattr(parent, "metadata", None), "id", None) != native_parent_run_id:
             raise GatewayError("conflict", "native parent identity mismatch")
@@ -264,7 +270,7 @@ class PinnedHatchetAdapter:
         except Exception as exc:
             raise GatewayError("conflict", "native parent coordinator envelope is invalid") from exc
         tasks = getattr(parent_details, "tasks", None) or []
-        parent_task = getattr(native, "parent_task_external_id", None)
+        parent_task = getattr(native, "parent_task_external_id", None) or None
         parent_tasks = {getattr(task, "task_external_id", None) for task in tasks}
         child_tasks = getattr(details, "tasks", None) or []
         additional = getattr(native, "additional_metadata", None) or {}
@@ -329,19 +335,19 @@ class PinnedHatchetAdapter:
                                      native_run_id: str) -> dict[str, Any] | None:
         """Read a completed coordinator's control outcome, never engine error text."""
         UUID(logical_run_id)
-        details = self.hatchet.runs.get(native_run_id)
+        details = self._observe_native(native_run_id)
         native = getattr(details, "run", None)
         status = getattr(getattr(native, "status", None), "value", getattr(native, "status", None))
         if status != "COMPLETED":
             return None
         payload = _unwrap_native_input(getattr(native, "input", None))
-        workflow_name = (getattr(getattr(native, "metadata", None), "workflow_name", None)
-                         or getattr(native, "workflow_name", None))
-        if workflow_name is not None and workflow_name != COORDINATOR_WORKFLOW:
-            raise GatewayError("conflict", "native run is not the registered coordinator workflow")
+        self._require_coordinator_identity(native, "prerequisite coordinator")
         if "parent_run_id" not in payload:
             raise GatewayError("conflict", "native prerequisite input is not a coordinator envelope")
-        self.input_model.model_validate(payload)
+        try:
+            value = self.input_model.model_validate(payload)
+        except Exception as exc:
+            raise GatewayError("conflict", "native prerequisite coordinator envelope is invalid") from exc
         output = getattr(native, "output", None)
         if (getattr(getattr(native, "metadata", None), "id", None) != native_run_id
                 or payload.get("run_id") != logical_run_id):
@@ -363,6 +369,14 @@ class PinnedHatchetAdapter:
         native_parent = output.get("native_parent_run_id")
         if native_parent == "":
             native_parent = None
+        if value.parent_run_id is None:
+            if native_parent is not None:
+                raise GatewayError("conflict", "native root has an unexpected parent")
+        else:
+            if not isinstance(native_parent, str) or not native_parent:
+                raise GatewayError("conflict", "native prerequisite parent identity missing")
+            self.verify_child_native_identity(logical_run_id=logical_run_id,
+                native_run_id=native_run_id, native_parent_run_id=native_parent)
         return {"binding": payload, "native_parent_run_id": native_parent,
                 "child_run_id": child_id, "receipt_ref": output["receipt_ref"],
                 "finished_at": getattr(native, "finished_at", None)}

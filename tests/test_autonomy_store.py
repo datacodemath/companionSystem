@@ -1438,6 +1438,29 @@ def test_queue_reads_real_deadline_dependency_and_active_execution_claim_facts(s
     assert svc.get_run_status('owner', consumer['run_id'])['waiting_reason'] == 'failed_prereq'
 
 
+@pytest.mark.parametrize('limit', [0, -1, 101, True, 1.0, '10'])
+def test_list_runs_rejects_bad_limits_at_service_boundary(service, limit):
+    svc, _, _ = service
+    admit(svc)
+    with pytest.raises(GatewayError) as rejected:
+        svc.list_runs('owner', project_id='garden', limit=limit)
+    assert rejected.value.code == 'invalid_input'
+
+
+def test_admission_cutoff_uses_database_clock_when_gateway_clock_lags(service, monkeypatch):
+    from profile_os import autonomy_store
+    svc, _, _ = service
+    run = admit(svc)
+    class LaggingClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2000, 1, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr(autonomy_store, 'datetime', LaggingClock)
+    page = svc.list_runs('owner', project_id='garden')
+    assert [row['run_id'] for row in page['items']] == [run['run_id']]
+    assert datetime.fromisoformat(page['admission_snapshot_at']).year > 2000
+
+
 def test_result_artifact_and_terminal_receipt_are_immutable(service):
     svc,connect,_=service
     run=admit(svc)

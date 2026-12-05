@@ -1708,9 +1708,18 @@ class PostgresAutonomyService:
         self.authorize(principal_id, project_id, "read")
         # Signed cursor is bound to the exact project and filter set.
         limit = filters.get("limit", 50)
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise GatewayError("invalid_input", "limit must be an integer between 1 and 100")
         cursor = filters.get("cursor")
         after = self._decode_cursor(cursor, principal_id, project_id, filters) if cursor else None
-        snapshot_at = after[2] if after else datetime.now(timezone.utc)
+        if after:
+            snapshot_at = after[2]
+        else:
+            # Use the same clock as PostgreSQL accepted_at. This is an
+            # admission-time cutoff, not a persisted MVCC visibility snapshot.
+            with self.connect() as conn:
+                row = conn.execute("SELECT clock_timestamp() AS snapshot_at").fetchone()
+                snapshot_at = row["snapshot_at"] if isinstance(row, dict) else row[0]
         where = ["project_id=%s", "accepted_at<=%s"]
         values: list[Any] = [project_id, snapshot_at]
         for key, col in (("root_run_id", "root_run_id"), ("parent_run_id", "parent_run_id"), ("state", "state")):
