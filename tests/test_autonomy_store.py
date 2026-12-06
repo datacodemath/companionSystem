@@ -1050,6 +1050,129 @@ def test_root_activation_refreshes_checkpoint_version_once_and_private_roles_sta
     assert denied.value.code=="not_found"
 
 
+def test_committed_turn_context_replays_exact_native_activity_without_mutating_ledger(service):
+    from types import SimpleNamespace
+    svc,connect,_=service
+    live=PostgresAutonomyService(connect,canonical_task_model=CanonicalTaskInput,
+        canonical_output_model=_MODULE.TaskOutput,fixture_receipts_allowed=False)
+    run=admit(svc,"committed-native-replay")
+    activity_id="native-ordinary-activity-replay"
+    coordinator_id="native-root-coordinator-replay"
+    attempt_id=str(uuid.uuid5(uuid.NAMESPACE_URL,f"autonomy-attempt:{activity_id}"))
+    with connect() as conn:
+        deadline=conn.execute("select deadline_at from autonomy_root_budgets where root_run_id=%s",
+                              (run["run_id"],)).fetchone()["deadline_at"]
+        conn.execute("update autonomy_runs set state='running',native_run_id=%s where run_id=%s",
+                     (coordinator_id,run["run_id"]))
+    now=datetime.now(timezone.utc)
+    live.start_attempt({"attempt_id":attempt_id,"run_id":run["run_id"],"turn":0,"attempt_no":1,
+        "native_activity_id":activity_id,"observed_profile":"trace","profile_mode":"conversation",
+        "hydration_mode":"conversation","sandbox_id":"replay-sandbox",
+        "requested_route":{"model":"gpt-5.6-luna","reasoning_effort":"medium"},
+        "started_at":now,"cleanup_state":"prepared","provider_kind":"live"})
+    live.admit_provider_turn(run["run_id"],0,attempt_id)
+    live.authorize_provider_launch(attempt_id)
+    live.record_provider_pid(attempt_id,12345,supervised=True)
+    live.record_effective_route(attempt_id,session_id="replay-session",model="gpt-5.6-luna",
+        reasoning_effort="medium",proof={"runtime_routes":[{"model":"gpt-5.6-luna","reasoning_effort":"medium"}]})
+    receipt={"contract_version":"1.0","execution_id":str(uuid.uuid4()),"input_sha256":"a"*64,
+        "status":"completed","session_id":"replay-session","result":"fixture result",
+        "structured_result":None,"task_outcome":"partial",
+        "result_validation":{"status":"not_requested","schema_sha256":None,"errors":[]},
+        "result_is_partial":True,"error":None,
+        "execution_metadata":{"receipt_state":"terminal","receipt_persisted":True,
+            "provider_started":True,"provider_process_supervised":True,"provider_process_id":12345,
+            "provider_exit_code":0,"termination_confirmed":True},
+        "requested_session_id":"replay-session","observed_session_id":"replay-session"}
+    raw=json.dumps(receipt,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()
+    receipt_hash=hashlib.sha256(raw).hexdigest()
+    live.finish_provider_attempt(attempt_id,disposition="complete",receipt_hash=receipt_hash,
+        receipt_body_b64=base64.b64encode(raw).decode(),finished_at=now,
+        cleanup_state="reaped",domain_status="partial")
+    with connect() as conn:
+        canonical=CanonicalTaskInput.model_validate_json(json.dumps(
+            conn.execute("select canonical_input from autonomy_tasks where task_id=%s",
+                         (run["task_id"],)).fetchone()["canonical_input"]))
+    output=_MODULE.TaskOutput(task_id=canonical.task_id,status=_MODULE.TaskStatus.PARTIAL,
+        summary="Persisted before the native activity failure",remaining_work="Review the committed child.",
+        subtasks=[{"objective":"review the committed child","reason":"verify the handoff","estimated_minutes":5}])
+    value=SimpleNamespace(run_id=run["run_id"],root_run_id=run["run_id"],project_id="garden",
+        task_id=canonical.task_id,depth=0,turn=0)
+    committed=live.commit_turn(value,canonical,output,receipt_hash)
+    assert len(committed)==1
+    with connect() as conn:
+        tables=("autonomy_attempts","autonomy_turn_admissions","autonomy_turns",
+                "autonomy_turn_children","autonomy_usage","autonomy_infra_failures")
+        before={table:conn.execute(f"select count(*) from {table}").fetchone()["count"] for table in tables}
+        version_before=conn.execute("select project_version_read from autonomy_runs where run_id=%s",
+                                    (run["run_id"],)).fetchone()["project_version_read"]
+    request={"project_id":"garden","task_id":run["task_id"],"run_id":run["run_id"],
+        "root_run_id":run["run_id"],"deadline_at":deadline.isoformat(),"depth":0,"turn":0,
+        "result_refs":[],"attempt_id":attempt_id,"activity_id":activity_id,
+        "coordinator_run_id":coordinator_id}
+    def forbidden_hydration(*_args,**_kwargs):
+        raise AssertionError("committed replay must return before task hydration")
+    live.load_turn_task=forbidden_hydration
+    payload=live.load_turn_context(request)["committed_turn_replay"]
+    assert payload["receipt_ref"]==receipt_hash and payload["receipt_sha256"]==receipt_hash
+    assert payload["task_output"]==output.model_dump(mode="json")
+    assert payload["children"]==list(committed)
+    # Exercise the actual Task adapter against the service result. The loader
+    # must return its typed replay sentinel without asking for hydrated role data.
+    from autonomy_hatchet import TurnInput, TaskStatus
+    from autonomy_worker_runtime import TurnContextLoader
+    activity_context=SimpleNamespace(task_run_id=activity_id,parent_workflow_run_id=coordinator_id)
+    turn=TurnInput(project_id="garden",task_id=run["task_id"],run_id=run["run_id"],
+        root_run_id=run["run_id"],deadline_at=deadline.isoformat(),depth=0,turn=0,result_refs=[])
+    class ServiceGateway:
+        def load_turn_context(self,*,value): return live.load_turn_context(value)
+    typed_replay=TurnContextLoader(ServiceGateway(),"https://gateway.fixture.invalid/mcp")(
+        turn,activity_context)
+    assert typed_replay.result.status==TaskStatus.PARTIAL
+    assert typed_replay.result.receipt_ref==receipt_hash
+    assert len(typed_replay.result.children)==len(committed)==1
+    assert typed_replay.result.children[0].run_id==committed[0]["run_id"]
+    with connect() as conn:
+        after={table:conn.execute(f"select count(*) from {table}").fetchone()["count"] for table in tables}
+        version_after=conn.execute("select project_version_read from autonomy_runs where run_id=%s",
+                                   (run["run_id"],)).fetchone()["project_version_read"]
+    assert after==before and version_after==version_before
+    with pytest.raises(GatewayError,match="differs from the accepted root deadline"):
+        live.load_turn_context({**request,"deadline_at":"2030-01-01T00:00:00Z"})
+    with pytest.raises(GatewayError,match="native identity"):
+        live.load_turn_context({**request,"coordinator_run_id":"different-coordinator"})
+    with pytest.raises(GatewayError,match="native identity"):
+        live.load_turn_context({**request,"attempt_id":str(uuid.uuid4())})
+    with connect() as conn:
+        conn.execute("update autonomy_runs set state='uncertain' where run_id=%s",(run["run_id"],))
+    with pytest.raises(GatewayError,match="cancellation or uncertain"):
+        live.load_turn_context(request)
+    with connect() as conn:
+        conn.execute("update autonomy_runs set state='running',admission_closed=true where run_id=%s",
+                     (run["run_id"],))
+    with pytest.raises(GatewayError,match="cancellation or uncertain"):
+        live.load_turn_context(request)
+    with connect() as conn:
+        conn.execute("update autonomy_runs set admission_closed=false where run_id=%s",(run["run_id"],))
+        conn.execute("update autonomy_attempts set cleanup_verified=false where attempt_id=%s",(attempt_id,))
+    with pytest.raises(GatewayError,match="verified terminal attempt evidence"):
+        live.load_turn_context(request)
+    # A committed TaskOutput alone is insufficient for a non-partial native
+    # result: crash between journal commit and terminal publication must fence.
+    done_output=_MODULE.TaskOutput(task_id=canonical.task_id,status=_MODULE.TaskStatus.DONE,
+        summary="Output journaled before terminal publication",
+        evidence=[{"description":"fixture evidence","reference":"fixture://receipt","verified":True}])
+    done_data=done_output.model_dump(mode="json")
+    done_hash=hashlib.sha256(json.dumps(done_data,sort_keys=True,separators=(",",":"),
+                               ensure_ascii=False).encode()).hexdigest()
+    with connect() as conn:
+        conn.execute("update autonomy_attempts set cleanup_verified=true where attempt_id=%s",(attempt_id,))
+        conn.execute("update autonomy_turns set task_output=%s,output_hash=%s where run_id=%s and turn=0",
+                     (json.dumps(done_data),done_hash,run["run_id"]))
+    with pytest.raises(GatewayError,match="terminal turn has not been authoritatively published"):
+        live.load_turn_context(request)
+
+
 def test_fallback_child_intents_require_trusted_director_mode_and_record_attempt(service):
     from types import SimpleNamespace
     svc,connect,_=service

@@ -20,6 +20,7 @@ class Service:
     stop_calls=[]
     binding_calls=[]
     pin_calls=[]
+    context_calls=[]
     @contextmanager
     def connect(self):
         class Conn:
@@ -33,6 +34,9 @@ class Service:
         self.calls+=1
         return models.TaskInput(task_id=value.task_id,objective="fixture",repository="repo",branch="main",
                                 deliverable="fixture",acceptance_criteria=["fixture"]),"trace"
+    def load_turn_context(self,value):
+        self.context_calls.append(vars(value))
+        return {"committed_turn_replay":{"schema_version":1}}
     def check_attempt_stop(self,attempt_id):
         self.stop_calls.append(attempt_id)
         return {"stop_requested":False,"reason":None,"state":"running","root_state":"running",
@@ -80,6 +84,26 @@ def test_worker_project_scope_and_successful_canonical_read():
         assert reply.status_code==200
         assert reply.json()["result"]["task"]["task_id"]=="task"
     assert service.calls==1
+
+
+def test_worker_context_rpc_preserves_complete_native_replay_binding():
+    app=FastAPI();service=Service()
+    grant=WorkerGrant("pilot","worker-owner",frozenset({"project"}),frozenset({"load_turn_context"}))
+    install_worker_routes(app,service=service,settings=None,
+        grants={("pilot","provider"):grant},canonical_task_model=models.TaskInput,
+        canonical_output_model=models.TaskOutput,
+        binding_matcher=lambda settings,token:SimpleNamespace(route="pilot",worker_id="provider") if token=="worker-only" else None)
+    value={**packet()["arguments"]["value"],"attempt_id":"attempt","activity_id":"native-activity",
+          "coordinator_run_id":"native-coordinator"}
+    with TestClient(app) as client:
+        response=client.post('/autonomy-worker/load_turn_context',json={"arguments":{"value":value}},
+                             headers={"Authorization":"Bearer worker-only"})
+        legacy={key:item for key,item in value.items() if key not in {"activity_id","coordinator_run_id"}}
+        legacy_response=client.post('/autonomy-worker/load_turn_context',
+            json={"arguments":{"value":legacy}},headers={"Authorization":"Bearer worker-only"})
+    assert response.status_code==200
+    assert legacy_response.status_code==200
+    assert service.context_calls==[value,legacy]
 
 
 def test_worker_principal_is_not_request_controlled():

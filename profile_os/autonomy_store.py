@@ -1211,6 +1211,9 @@ class PostgresAutonomyService:
         required={"project_id","task_id","run_id","root_run_id","deadline_at","depth","turn","result_refs"}
         if not required.issubset(raw):
             raise GatewayError("invalid_input","turn context envelope is incomplete")
+        replay_fields={"attempt_id","activity_id","coordinator_run_id"}
+        if ("activity_id" in raw or "coordinator_run_id" in raw) and not replay_fields.issubset(raw):
+            raise GatewayError("invalid_input","committed replay binding is incomplete")
         turn=SimpleNamespace(**{key:raw[key] for key in required})
         with self.connect() as conn:
             row=conn.execute("""SELECT r.state,r.admission_closed,r.project_version_read,b.deadline_at,
@@ -1229,6 +1232,10 @@ class PostgresAutonomyService:
             raise GatewayError("invalid_input","engine deadline is not a UTC timestamp") from exc
         if engine_deadline!=stored_deadline:
             raise GatewayError("forbidden","engine deadline differs from the accepted root deadline")
+        if replay_fields.issubset(raw):
+            replay=self._load_committed_turn_replay(raw,stored_deadline=stored_deadline)
+            if replay is not None:
+                return {"committed_turn_replay":replay}
         state=row["state"]; closed=row["admission_closed"]
         policy=row["route_policy"] if isinstance(row["route_policy"],dict) else json.loads(row["route_policy"])
         if isinstance(row["canonical_input"],str): original=json.loads(row["canonical_input"])
@@ -1282,6 +1289,153 @@ class PostgresAutonomyService:
             "authorized_packet":packet,"attempt_id":raw.get("attempt_id"),
             "activity_id":None,"requested_route":requested_route,
             "root_deadline_at":stored_deadline.isoformat(),"remaining_seconds":remaining}
+
+    def _load_committed_turn_replay(self, raw: dict[str, Any], *, stored_deadline: datetime) -> dict[str, Any] | None:
+        """Return only a fully proven result for the exact native activity binding.
+
+        This is a read-only fast path and intentionally runs before task
+        hydration. A committed turn without matching terminal evidence is a
+        fence, never permission to execute it again.
+        """
+        identity=(raw.get("project_id"),raw.get("task_id"),raw.get("run_id"),
+                  raw.get("root_run_id"),raw.get("turn"))
+        attempt_id,activity_id,coordinator_id=(raw.get("attempt_id"),raw.get("activity_id"),
+                                                raw.get("coordinator_run_id"))
+        if (type(raw.get("turn")) is not int or raw["turn"] < 0
+                or not all(isinstance(item,str) and item for item in
+                           (raw.get("project_id"),raw.get("task_id"),raw.get("run_id"),
+                            raw.get("root_run_id"),attempt_id,activity_id,coordinator_id))):
+            raise GatewayError("invalid_input","committed replay binding is invalid")
+        with self.connect() as conn:
+            row=conn.execute("""SELECT r.state,r.admission_closed,r.project_id,r.task_id,
+                    r.root_run_id,r.native_run_id,root.state AS root_state,
+                    root.admission_closed AS root_admission_closed,b.deadline_at,
+                    r.receipt_hash AS run_receipt_hash,
+                    t.task_output,t.receipt_ref,t.output_hash,t.children,
+                    result.task_output AS terminal_task_output,
+                    result.receipt_hash AS terminal_receipt_hash,
+                    a.attempt_id,a.native_activity_id,a.provider_started,a.provider_pid,
+                    a.provider_session_id,
+                    a.effective_route_verified,a.cleanup_state,a.cleanup_verified,
+                    a.cleanup_proof,a.receipt_hash,ad.state AS admission_state,
+                    ad.receipt_hash AS admission_receipt_hash,ad.provider_observed,
+                    ad.turn_counted,receipt.receipt_hash AS raw_receipt_hash,
+                    receipt.body AS raw_receipt_body
+                FROM autonomy_runs r
+                JOIN autonomy_runs root ON root.run_id=r.root_run_id
+                JOIN autonomy_root_budgets b ON b.root_run_id=r.root_run_id
+                JOIN autonomy_turns t ON t.run_id=r.run_id AND t.turn=%s
+                LEFT JOIN autonomy_results result ON result.run_id=r.run_id
+                LEFT JOIN autonomy_attempts a ON a.attempt_id=%s AND a.run_id=r.run_id AND a.turn=t.turn
+                LEFT JOIN autonomy_turn_admissions ad ON ad.attempt_id=a.attempt_id
+                    AND ad.run_id=r.run_id AND ad.turn=t.turn
+                LEFT JOIN autonomy_attempt_receipts receipt ON receipt.attempt_id=a.attempt_id
+                    AND receipt.run_id=r.run_id
+                WHERE r.run_id=%s""",(raw["turn"],attempt_id,raw["run_id"])).fetchone()
+        if not row:
+            # Distinguish an uncommitted fresh turn from a committed turn whose
+            # replay proof is absent. The latter must fail closed.
+            with self.connect() as conn:
+                exists=conn.execute("SELECT 1 FROM autonomy_turns WHERE run_id=%s AND turn=%s",
+                                     (raw["run_id"],raw["turn"])).fetchone()
+            if exists:
+                raise GatewayError("indeterminate","committed turn has no exact replay binding")
+            return None
+        val=lambda key,index: row[key] if isinstance(row,dict) else row[index]
+        fields=("state","admission_closed","project_id","task_id","root_run_id","native_run_id",
+                "root_state","root_admission_closed","deadline_at","run_receipt_hash",
+                "task_output","receipt_ref","output_hash","children",
+                "terminal_task_output","terminal_receipt_hash",
+                "attempt_id","native_activity_id","provider_started","provider_pid","provider_session_id",
+                "effective_route_verified",
+                "cleanup_state","cleanup_verified","cleanup_proof","receipt_hash","admission_state",
+                "admission_receipt_hash","provider_observed","turn_counted","raw_receipt_hash","raw_receipt_body")
+        data={name:val(name,index) for index,name in enumerate(fields)}
+        if ((data["project_id"],data["task_id"],str(raw["run_id"]),str(data["root_run_id"])) !=
+                (identity[0],identity[1],str(identity[2]),str(identity[3]))
+                or str(data["attempt_id"])!=str(attempt_id)
+                or data["native_activity_id"]!=activity_id
+                or data["native_run_id"]!=coordinator_id):
+            raise GatewayError("indeterminate","committed turn native identity does not match replay")
+        if data["deadline_at"].astimezone(timezone.utc)!=stored_deadline:
+            raise GatewayError("forbidden","committed replay deadline differs from the accepted root deadline")
+        if (data["admission_closed"] or data["root_admission_closed"]
+                or data["state"] in {"uncertain","cancelling","cancelled"}
+                or data["root_state"] in {"uncertain","cancelling","cancelled"}):
+            raise GatewayError("indeterminate","committed turn is fenced by cancellation or uncertain state")
+        proof=data["cleanup_proof"]
+        if isinstance(proof,str):
+            try: proof=json.loads(proof)
+            except ValueError: proof=None
+        body=data["raw_receipt_body"]
+        if isinstance(body,memoryview): body=bytes(body)
+        try:
+            receipt=json.loads(bytes(body).decode("utf-8")) if body is not None else None
+        except (UnicodeError,ValueError,TypeError):
+            receipt=None
+        digest=hashlib.sha256(bytes(body)).hexdigest() if isinstance(body,(bytes,bytearray,memoryview)) else None
+        receipt_meta=receipt.get("execution_metadata") if isinstance(receipt,dict) else None
+        if not isinstance(receipt_meta,dict): receipt_meta={}
+        if not (data["provider_started"] is True and data["effective_route_verified"] is True
+                and data["cleanup_state"]=="reaped" and data["cleanup_verified"] is True
+                and isinstance(proof,dict) and proof.get("provider_started") is True
+                and proof.get("provider_process_supervised") is True
+                and type(data["provider_pid"]) is int and data["provider_pid"]>0
+                and proof.get("provider_pid")==data["provider_pid"]
+                and type(proof.get("provider_exit_code")) is int
+                and proof["provider_exit_code"]>=0 and proof["provider_exit_code"]!=125
+                and proof.get("termination_confirmed") is not False
+                and proof.get("receipt_hash")==data["receipt_ref"]
+                and receipt_meta.get("provider_process_id")==data["provider_pid"]
+                and receipt_meta.get("provider_exit_code")==proof.get("provider_exit_code")
+                and receipt_meta.get("termination_confirmed") is not False
+                and receipt.get("session_id")==data["provider_session_id"]
+                and data["receipt_hash"]==data["receipt_ref"]
+                and data["admission_state"]=="complete" and data["provider_observed"] is True
+                and data["turn_counted"] is True
+                and data["admission_receipt_hash"]==data["receipt_ref"]
+                and data["raw_receipt_hash"]==data["receipt_ref"] and digest==data["receipt_ref"]
+                and receipt_meta.get("receipt_state")=="terminal"
+                and receipt_meta.get("receipt_persisted") is True
+                and receipt_meta.get("provider_started") is True
+                and receipt_meta.get("provider_process_supervised") is True):
+            raise GatewayError("indeterminate","committed turn lacks verified terminal attempt evidence")
+        output=data["task_output"]
+        if isinstance(output,str):
+            try: output=json.loads(output)
+            except ValueError as exc: raise GatewayError("indeterminate","committed TaskOutput is unreadable") from exc
+        children=data["children"]
+        if isinstance(children,str):
+            try: children=json.loads(children)
+            except ValueError as exc: raise GatewayError("indeterminate","committed child references are unreadable") from exc
+        if self.canonical_output_model is None:
+            raise GatewayError("unavailable","pinned canonical TaskOutput model is not configured")
+        try:
+            output=self.canonical_output_model.model_validate_json(json.dumps(output))
+            output_data=output.model_dump(mode="json")
+        except Exception as exc:
+            raise GatewayError("indeterminate","committed TaskOutput is not canonical") from exc
+        if (output.task_id!=raw["task_id"] or canonical_hash(output_data)!=data["output_hash"]
+                or not isinstance(children,list)):
+            raise GatewayError("indeterminate","committed TaskOutput hash or child references do not verify")
+        if output.status.value!="partial":
+            terminal=data["terminal_task_output"]
+            if isinstance(terminal,str):
+                try: terminal=json.loads(terminal)
+                except ValueError: terminal=None
+            terminal_state={"done":"succeeded","blocked":"blocked","failed":"failed"}.get(output.status.value)
+            if (not isinstance(terminal,dict) or terminal!=output_data
+                    or canonical_hash(terminal)!=data["output_hash"]
+                    or data["terminal_receipt_hash"]!=data["receipt_ref"]
+                    or data["run_receipt_hash"]!=data["receipt_ref"]
+                    or data["state"]!=terminal_state):
+                raise GatewayError("indeterminate","terminal turn has not been authoritatively published")
+        return {"schema_version":1,"project_id":raw["project_id"],"task_id":raw["task_id"],
+            "run_id":str(raw["run_id"]),"root_run_id":str(raw["root_run_id"]),"turn":raw["turn"],
+            "attempt_id":str(attempt_id),"activity_id":activity_id,"coordinator_run_id":coordinator_id,
+            "receipt_ref":data["receipt_ref"],"receipt_sha256":digest,
+            "output_hash":data["output_hash"],
+            "task_output":output_data,"children":children}
 
     def commit_turn(self, value: Any, task: Any, output: Any, receipt_ref: str) -> list[dict]:
         """Executor IntentJournal: checkpoint output and unlock turn-scoped intents atomically."""

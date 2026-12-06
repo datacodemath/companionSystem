@@ -136,6 +136,8 @@ def install_worker_routes(app, *, service, settings, grants, canonical_task_mode
                 allowed = {"project_id", "task_id", "run_id", "root_run_id", "depth", "turn", "result_refs", "deadline_at"}
                 if operation == "load_turn_context" and isinstance(value, dict) and "attempt_id" in value:
                     allowed.add("attempt_id")
+                    if "activity_id" in value or "coordinator_run_id" in value:
+                        allowed.update({"activity_id", "coordinator_run_id"})
                 if not isinstance(value, dict) or set(value) != allowed or value["project_id"] != project:
                     raise GatewayError("invalid_input", "invalid worker turn envelope")
                 arguments["value"] = SimpleNamespace(**value)
