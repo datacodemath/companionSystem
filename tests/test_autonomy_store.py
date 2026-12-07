@@ -1523,6 +1523,98 @@ def test_checkpoint_cas_loser_retains_candidate_original_output_and_receipt(serv
         assert conn.execute("select count(*) AS n from autonomy_project_versions where project_id='garden'").fetchone()["n"]==2
 
 
+def test_committed_cas_loser_replay_preserves_empty_child_result_with_staged_broker_intent(service,monkeypatch):
+    from types import SimpleNamespace
+    svc,connect,_=service
+    live=PostgresAutonomyService(connect,canonical_task_model=CanonicalTaskInput,
+        canonical_output_model=_MODULE.TaskOutput,fixture_receipts_allowed=False)
+    run=admit(svc,"committed-cas-replay")
+    activity_id="native-cas-loser-activity"
+    coordinator_id="native-cas-loser-coordinator"
+    attempt_id=str(uuid.uuid5(uuid.NAMESPACE_URL,f"autonomy-attempt:{activity_id}"))
+    session_id="cas-replay-session"
+    with connect() as conn:
+        deadline=conn.execute("select deadline_at from autonomy_root_budgets where root_run_id=%s",
+                              (run["run_id"],)).fetchone()["deadline_at"]
+        conn.execute("update autonomy_runs set state='running',native_run_id=%s where run_id=%s",
+                     (coordinator_id,run["run_id"]))
+        parent_task=CanonicalTaskInput.model_validate_json(json.dumps(
+            conn.execute("select canonical_input from autonomy_tasks where task_id=%s",
+                         (run["task_id"],)).fetchone()["canonical_input"]))
+    now=datetime.now(timezone.utc)
+    live.start_attempt({"attempt_id":attempt_id,"run_id":run["run_id"],"turn":0,"attempt_no":1,
+        "native_activity_id":activity_id,"observed_profile":"trace","profile_mode":"conversation",
+        "hydration_mode":"conversation","sandbox_id":"cas-replay-sandbox",
+        "provider_session_id":session_id,"requested_route":{"model":"gpt-5.6-luna","reasoning_effort":"medium"},
+        "started_at":now,"cleanup_state":"prepared","provider_kind":"live"})
+    live.admit_provider_turn(run["run_id"],0,attempt_id)
+    live.authorize_provider_launch(attempt_id)
+    live.record_provider_pid(attempt_id,12346,supervised=True)
+    live.record_effective_route(attempt_id,session_id=session_id,model="gpt-5.6-luna",
+        reasoning_effort="medium",proof={"runtime_routes":[{"model":"gpt-5.6-luna","reasoning_effort":"medium"}]})
+    monkeypatch.setenv("AUTONOMY_TURN_CAPABILITY_KEY","synthetic-cas-replay-key")
+    svc.verify_turn_capability=svc._verify_turn_capability
+    token=svc.open_turn_capability("owner",run["run_id"],0,session_id,attempt_id=attempt_id)
+    context={"project_id":"garden","run_id":run["run_id"],"turn":0,"attempt_id":attempt_id}
+    staged=svc.checkpoint_project("owner","garden",1,{"goal":"candidate loses CAS"},[],
+        "continue","active",[],"cas-replay-candidate",_broker_context=context)
+    child_task=CanonicalTaskInput.model_validate(task("cas-replay-broker-child",parent_task.task_id))
+    staged_child=svc.spawn_subtask("owner",run["run_id"],"trace",child_task,[],
+        "cas-replay-broker-intent",token,caller_session_id=session_id)
+    assert staged["pending"] is True and staged_child["state"]=="accepted"
+    # A separate management write advances the project after the worker staged
+    # its expected-version candidate, forcing commit_turn's CAS conflict path.
+    svc.checkpoint_project("owner","garden",1,{"goal":"winning checkpoint"},[],
+        "continue","active",[],"cas-replay-winning-write")
+    receipt={"contract_version":"1.0","execution_id":str(uuid.uuid4()),"input_sha256":"b"*64,
+        "status":"completed","session_id":session_id,"result":"fixture result",
+        "structured_result":None,"task_outcome":"done",
+        "result_validation":{"status":"not_requested","schema_sha256":None,"errors":[]},
+        "result_is_partial":False,"error":None,
+        "execution_metadata":{"receipt_state":"terminal","receipt_persisted":True,
+            "provider_started":True,"provider_process_supervised":True,"provider_process_id":12346,
+            "provider_exit_code":0,"termination_confirmed":True},
+        "requested_session_id":session_id,"observed_session_id":session_id}
+    raw=json.dumps(receipt,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()
+    receipt_hash=hashlib.sha256(raw).hexdigest()
+    live.finish_provider_attempt(attempt_id,disposition="complete",receipt_hash=receipt_hash,
+        receipt_body_b64=base64.b64encode(raw).decode(),finished_at=now,
+        cleanup_state="reaped",domain_status="completed")
+    output=_MODULE.TaskOutput(task_id=parent_task.task_id,status=_MODULE.TaskStatus.DONE,
+        summary="The losing candidate retains its evidence.",
+        evidence=[{"description":"fixture evidence","reference":"fixture://cas-replay","verified":True}])
+    turn_value=SimpleNamespace(run_id=run["run_id"],root_run_id=run["run_id"],project_id="garden",
+        task_id=parent_task.task_id,depth=0,turn=0)
+    original_response=live.commit_turn(turn_value,parent_task,output,receipt_hash)
+    assert original_response==[] and original_response.outcome["status"]=="conflict"
+    with connect() as conn:
+        stored=conn.execute("select children,task_output from autonomy_turns where run_id=%s and turn=0",
+                             (run["run_id"],)).fetchone()
+        assert len(stored["children"])==1 and stored["children"][0]["run_id"]==staged_child["run_id"]
+        before={table:conn.execute(f"select count(*) from {table}").fetchone()["count"] for table in
+            ("autonomy_runs","autonomy_commands","autonomy_attempts","autonomy_turn_admissions",
+             "autonomy_turns","autonomy_turn_children","autonomy_usage")}
+        assert stored["task_output"]["status"]=="partial"
+    request={"project_id":"garden","task_id":run["task_id"],"run_id":run["run_id"],
+        "root_run_id":run["run_id"],"deadline_at":deadline.isoformat(),"depth":0,"turn":0,
+        "result_refs":[],"attempt_id":attempt_id,"activity_id":activity_id,
+        "coordinator_run_id":coordinator_id}
+    payload=live.load_turn_context(request)["committed_turn_replay"]
+    assert payload["children"]==[]
+    from autonomy_hatchet import TurnInput,TaskStatus
+    from autonomy_worker_runtime import TurnContextLoader
+    class ServiceGateway:
+        def load_turn_context(self,*,value): return live.load_turn_context(value)
+    turn=TurnInput(project_id="garden",task_id=run["task_id"],run_id=run["run_id"],
+        root_run_id=run["run_id"],deadline_at=deadline.isoformat(),depth=0,turn=0,result_refs=[])
+    typed=TurnContextLoader(ServiceGateway(),"https://gateway.fixture.invalid/mcp")(
+        turn,SimpleNamespace(task_run_id=activity_id,parent_workflow_run_id=coordinator_id))
+    assert typed.result.status==TaskStatus.PARTIAL and typed.result.children==[]
+    with connect() as conn:
+        after={table:conn.execute(f"select count(*) from {table}").fetchone()["count"] for table in before}
+    assert after==before
+
+
 def test_staged_checkpoint_is_fenced_by_cancel_and_unknown_attempt_scope(service):
     svc,connect,_=service
     run=admit(svc,"checkpoint-fence")

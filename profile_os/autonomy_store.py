@@ -1312,6 +1312,18 @@ class PostgresAutonomyService:
                     root.admission_closed AS root_admission_closed,b.deadline_at,
                     r.receipt_hash AS run_receipt_hash,
                     t.task_output,t.receipt_ref,t.output_hash,t.children,
+                    original.reason AS original_reason,original.candidate_id AS original_candidate_id,
+                    original.task_output AS original_task_output,
+                    original.output_hash AS original_output_hash,
+                    original.receipt_ref AS original_receipt_ref,
+                    original.receipt_body AS original_receipt_body,
+                    candidate.candidate_id AS candidate_id,candidate.run_id AS candidate_run_id,
+                    candidate.turn AS candidate_turn,candidate.attempt_id AS candidate_attempt_id,
+                    candidate.status AS candidate_status,candidate.receipt_ref AS candidate_receipt_ref,
+                    candidate.committed_at AS candidate_committed_at,
+                    EXISTS(SELECT 1 FROM autonomy_checkpoint_candidates any_candidate
+                        WHERE any_candidate.run_id=r.run_id AND any_candidate.turn=t.turn
+                          AND any_candidate.status='conflict') AS has_conflict_candidate,
                     result.task_output AS terminal_task_output,
                     result.receipt_hash AS terminal_receipt_hash,
                     a.attempt_id,a.native_activity_id,a.provider_started,a.provider_pid,
@@ -1325,6 +1337,8 @@ class PostgresAutonomyService:
                 JOIN autonomy_runs root ON root.run_id=r.root_run_id
                 JOIN autonomy_root_budgets b ON b.root_run_id=r.root_run_id
                 JOIN autonomy_turns t ON t.run_id=r.run_id AND t.turn=%s
+                LEFT JOIN autonomy_turn_originals original ON original.run_id=t.run_id AND original.turn=t.turn
+                LEFT JOIN autonomy_checkpoint_candidates candidate ON candidate.candidate_id=original.candidate_id
                 LEFT JOIN autonomy_results result ON result.run_id=r.run_id
                 LEFT JOIN autonomy_attempts a ON a.attempt_id=%s AND a.run_id=r.run_id AND a.turn=t.turn
                 LEFT JOIN autonomy_turn_admissions ad ON ad.attempt_id=a.attempt_id
@@ -1345,6 +1359,10 @@ class PostgresAutonomyService:
         fields=("state","admission_closed","project_id","task_id","root_run_id","native_run_id",
                 "root_state","root_admission_closed","deadline_at","run_receipt_hash",
                 "task_output","receipt_ref","output_hash","children",
+                "original_reason","original_candidate_id","original_task_output","original_output_hash",
+                "original_receipt_ref","original_receipt_body","candidate_id","candidate_run_id",
+                "candidate_turn","candidate_attempt_id","candidate_status","candidate_receipt_ref",
+                "candidate_committed_at","has_conflict_candidate",
                 "terminal_task_output","terminal_receipt_hash",
                 "attempt_id","native_activity_id","provider_started","provider_pid","provider_session_id",
                 "effective_route_verified",
@@ -1418,6 +1436,37 @@ class PostgresAutonomyService:
         if (output.task_id!=raw["task_id"] or canonical_hash(output_data)!=data["output_hash"]
                 or not isinstance(children,list)):
             raise GatewayError("indeterminate","committed TaskOutput hash or child references do not verify")
+        replay_children=children
+        if data["has_conflict_candidate"]:
+            original=data["original_task_output"]
+            original_body=data["original_receipt_body"]
+            if isinstance(original,str):
+                try: original=json.loads(original)
+                except ValueError: original=None
+            if isinstance(original_body,memoryview): original_body=bytes(original_body)
+            original_digest=(hashlib.sha256(bytes(original_body)).hexdigest()
+                if isinstance(original_body,(bytes,bytearray,memoryview)) else None)
+            try:
+                original_model=self.canonical_output_model.model_validate_json(json.dumps(original))
+                original_data=original_model.model_dump(mode="json")
+            except Exception:
+                original_data=None
+            if not (data["original_reason"]=="checkpoint_cas_conflict"
+                    and data["original_candidate_id"] is not None
+                    and str(data["candidate_id"])==str(data["original_candidate_id"])
+                    and str(data["candidate_run_id"])==str(raw["run_id"])
+                    and data["candidate_turn"]==raw["turn"]
+                    and str(data["candidate_attempt_id"])==str(attempt_id)
+                    and data["candidate_status"]=="conflict"
+                    and data["candidate_receipt_ref"]==data["receipt_ref"]
+                    and data["candidate_committed_at"] is not None
+                    and data["original_receipt_ref"]==data["receipt_ref"]
+                    and isinstance(original_data,dict)
+                    and canonical_hash(original_data)==data["original_output_hash"]
+                    and original_model.task_id==raw["task_id"]
+                    and original_digest==data["receipt_ref"]):
+                raise GatewayError("indeterminate","checkpoint conflict replay lacks exact candidate evidence")
+            replay_children=[]
         if output.status.value!="partial":
             terminal=data["terminal_task_output"]
             if isinstance(terminal,str):
@@ -1435,7 +1484,7 @@ class PostgresAutonomyService:
             "attempt_id":str(attempt_id),"activity_id":activity_id,"coordinator_run_id":coordinator_id,
             "receipt_ref":data["receipt_ref"],"receipt_sha256":digest,
             "output_hash":data["output_hash"],
-            "task_output":output_data,"children":children}
+            "task_output":output_data,"children":replay_children}
 
     def commit_turn(self, value: Any, task: Any, output: Any, receipt_ref: str) -> list[dict]:
         """Executor IntentJournal: checkpoint output and unlock turn-scoped intents atomically."""
