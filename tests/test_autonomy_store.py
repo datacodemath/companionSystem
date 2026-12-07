@@ -1613,6 +1613,11 @@ def test_committed_cas_loser_replay_preserves_empty_child_result_with_staged_bro
     with connect() as conn:
         after={table:conn.execute(f"select count(*) from {table}").fetchone()["count"] for table in before}
     assert after==before
+    with connect() as conn:
+        conn.execute("update autonomy_checkpoint_candidates set status='published' where candidate_id=%s",
+                     (staged["candidate_id"],))
+    with pytest.raises(GatewayError,match="checkpoint conflict replay lacks exact candidate evidence"):
+        live.load_turn_context(request)
 
 
 def test_staged_checkpoint_is_fenced_by_cancel_and_unknown_attempt_scope(service):

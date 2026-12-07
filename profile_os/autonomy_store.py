@@ -1437,7 +1437,7 @@ class PostgresAutonomyService:
                 or not isinstance(children,list)):
             raise GatewayError("indeterminate","committed TaskOutput hash or child references do not verify")
         replay_children=children
-        if data["has_conflict_candidate"]:
+        if data["original_reason"]=="checkpoint_cas_conflict" or data["has_conflict_candidate"]:
             original=data["original_task_output"]
             original_body=data["original_receipt_body"]
             if isinstance(original,str):
@@ -1451,7 +1451,8 @@ class PostgresAutonomyService:
                 original_data=original_model.model_dump(mode="json")
             except Exception:
                 original_data=None
-            if not (data["original_reason"]=="checkpoint_cas_conflict"
+            if not (output.status.value=="partial"
+                    and data["original_reason"]=="checkpoint_cas_conflict"
                     and data["original_candidate_id"] is not None
                     and str(data["candidate_id"])==str(data["original_candidate_id"])
                     and str(data["candidate_run_id"])==str(raw["run_id"])
