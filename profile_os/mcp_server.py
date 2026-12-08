@@ -72,15 +72,10 @@ from .tool_schemas import (
     MEMORY_KINDS,
     MESSAGE,
     PROFILE,
-    QUEUE_CONTROL_RECEIPT,
-    QUEUE_TASK_RECEIPT,
-    QUEUE_TASK_LIST,
     SHARED_DEFS,
     START_SESSION,
     mcp_items,
 )
-from .autonomy_mcp import (AUTONOMY_TOOLS, AUTONOMY_TOOL_NAMES, BROKER_TOOLS,
-                           BROKER_TOOL_NAMES, AutonomyMCPGateway, GatewayError)
 
 AdminVerifyFn = Callable[[str, str], Awaitable[bool]]
 
@@ -547,10 +542,6 @@ MCP_OUTPUT_SCHEMAS = {
     "update_record": DYNAMIC_RECORD,
     "delete_record": DELETED_RECORD,
     "add_records": mcp_items(DYNAMIC_RECORD),
-    "queue_control": QUEUE_CONTROL_RECEIPT,
-    "queue_task": QUEUE_TASK_RECEIPT,
-    "get_task": QUEUE_TASK_RECEIPT,
-    "list_jobs": QUEUE_TASK_LIST,
 }
 
 
@@ -946,195 +937,14 @@ MCP_TOOLS = [
 
 MCP_TOOL_NAMES = {tool["name"] for tool in MCP_TOOLS}
 
-QUEUE_MCP_TOOLS = [
-    _tool(
-        "queue_task",
-        "Queue Task",
-        "Submit a durable task to the worker queue and receive a stable job ID. "
-        "Supply a stable request_id so retries deduplicate without creating a second job. "
-        "Access is governed by the authenticated caller; companion/requester/executor fields "
-        "are attribution labels only.",
-        {
-            "request_id": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 128,
-                "description": "Stable caller-generated idempotency key (1 to 128 characters).",
-            },
-            "task": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 16384,
-                "description": "Nonblank task instructions (1 to 16,384 UTF-8 bytes).",
-            },
-            "backend": {
-                "type": "string",
-                "enum": ["codex", "agy", "auto"],
-                "default": "codex",
-                "description": "Target local worker execution backend.",
-            },
-            "model": {
-                "anyOf": [{"type": "string", "maxLength": 128}, {"type": "null"}],
-                "description": "Optional concrete model pin (up to 128 characters).",
-            },
-            "tier": {
-                "type": "string",
-                "enum": ["cheap", "mid", "medium", "expensive"],
-                "description": "Optional routing tier (cheap -> gpt-6-luna / Hydrogen, mid/medium -> gpt-6.2-sol / Neon, expensive -> gpt-6.2-astra / Opus), preserved until worker claim.",
-            },
-            "codex_fallback_authorized": {
-                "type": "boolean",
-                "default": False,
-                "description": "Whether fallback to Codex is explicitly authorized under auto routing.",
-            },
-            "priority": {
-                "type": "integer",
-                "minimum": -100,
-                "maximum": 100,
-                "default": 0,
-                "description": "Scheduling priority from -100 to 100.",
-            },
-            "effort": {
-                "type": "string",
-                "enum": ["low", "medium", "high", "xhigh", "max"],
-                "description": "Optional Codex reasoning effort level.",
-            },
-            "companion": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 64,
-                "pattern": QUEUE_COMPANION_PATTERN.pattern,
-                "description": "Optional companion attribution label (audit metadata only).",
-            },
-            "requester": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 64,
-                "pattern": QUEUE_COMPANION_PATTERN.pattern,
-                "description": "Optional requesting companion label (attribution metadata only).",
-            },
-            "executor": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 64,
-                "pattern": QUEUE_COMPANION_PATTERN.pattern,
-                "description": "Optional executing companion label (attribution metadata only).",
-            },
-            "task_kind": {
-                "type": "string",
-                "enum": ["implementation", "review", "research", "maintenance", "general"],
-                "description": "Optional task category.",
-            },
-            "delegation_mode": {
-                "type": "string",
-                "enum": ["queue_only"],
-                "default": "queue_only",
-                "description": "Delegation mode; only queue_only is supported.",
-            },
-            "environment": {
-                "type": "string",
-                "enum": ["development", "production"],
-                "description": "Optional explicit worker environment. Requires this authenticated caller to be scoped to the configured environment route. Omit to preserve the legacy yoga-primary default.",
-            },
-        },
-        ["request_id", "task"],
-    ),
-    _tool(
-        "get_task",
-        "Get Task",
-        "Retrieve the delivery status, observed execution state, attribution metadata, "
-        "and saved receipt for a queued task owned by the authenticated caller. "
-        "Pass job_id, request_id, or both.",
-        {
-            "job_id": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 128,
-                "description": "Stable queue job ID returned by queue_task.",
-            },
-            "request_id": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 128,
-                "description": "Caller-supplied request ID used with queue_task.",
-            },
-            "worker_job_id": {
-                "anyOf": [
-                    {"type": "integer", "minimum": 1},
-                    {"type": "string", "pattern": "^[1-9][0-9]{0,18}$"},
-                ],
-                "description": "Local Yoga worker ID from list_jobs. For large IDs pass worker_job_id_exact as a string.",
-            },
-        },
-        [],
-    ),
-    _tool(
-        "list_jobs",
-        "List Queue Jobs",
-        "List jobs owned by the authenticated caller. Results include IDs, state, timestamps, routing and receipts. Use a bounded limit and cursor for stable pagination; offset is also supported.",
-        {
-            "environment": {"type": "string", "description": "Filter by an authorized environment."},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20},
-            "offset": {"type": "integer", "minimum": 0, "default": 0},
-            "cursor": {"type": "integer", "minimum": 1, "description": "Continue before this internal sequence cursor returned by the previous page."},
-            "state": {"type": "string", "enum": ["queued", "running", "manual", "manual_ready", "manual_started", "awaiting", "held", *sorted(QUEUE_TERMINAL_STATES)]},
-            "delivery_state": {"type": "string", "enum": ["pending", "leased", "delivered", "delivery_uncertain", "withdrawn"]},
-            "backend": {"type": "string", "enum": ["codex", "agy", "auto"]},
-            "requester": {"type": "string", "maxLength": 64, "pattern": QUEUE_COMPANION_PATTERN.pattern},
-            "executor": {"type": "string", "maxLength": 64, "pattern": QUEUE_COMPANION_PATTERN.pattern},
-            "companion": {"type": "string", "maxLength": 64, "pattern": QUEUE_COMPANION_PATTERN.pattern},
-            "task_kind": {"type": "string", "enum": ["implementation", "review", "research", "maintenance", "general"]},
-        },
-        [],
-    ),
-    _tool(
-        "queue_control",
-        "Control Task Queue",
-        "Pause or resume the selected queue as a route operator. Stop an active job, cancel or "
-        "skip a pending or queued job, or reorder a pending or queued job by priority. Use its public job_id. "
-        "Repeat the same arguments and request_id to read the outcome. A stop_requested outcome "
-        "records intent. Read get_task for the job's final execution receipt.",
-        {
-            "action": {"type": "string", "enum": list(QUEUE_CONTROL_ACTIONS)},
-            "request_id": {"type": "string", "minLength": 1, "maxLength": 128},
-            "environment": {"type": "string", "description": "Authorized environment. Defaults to your configured route."},
-            "job_id": {"type": "string", "description": "Public qjob ID for job actions."},
-            "priority": {"type": "integer", "minimum": -100, "maximum": 100,
-                         "description": "Required for reorder. Higher values run first, then FIFO."},
-        },
-        ["action", "request_id"],
-    ),
-]
-
-QUEUE_MCP_TOOL_NAMES = {tool["name"] for tool in QUEUE_MCP_TOOLS}
 
 
-def _advertised_tools(
-    *, include_queue_tools: bool = False,
-    include_autonomy_tools: bool = False,
-    autonomy_only: bool = False,
-    autonomy_broker_only: bool = False,
-    environment_choices: list[str] | None = None,
-) -> list[dict[str, Any]]:
+def _advertised_tools() -> list[dict[str, Any]]:
     # ChatGPT's connector setup rejects the full tool list when it cannot
     # validate an output schema.  Keep discovery reliably available by
     # default; operators with a host that supports output schemas can opt in
     # with MCP_OMIT_OUTPUT_SCHEMAS=0.
-    tools = list(BROKER_TOOLS) if autonomy_broker_only else (list(AUTONOMY_TOOLS) if autonomy_only else MCP_TOOLS + (QUEUE_MCP_TOOLS if include_queue_tools else []))
-    if include_autonomy_tools and not autonomy_only:
-        tools += AUTONOMY_TOOLS
-    if include_queue_tools and environment_choices is not None:
-        tools = [dict(tool) for tool in tools]
-        for tool in tools:
-            if tool["name"] not in {"queue_task", "list_jobs", "queue_control"}:
-                continue
-            schema = dict(tool["inputSchema"])
-            properties = dict(schema["properties"])
-            if environment_choices:
-                properties["environment"] = {**properties["environment"], "enum": list(environment_choices)}
-            else:
-                properties.pop("environment", None)
-            tool["inputSchema"] = {**schema, "properties": properties}
+    tools = list(MCP_TOOLS)
     if os.environ.get("MCP_OMIT_OUTPUT_SCHEMAS", "1") == "0":
         return tools
     return [{k: v for k, v in tool.items() if k != "outputSchema"} for tool in tools]
@@ -2404,168 +2214,17 @@ def _handle_rpc(
         return _rpc_result(request_id, {})
 
     if method == "tools/list":
-        include_queue = bool(
-            app.state.queue_store is not None
-            and verified_caller.queue_authorized
-            and verified_caller.queue_route
-        )
-        allowed_environment_choices = [
-            environment
-            for environment, route in settings.queue_environment_routes.items()
-            if route in verified_caller.queue_routes
-            and any(worker.route == route for worker in settings.queue_workers)
-        ]
-        return _rpc_result(
-            request_id,
-            {"tools": _advertised_tools(
-                include_queue_tools=include_queue,
-                include_autonomy_tools=app.state.autonomy_gateway is not None,
-                autonomy_only=app.state.autonomy_only,
-                autonomy_broker_only=app.state.autonomy_broker_only,
-                environment_choices=allowed_environment_choices,
-            )},
-        )
-
-    # The per-turn endpoint exposes only its exact broker tool allowlist.
-    # Generic MCP resources must never inherit the underlying Companions file
-    # or profile namespace merely because the same HTTP server hosts it.
-    if app.state.autonomy_broker_only and method in {"resources/list", "resources/templates/list"}:
-        return _rpc_result(request_id, {"resources": []} if method=="resources/list" else {"resourceTemplates": []})
-    if app.state.autonomy_broker_only and method in {"resources/read", "resources/subscribe"}:
-        return _rpc_error(request_id, -32003, "turn capabilities cannot access MCP resources")
+        return _rpc_result(request_id, {"tools": _advertised_tools()})
 
     if method == "tools/call":
         if not isinstance(params, dict):
             return _rpc_error(request_id, -32602, "tools/call params must be an object")
         name = params.get("name")
         arguments = params.get("arguments") or {}
-        if (name not in MCP_TOOL_NAMES and name not in QUEUE_MCP_TOOL_NAMES
-                and not (app.state.autonomy_gateway and name in AUTONOMY_TOOL_NAMES)):
-            return _rpc_error(request_id, -32602, f"unknown tool {name!r}")
-        if app.state.autonomy_only and name not in AUTONOMY_TOOL_NAMES:
-            return _rpc_error(request_id, -32602, f"unknown tool {name!r}")
-        if app.state.autonomy_broker_only and name not in BROKER_TOOL_NAMES:
+        if name not in MCP_TOOL_NAMES:
             return _rpc_error(request_id, -32602, f"unknown tool {name!r}")
         if not isinstance(arguments, dict):
             return _rpc_error(request_id, -32602, "tool arguments must be an object")
-
-        # `closeout` exists in both public MCP surfaces. Route it to the
-        # autonomy implementation only in the isolated autonomy endpoints;
-        # ordinary Companions MCP retains its existing two-phase closeout.
-        autonomy_call=(name in AUTONOMY_TOOL_NAMES and app.state.autonomy_gateway is not None
-            and (name not in MCP_TOOL_NAMES or app.state.autonomy_only or app.state.autonomy_broker_only))
-        if autonomy_call:
-            gateway: AutonomyMCPGateway | None = app.state.autonomy_gateway
-            if gateway is None:
-                return _rpc_error(request_id, -32602, f"unknown tool {name!r}")
-            try:
-                return _rpc_result(request_id, _tool_result(
-                    gateway.call(verified_caller.principal_id, name, arguments,
-                                 verified_caller.session_id,verified_caller.autonomy_run_id,
-                                 verified_caller.autonomy_turn_id,
-                                 verified_caller.autonomy_capability_id)))
-            except GatewayError as exc:
-                return _rpc_result(request_id, {
-                    "content": [{"type": "text", "text": exc.detail}],
-                    "isError": True,
-                    "structuredContent": {"error": {"code": exc.code, "detail": exc.detail}},
-                })
-            except (KeyError, TypeError, ValueError) as exc:
-                return _rpc_result(request_id, {
-                    "content": [{"type": "text", "text": str(exc)}],
-                    "isError": True,
-                    "structuredContent": {"error": {"code": "invalid_input", "detail": str(exc)}},
-                })
-
-        if name in QUEUE_MCP_TOOL_NAMES:
-            started = time.time()
-            queue_store: QueueRelayStore | None = app.state.queue_store
-            if (
-                queue_store is None
-                or not verified_caller.queue_authorized
-                or not verified_caller.queue_route
-            ):
-                elapsed_ms = int((time.time() - started) * 1000)
-                LOGGER.warning(
-                    "mcp_queue_call name=%s principal=%s session=%s outcome=forbidden elapsed_ms=%s",
-                    name, verified_caller.principal_id, verified_caller.session_id or "-", elapsed_ms,
-                )
-                return _rpc_result(
-                    request_id,
-                    _tool_error("caller is not authorized for queue access", 403),
-                )
-            try:
-                try:
-                    selected_route = _select_queue_route(settings, verified_caller, name, arguments)
-                except PermissionError as exc:
-                    LOGGER.warning(
-                        "mcp_queue_call name=%s principal=%s session=%s outcome=route_forbidden",
-                        name, verified_caller.principal_id, verified_caller.session_id or "-",
-                    )
-                    return _rpc_result(request_id, _tool_error(str(exc), 403))
-                store_arguments = arguments
-                if name in {"list_jobs", "queue_control"}:
-                    store_arguments = {key: value for key, value in arguments.items() if key != "environment"}
-                list_routes = ((selected_route,) if arguments.get("environment") is not None
-                               else tuple(dict.fromkeys((selected_route, *verified_caller.queue_routes))))
-                value = queue_store.principal(
-                    verified_caller.principal_id,
-                    selected_route,
-                    name,
-                    store_arguments,
-                    list_routes=list_routes,
-                    route_operator=verified_caller.queue_operator,
-                    route_controls_enabled=selected_route in settings.queue_control_routes,
-                )
-                elapsed_ms = int((time.time() - started) * 1000)
-                if name == "list_jobs":
-                    LOGGER.info(
-                        "mcp_queue_call name=%s principal=%s session=%s count=%s offset=%s outcome=ok elapsed_ms=%s",
-                        name, verified_caller.principal_id, verified_caller.session_id or "-",
-                        len(value["items"]), value["offset"], elapsed_ms,
-                    )
-                elif name == "queue_control":
-                    LOGGER.info("mcp_queue_control principal=%s route=%s control_id=%s action=%s state=%s",
-                                verified_caller.principal_id, selected_route, value["control_id"],
-                                value["action"], value["state"])
-                else:
-                    LOGGER.info(
-                        "mcp_queue_call name=%s principal=%s session=%s route=%s environment=%s job_id=%s request_id=%s delivery_state=%s state=%s outcome=ok elapsed_ms=%s",
-                        name,
-                        verified_caller.principal_id,
-                        verified_caller.session_id or "-",
-                        selected_route,
-                        arguments.get("environment") or "default",
-                        value["job_id"],
-                        value["request_id"],
-                        value["delivery_state"],
-                        value["state"] or "-",
-                        elapsed_ms,
-                    )
-                return _rpc_result(request_id, _tool_result(value))
-            except PermissionError as e:
-                return _rpc_result(request_id, _tool_error(str(e), 403))
-            except QueueConflict as e:
-                elapsed_ms = int((time.time() - started) * 1000)
-                LOGGER.warning(
-                    "mcp_queue_call name=%s principal=%s session=%s outcome=conflict elapsed_ms=%s",
-                    name, verified_caller.principal_id, verified_caller.session_id or "-", elapsed_ms,
-                )
-                return _rpc_result(request_id, _tool_error(str(e), 409))
-            except LookupError as e:
-                elapsed_ms = int((time.time() - started) * 1000)
-                LOGGER.warning(
-                    "mcp_queue_call name=%s principal=%s session=%s outcome=not_found elapsed_ms=%s",
-                    name, verified_caller.principal_id, verified_caller.session_id or "-", elapsed_ms,
-                )
-                return _rpc_result(request_id, _tool_error(str(e), 404))
-            except (KeyError, TypeError, ValueError) as e:
-                elapsed_ms = int((time.time() - started) * 1000)
-                LOGGER.warning(
-                    "mcp_queue_call name=%s principal=%s session=%s outcome=bad_args elapsed_ms=%s",
-                    name, verified_caller.principal_id, verified_caller.session_id or "-", elapsed_ms,
-                )
-                return _rpc_result(request_id, _tool_error(str(e), 400))
 
         started = time.time()
         profile_id = _safe_profile(arguments)
@@ -2613,17 +2272,11 @@ def create_mcp_app(
     admin_verify: AdminVerifyFn | None = None,
     queue_store: QueueRelayStore | None = None,
     queue_clock: Callable[[], float] | None = None,
-    autonomy_gateway: AutonomyMCPGateway | None = None,
-    autonomy_only: bool = False,
-    autonomy_broker_only: bool = False,
 ) -> FastAPI:
     settings = settings or MCPSettings.from_env()
     _validate_queue_credentials(settings)
     app = FastAPI(title="Profile OS Remote MCP", version=SERVER_VERSION)
     app.state.settings = settings
-    app.state.autonomy_gateway = autonomy_gateway
-    app.state.autonomy_only = autonomy_only
-    app.state.autonomy_broker_only = autonomy_broker_only
     app.state.staging_queue = StagingQueue.from_env()
     app.state.oauth = oauth_state or OAuthState(
         state_file=os.environ.get("MCP_OAUTH_STATE_FILE"))
@@ -2999,21 +2652,6 @@ def create_mcp_app(
         if origin_error:
             return origin_error
         auth_error, caller = _authenticate_mcp_caller(settings, request)
-        if auth_error and app.state.autonomy_broker_only and app.state.autonomy_gateway is not None:
-            header=request.headers.get("authorization","")
-            token=header[7:] if header.startswith("Bearer ") else ""
-            identity = (
-                await run_in_threadpool(
-                    app.state.autonomy_gateway.service.authenticate_turn_token, token
-                )
-                if token else None
-            )
-            if identity:
-                caller=AuthenticatedCaller(principal_id=identity["principal_id"],
-                    auth_method="turn_capability",session_id=identity["session_id"],
-                    autonomy_run_id=identity["run_id"],autonomy_turn_id=identity["turn"],
-                    autonomy_capability_id=identity["capability_id"])
-                auth_error=None
         if auth_error:
             return auth_error
 
@@ -3076,8 +2714,6 @@ def create_mcp_app(
             response = await run_in_threadpool(
                 staging.dispatch, message, caller, lambda: _handle_rpc(message, app, caller),
             )
-        elif app.state.autonomy_only or app.state.autonomy_broker_only:
-            response = await run_in_threadpool(_handle_rpc, message, app, caller)
         else:
             response = _handle_rpc(message, app, caller)
         if initializing:
