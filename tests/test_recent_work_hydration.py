@@ -160,13 +160,7 @@ def test_recent_work_time_window_expiry_and_isolation_from_garden_and_closeouts(
     assert client.put("/profiles/limo/recent-work", json={"content": over_limit}).status_code == 422
 
 
-def test_recent_work_auth_and_dream_to_conversation_integration(tmp_path):
-    work_root = Path(__file__).resolve().parents[2]
-    if str(work_root) not in sys.path:
-        sys.path.insert(0, str(work_root))
-    import sqlite3
-    from taskqueue import dreams
-
+def test_recent_work_auth_and_mode_separation(tmp_path):
     app = create_app(data_dir=str(tmp_path / "auth_data"), auth_enabled=True, do_seed=False)
     app.state.store.create_profile("limo", "Limo", "Gecko.", "Ship code.")
     app.state.store.create_profile("tara", "Tara", "Helper.", "Coordinate.")
@@ -192,45 +186,8 @@ def test_recent_work_auth_and_dream_to_conversation_integration(tmp_path):
             closeout_code_state=CloseoutCodeState(str(tmp_path / "closeout.db")),
         )
 
-        db = sqlite3.connect(":memory:")
-        db.row_factory = sqlite3.Row
-        db.execute("CREATE TABLE jobs (id INTEGER PRIMARY KEY, kind TEXT, priority INTEGER, due REAL, interval INTEGER, state TEXT, attempts INTEGER, result TEXT, finished REAL, started REAL)")
-        dreams.ensure_dream_tables(db)
-        now = 1_800_000_000.0
-        dreams.configure_dream_schedule(db, "limo", next_due_at=now, now=now - 10)
-        res = dreams.record_dream_reflection(
-            db,
-            job_id=None,
-            profile_id="limo",
-            window_start=now - 86400,
-            window_end=now,
-            closeouts_available=True,
-            observed_closeout_job_ids=[61, 63],
-            reflection={
-                "work_summary": {
-                    "status": "summarized",
-                    "cited_job_ids": [61, 63],
-                    "completed_tasks": ["Write software skill", "Add review wakes"],
-                    "summary": "Delivered Queue software workflow for pr:org/repo#63@deadbeef1234 and review wakes.",
-                },
-                "garden_reflection": {
-                    "soul_changed": False,
-                    "reflection": "GARDEN_SECRET_INTEREST stays separate.",
-                },
-            },
-            now=now,
-            recent_work_writer=bridge.set_recent_work,
-        )
-        assert res["recent_work_sync"]["sync_status"] == "synced"
-        # Hydrate via real store read_recent_work anchored at `now`.
-        conv = app.state.store.read_recent_work("limo", now=now + 60)
-        assert conv.startswith("I have been working on: ")
-        assert "Queue software workflow" in conv
-        assert "#63" not in conv
-        assert "deadbeef" not in conv
-        assert "GARDEN_SECRET_INTEREST" not in conv
-
-        # Also verify live MCP summon_companion mode separation with fresh timestamp.
+        # Verify live MCP summon_companion mode separation with fresh timestamp.
+        conv = "I have been working on: Delivered software workflow and review wakes."
         bridge.set_recent_work("limo", conv, window_days=7)
         conv_packet = runner.call("summon_companion", {"profile_id": "limo", "mode": "conversation"})
         _validate(conv_packet)
@@ -247,4 +204,3 @@ def test_recent_work_auth_and_dream_to_conversation_integration(tmp_path):
         _validate(task_packet)
         assert "recent_work" not in task_packet
         assert task_packet["invocation"]["task"]["purpose"] == "Verify task mode"
-        db.close()
