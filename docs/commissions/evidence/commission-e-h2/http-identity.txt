@@ -1,0 +1,16 @@
+============================= test session starts ==============================
+platform linux -- Python 3.14.4, pytest-9.2.0, pluggy-1.7.0 -- /home/agent/tasks-companionSystem/.venv/bin/python
+cachedir: .pytest_cache
+rootdir: /home/agent/worktrees/companions-mcp-h1-h2
+plugins: anyio-4.16.0
+collecting ... collected 7 items / 6 deselected / 1 selected
+
+tests/test_toolbox_backend_contracts.py::test_backend_identity_cannot_be_overridden_by_payload_or_headers[create_queue_backend_app] PASSED
+
+=============================== warnings summary ===============================
+../../tasks-companionSystem/.venv/lib/python3.14/site-packages/starlette/testclient.py:45
+  /home/agent/tasks-companionSystem/.venv/lib/python3.14/site-packages/starlette/testclient.py:45: DeprecationWarning: The anyio.abc.BlockingPortal alias is deprecated, use anyio.from_thread.BlockingPortal instead.
+    _PortalFactoryType = Callable[[], AbstractContextManager[anyio.abc.BlockingPortal]]
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+================== 1 passed, 6 deselected, 1 warning in 5.36s ==================

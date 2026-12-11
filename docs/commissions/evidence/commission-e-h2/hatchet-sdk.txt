@@ -1,0 +1,12 @@
+................................................................s        [100%]
+=============================== warnings summary ===============================
+tests/test_autonomy_native_hatchet.py::test_build_schedule_entry_worker_real_sdk_146_construction
+  /home/agent/worktrees/companions-mcp-h1-h2/tests/test_autonomy_native_hatchet.py:392: DeprecationWarning: The slot_config property is internal and should not be used directly. It will be removed in v2.0.0.
+    assert worker.slot_config.get("default") == 1
+
+tests/test_autonomy_native_hatchet.py::test_build_schedule_entry_worker_real_sdk_146_construction
+  /home/agent/worktrees/companions-mcp-h1-h2/tests/test_autonomy_native_hatchet.py:393: DeprecationWarning: The slot_config property is internal and should not be used directly. It will be removed in v2.0.0.
+    assert worker.slot_config.get("durable") == 0
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+64 passed, 1 skipped, 2 warnings in 19.44s

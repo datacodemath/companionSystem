@@ -5,6 +5,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
+import pytest
 
 from profile_os.autonomy_mcp import AUTONOMY_TOOL_NAMES, BROKER_TOOL_NAMES
 from profile_os.autonomy_runtime import create_isolated_gateway_app
@@ -196,3 +198,84 @@ def test_isolated_gateway_app_toolbox_autonomy_and_broker_separation() -> None:
         )
         assert broker_list.status_code == 200
         assert {t["name"] for t in broker_list.json()["result"]["tools"]} == BROKER_TOOL_NAMES
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("factory", [create_mcp_app, create_queue_backend_app])
+async def test_all_worker_routes_share_authorization_and_relay_state(tmp_path, factory):
+    settings = _queue_settings(tmp_path)
+    settings.queue_lease_seconds = 2
+    settings.queue_stale_seconds = 3
+    now = [1000.0]
+    app = factory(settings=settings, queue_clock=lambda: now[0])
+    assert app.state.queue_store.lease_seconds == 2
+    assert app.state.queue_store.stale_seconds == 3
+    owner = {"Authorization": "Bearer queue-caller-token"}
+    worker = {"Authorization": "Bearer worker-token"}
+    paths = {f"/queue/worker/{op}" for op in (
+        "control", "claim", "ack", "status", "heartbeat", "uncertain", "reconcile")}
+    assert paths <= {route.path for route in app.routes}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+        for path in paths:
+            assert (await client.post(path, json={"version": 1})).status_code == 401
+            assert (await client.post(path, headers=owner, json={"version": 1})).status_code == 403
+            assert (await client.post(path, headers=worker, json=[])).status_code == 400
+
+        async def call(op, **payload):
+            response = await client.post(f"/queue/worker/{op}", headers=worker,
+                                   json={"version": 1, **payload})
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        queued = await client.post("/mcp/queue", headers=owner, json={
+            "tool": "queue_task", "request_id": "all-routes", "task": "Relay fixture"})
+        assert queued.status_code == 200
+        claim, = (await call("claim", limit=1))["claims"]
+        now[0] += 3
+        assert (await call("uncertain", limit=1))["uncertain"][0]["bridge_id"] == claim["bridge_id"]
+        await call("reconcile", bridge_id=claim["bridge_id"], resolution="bind_existing", job_id=42)
+        # Repeated ACK of the same delivered binding is idempotent.
+        await call("ack", bridge_id=claim["bridge_id"], lease_id=claim["lease_id"], job_id=42)
+        await call("status", bridge_id=claim["bridge_id"], job_id=42, snapshot={
+            "id": 42, "priority": 5, "state": "done", "attempts": 1,
+            "result": {"status": "completed"}, "finished": now[0]})
+        await call("heartbeat", worker_state="idle", queued_local=0, running_local=0)
+        assert (await call("control"))["control"] is None
+        fetched = await client.post("/mcp/queue", headers=owner, json={
+            "tool": "get_task", "job_id": queued.json()["job_id"]})
+        assert fetched.json()["state"] == "done"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("factory", [create_mcp_app, create_queue_backend_app])
+async def test_backend_identity_cannot_be_overridden_by_payload_or_headers(tmp_path, factory):
+    settings = _queue_settings(tmp_path)
+    settings.queue_callers.append(QueueCallerBinding("other-token", "other", "other-route"))
+    settings.queue_operator_owners = ["toolbox-owner"]
+    app = factory(settings=settings)
+    owner = {"Authorization": "Bearer queue-caller-token"}
+    other = {"Authorization": "Bearer other-token", "X-Principal-Id": "toolbox-owner",
+             "X-Requester": "toolbox-owner"}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+        job = (await client.post("/mcp/queue", headers=owner, json={
+            "tool": "queue_task", "request_id": "private", "task": "Owner job",
+            "companion": "limo", "requester": "rita"})).json()
+        for args in ({"job_id": job["job_id"]}, {"request_id": "private"}):
+            assert (await client.post("/mcp/queue", headers=other,
+                               json={"tool": "get_task", **args})).status_code == 404
+        assert (await client.post("/mcp/queue", headers=other, json={
+            "tool": "list_jobs"})).json()["items"] == []
+        assert (await client.post("/mcp/queue", headers=other, json={
+            "tool": "queue_control", "action": "pause", "request_id": "spoof"})).status_code == 403
+        assert (await client.post("/mcp/queue", headers=other, json={
+            "tool": "queue_task", "task": "spoof", "request_id": "bad-route",
+            "environment": "production"})).status_code == 403
+        assert (await client.post("/mcp/queue", headers=other, json={
+            "tool": "queue_task", "task": "spoof", "request_id": "bad-owner",
+            "principal_id": "toolbox-owner"})).status_code == 400
+        assert (await client.post("/mcp/queue", headers={"Authorization": "Bearer worker-token"},
+                           json={"tool": "list_jobs"})).status_code == 403
