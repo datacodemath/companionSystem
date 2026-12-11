@@ -2866,6 +2866,10 @@ def create_mcp_app(
             )
         return Response(content=encoded, status_code=200, media_type="application/json")
 
+    from .queue_http import install_toolbox_queue_route
+
+    install_toolbox_queue_route(app, settings=settings)
+
     @app.post("/queue/worker/control")
     async def queue_worker_control(request: Request):
         return await _handle_worker_request(request, "control")

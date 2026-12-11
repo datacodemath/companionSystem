@@ -8,12 +8,245 @@ existing implementation, while autonomy_project_grants are the explicit bridge.
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import threading
 from typing import Any
 
-from .autonomy_mcp import build_autonomy_gateway, build_turn_broker_gateway
+from fastapi import FastAPI, Request, Response
+from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
+
+from .autonomy_mcp import (
+    AUTONOMY_TOOLS,
+    AUTONOMY_TOOL_NAMES,
+    BROKER_TOOLS,
+    BROKER_TOOL_NAMES,
+    AutonomyMCPGateway,
+    GatewayError,
+    build_autonomy_gateway,
+    build_turn_broker_gateway,
+)
 from .autonomy_native_hatchet import PinnedHatchetAdapter
 from .autonomy_store import PostgresAutonomyService
+
+
+def _create_autonomy_mcp_app(
+    *,
+    gateway: AutonomyMCPGateway,
+    settings: Any = None,
+    oauth_state: Any = None,
+    broker_only: bool = False,
+) -> FastAPI:
+    """Build a standalone FastAPI app for isolated Autonomy MCP or turn-broker MCP.
+
+    This keeps autonomy MCP completely decoupled from `profile_os.mcp_server`'s
+    31 companion-native tools while reusing its OAuth/bearer caller resolution
+    and exposing `POST /mcp/autonomy` for Toolbox MCP's `autonomy_api` backend.
+    """
+    from .mcp_server import (
+        AuthenticatedCaller,
+        MCP_PROTOCOL_VERSION,
+        MCPSettings,
+        OAuthState,
+        SERVER_VERSION,
+        SUPPORTED_PROTOCOL_VERSIONS,
+        _authenticate_mcp_caller,
+        _rpc_error,
+        _rpc_result,
+        _tool_result,
+    )
+
+    resolved_settings = settings or MCPSettings.from_env()
+    app = FastAPI(
+        title="Autonomy Turn Broker MCP" if broker_only else "Autonomy Operator MCP",
+        version=SERVER_VERSION,
+    )
+    app.state.settings = resolved_settings
+    app.state.oauth = oauth_state or OAuthState(
+        state_file=os.environ.get("MCP_OAUTH_STATE_FILE")
+    )
+    app.state.autonomy_gateway = gateway
+    app.state.autonomy_only = not broker_only
+    app.state.autonomy_broker_only = broker_only
+
+    @app.get("/health", name="health")
+    async def health():
+        return {"status": "ok", "service": "autonomy-broker" if broker_only else "autonomy-mcp"}
+
+    def _handle_autonomy_rpc(message: dict[str, Any], caller: AuthenticatedCaller) -> dict[str, Any] | None:
+        if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+            return _rpc_error(None, -32600, "invalid JSON-RPC 2.0 request")
+        method = message.get("method")
+        request_id = message.get("id")
+        params = message.get("params") or {}
+        if not isinstance(method, str):
+            return _rpc_error(request_id, -32600, "missing method")
+
+        if method == "notifications/initialized":
+            return None
+        if method == "ping":
+            return _rpc_result(request_id, {})
+        if method == "initialize":
+            requested = params.get("protocolVersion") if isinstance(params, dict) else None
+            version = requested if requested in SUPPORTED_PROTOCOL_VERSIONS else MCP_PROTOCOL_VERSION
+            return _rpc_result(
+                request_id,
+                {
+                    "protocolVersion": version,
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": {
+                        "name": "autonomy-broker-mcp" if broker_only else "autonomy-mcp",
+                        "version": SERVER_VERSION,
+                    },
+                },
+            )
+        if method == "tools/list":
+            tools = list(BROKER_TOOLS) if broker_only else list(AUTONOMY_TOOLS)
+            return _rpc_result(request_id, {"tools": tools})
+
+        if broker_only and method in {"resources/list", "resources/templates/list"}:
+            return _rpc_result(
+                request_id,
+                {"resources": []} if method == "resources/list" else {"resourceTemplates": []},
+            )
+        if broker_only and method in {"resources/read", "resources/subscribe"}:
+            return _rpc_error(request_id, -32003, "turn capabilities cannot access MCP resources")
+
+        if method == "tools/call":
+            if not isinstance(params, dict):
+                return _rpc_error(request_id, -32602, "tools/call params must be an object")
+            name = params.get("name")
+            arguments = params.get("arguments") or {}
+            allowed = BROKER_TOOL_NAMES if broker_only else AUTONOMY_TOOL_NAMES
+            if name not in allowed:
+                return _rpc_error(request_id, -32602, f"unknown tool {name!r}")
+            if not isinstance(arguments, dict):
+                return _rpc_error(request_id, -32602, "tool arguments must be an object")
+            try:
+                value = gateway.call(
+                    caller.principal_id,
+                    name,
+                    arguments,
+                    caller.session_id,
+                    caller.autonomy_run_id,
+                    caller.autonomy_turn_id,
+                    caller.autonomy_capability_id,
+                )
+                return _rpc_result(request_id, _tool_result(value))
+            except GatewayError as exc:
+                return _rpc_result(
+                    request_id,
+                    {
+                        "content": [{"type": "text", "text": exc.detail}],
+                        "isError": True,
+                        "structuredContent": {"error": {"code": exc.code, "detail": exc.detail}},
+                    },
+                )
+            except (KeyError, TypeError, ValueError) as exc:
+                return _rpc_result(
+                    request_id,
+                    {
+                        "content": [{"type": "text", "text": str(exc)}],
+                        "isError": True,
+                        "structuredContent": {"error": {"code": "invalid_input", "detail": str(exc)}},
+                    },
+                )
+        return _rpc_error(request_id, -32601, f"method not found: {method}")
+
+    async def _authenticate(request: Request) -> tuple[Response | None, AuthenticatedCaller | None]:
+        if broker_only:
+            header = request.headers.get("authorization", "")
+            token = header[7:] if header.startswith("Bearer ") else ""
+            identity = (
+                await run_in_threadpool(gateway.service.authenticate_turn_token, token)
+                if token
+                else None
+            )
+            if identity:
+                return None, AuthenticatedCaller(
+                    principal_id=identity["principal_id"],
+                    auth_method="turn_capability",
+                    session_id=identity["session_id"],
+                    autonomy_run_id=identity["run_id"],
+                    autonomy_turn_id=identity["turn"],
+                    autonomy_capability_id=identity["capability_id"],
+                )
+            return JSONResponse({"error": "unauthorized"}, status_code=401), None
+        return _authenticate_mcp_caller(resolved_settings, request)
+
+    @app.api_route("/mcp", methods=["GET", "POST"], name="mcp_endpoint")
+    async def mcp_endpoint(request: Request):
+        auth_error, caller = await _authenticate(request)
+        if auth_error is not None or caller is None:
+            return auth_error or JSONResponse({"error": "unauthorized"}, status_code=401)
+        if request.method == "GET":
+            return JSONResponse({"status": "ok", "protocolVersion": MCP_PROTOCOL_VERSION})
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(_rpc_error(None, -32700, "parse error"), status_code=400)
+        response = await run_in_threadpool(_handle_autonomy_rpc, body, caller)
+        if response is None:
+            return Response(status_code=202)
+        return JSONResponse(response)
+
+    if not broker_only:
+        @app.post("/mcp/autonomy", name="toolbox_autonomy_backend")
+        async def toolbox_autonomy_backend(request: Request):
+            """Internal HTTP backend contract for Toolbox MCP `autonomy_api`."""
+            auth_error, caller = await _authenticate(request)
+            if auth_error is not None or caller is None:
+                return auth_error or JSONResponse({"error": "unauthorized"}, status_code=401)
+            try:
+                payload = await request.json()
+            except Exception:
+                return JSONResponse(
+                    {"error": {"code": "invalid_json", "detail": "request body must be valid JSON"}},
+                    status_code=400,
+                )
+            if not isinstance(payload, dict):
+                return JSONResponse(
+                    {"error": {"code": "invalid_input", "detail": "request body must be a JSON object"}},
+                    status_code=400,
+                )
+            tool_name = payload.get("tool")
+            if not isinstance(tool_name, str) or tool_name not in AUTONOMY_TOOL_NAMES:
+                return JSONResponse(
+                    {"error": {"code": "unknown_tool", "detail": f"unknown autonomy tool {tool_name!r}"}},
+                    status_code=404,
+                )
+            arguments = {k: v for k, v in payload.items() if k != "tool"}
+            try:
+                result = await run_in_threadpool(
+                    gateway.call,
+                    caller.principal_id,
+                    tool_name,
+                    arguments,
+                    caller.session_id,
+                    caller.autonomy_run_id,
+                    caller.autonomy_turn_id,
+                    caller.autonomy_capability_id,
+                )
+                return JSONResponse(result, status_code=200)
+            except GatewayError as exc:
+                status_map = {
+                    "forbidden": 403,
+                    "not_found": 404,
+                    "conflict": 409,
+                    "invalid_input": 400,
+                }
+                return JSONResponse(
+                    {"error": {"code": exc.code, "detail": exc.detail}},
+                    status_code=status_map.get(exc.code, 400),
+                )
+            except (KeyError, TypeError, ValueError) as exc:
+                return JSONResponse(
+                    {"error": {"code": "invalid_input", "detail": str(exc)}},
+                    status_code=400,
+                )
+
+    return app
 
 
 def build_runtime(*, hatchet: Any, coordinator: Any, coordinator_input_model: Any,
@@ -33,14 +266,13 @@ def create_isolated_mcp_app(*, hatchet: Any, coordinator: Any,
         canonical_task_model: Any, canonical_output_model: Any = None, cleanup_verifier: Any = None,
         settings: Any = None, oauth_state: Any = None,broker_route_refresher:Any=None):
     """Return a separate authenticated MCP app that advertises only autonomy tools."""
-    from .mcp_server import create_mcp_app
     service,gateway=build_runtime(hatchet=hatchet,coordinator=coordinator,
         coordinator_input_model=coordinator_input_model,
         schedule_entry_name=schedule_entry_name,canonical_task_model=canonical_task_model,
         canonical_output_model=canonical_output_model,
         cleanup_verifier=cleanup_verifier,broker_route_refresher=broker_route_refresher)
-    app=create_mcp_app(settings=settings,oauth_state=oauth_state,
-        autonomy_gateway=gateway,autonomy_only=True)
+    app=_create_autonomy_mcp_app(gateway=gateway,settings=settings,
+        oauth_state=oauth_state,broker_only=False)
     app.state.autonomy_service=service
     return app
 
@@ -50,15 +282,14 @@ def create_turn_broker_mcp_app(*, hatchet: Any, coordinator: Any,
         canonical_task_model: Any, canonical_output_model: Any = None, cleanup_verifier: Any = None,
         settings: Any = None, oauth_state: Any = None,broker_route_refresher:Any=None):
     """Build the per-turn MCP endpoint; it accepts only a persisted bearer capability."""
-    from .mcp_server import create_mcp_app
     native=PinnedHatchetAdapter(hatchet,coordinator,coordinator_input_model,
         schedule_entry_name=schedule_entry_name,cleanup_verifier=cleanup_verifier)
     service=PostgresAutonomyService.from_env(native_adapter=native,
         canonical_task_model=canonical_task_model,canonical_output_model=canonical_output_model,
         broker_route_refresher=broker_route_refresher)
     gateway=build_turn_broker_gateway(service,canonical_task_model)
-    app=create_mcp_app(settings=settings,oauth_state=oauth_state,
-        autonomy_gateway=gateway,autonomy_broker_only=True)
+    app=_create_autonomy_mcp_app(gateway=gateway,settings=settings,
+        oauth_state=oauth_state,broker_only=True)
     app.state.autonomy_service=service
     return app
 
@@ -73,15 +304,14 @@ def create_isolated_gateway_app(*, service: PostgresAutonomyService,
     distinct from the operator's Companions OAuth policy. Worker RPC remains
     on the private app and uses the existing Companions worker matcher.
     """
-    from .mcp_server import create_mcp_app
     from .autonomy_worker_http import install_worker_routes
 
     operator_gateway=build_autonomy_gateway(service,canonical_task_model)
-    operator=create_mcp_app(settings=settings,oauth_state=oauth_state,
-        autonomy_gateway=operator_gateway,autonomy_only=True)
-    broker=create_mcp_app(settings=settings,oauth_state=oauth_state,
-        autonomy_gateway=build_turn_broker_gateway(service,canonical_task_model),
-        autonomy_broker_only=True)
+    operator=_create_autonomy_mcp_app(gateway=operator_gateway,settings=settings,
+        oauth_state=oauth_state,broker_only=False)
+    broker=_create_autonomy_mcp_app(
+        gateway=build_turn_broker_gateway(service,canonical_task_model),
+        settings=settings,oauth_state=oauth_state,broker_only=True)
     operator.mount("/broker",broker)
     install_worker_routes(operator,service=service,settings=settings,grants=worker_grants,
         canonical_task_model=canonical_task_model,canonical_output_model=canonical_output_model,
