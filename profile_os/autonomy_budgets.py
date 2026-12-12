@@ -140,10 +140,15 @@ class RootBudgetGuard:
 
     @classmethod
     def finish(cls, conn, attempt_id, *, disposition, receipt_hash, terminal_receipt_verified=False,
-               verified_not_started=False):
+               verified_not_started=False, admission_contention=False):
         if (disposition not in {"complete", "unknown", "not_started_failed"}
-                or not isinstance(receipt_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", receipt_hash)):
+                or not isinstance(receipt_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", receipt_hash)
+                or type(admission_contention) is not bool):
             raise GatewayError("invalid_input", "verified attempt disposition and receipt required")
+        if admission_contention and (disposition != "not_started_failed"
+                                     or verified_not_started is not True
+                                     or terminal_receipt_verified is not True):
+            raise GatewayError("indeterminate", "admission contention requires verified not-started terminal receipt")
         binding=conn.execute("SELECT run_id FROM autonomy_turn_admissions WHERE attempt_id=%s",(attempt_id,)).fetchone()
         if not binding:
             raise GatewayError("not_found", "attempt admission not found")
@@ -169,5 +174,6 @@ class RootBudgetGuard:
             if row["turn_counted"]:
                 conn.execute("UPDATE autonomy_root_budgets SET turns_used=turns_used-1 WHERE root_run_id=%s",(root,))
                 conn.execute("UPDATE autonomy_turn_admissions SET turn_counted=false WHERE attempt_id=%s",(attempt_id,))
-            conn.execute("INSERT INTO autonomy_infra_failures(attempt_id,run_id) VALUES(%s,%s) ON CONFLICT DO NOTHING",
-                         (attempt_id, row["run_id"]))
+            if not admission_contention:
+                conn.execute("INSERT INTO autonomy_infra_failures(attempt_id,run_id) VALUES(%s,%s) ON CONFLICT DO NOTHING",
+                             (attempt_id, row["run_id"]))

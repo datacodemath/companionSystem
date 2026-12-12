@@ -2347,3 +2347,235 @@ def test_cancel_denies_foreign_and_unknown_before_taking_root_lock(service, monk
         assert conn.execute("select count(*) n from autonomy_commands").fetchone()['n'] == before
         row = conn.execute("select state,admission_closed from autonomy_runs where run_id=%s", (root['run_id'],)).fetchone()
         assert row['state'] == 'accepted' and row['admission_closed'] is False
+
+
+def _make_prestart_receipt(*, status="blocked", error=None, provider_started=False):
+    receipt = {
+        "contract_version": "1.0",
+        "execution_id": str(uuid.uuid4()),
+        "input_sha256": "a" * 64,
+        "status": status,
+        "session_id": None,
+        "result": None,
+        "structured_result": None,
+        "task_outcome": status if status in {"done", "partial", "blocked", "failed"} else None,
+        "result_validation": {"status": "not_requested", "schema_sha256": None, "errors": []},
+        "result_is_partial": False,
+        "error": error,
+        "execution_metadata": {
+            "receipt_state": "terminal",
+            "receipt_persisted": True,
+            "provider_started": provider_started,
+        },
+        "requested_session_id": None,
+        "observed_session_id": None,
+    }
+    raw = json.dumps(receipt, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    return raw, hashlib.sha256(raw).hexdigest()
+
+
+def test_verified_host_slot_busy_refunds_turn_without_consuming_infra_failure_budget(service):
+    svc, connect, _ = service
+    live = PostgresAutonomyService(
+        connect,
+        canonical_task_model=CanonicalTaskInput,
+        canonical_output_model=_MODULE.TaskOutput,
+        fixture_receipts_allowed=False,
+    )
+    run = admit(svc)
+    with connect() as conn:
+        conn.execute("update autonomy_runs set state='running' where run_id=%s", (run["run_id"],))
+
+    for attempt_no in (1, 2, 3):
+        aid = str(uuid.uuid4())
+        live.start_attempt({
+            "attempt_id": aid, "run_id": run["run_id"], "turn": 0, "attempt_no": attempt_no,
+            "observed_profile": "trace", "profile_mode": "workbench", "hydration_mode": "workbench",
+            "sandbox_id": f"busy-sandbox-{attempt_no}",
+            "requested_route": {"model": "gpt-5.4-mini", "reasoning_effort": "low"},
+            "cleanup_state": "prepared", "provider_started": False,
+        })
+        admission = live.admit_provider_turn(run["run_id"], 0, aid)
+        assert admission["new"] is True
+        live.authorize_provider_launch(aid)
+        with connect() as conn:
+            assert conn.execute(
+                "select turns_used from autonomy_root_budgets where root_run_id=%s", (run["run_id"],)
+            ).fetchone()["turns_used"] == 1
+        raw, digest = _make_prestart_receipt(
+            status="blocked",
+            error={"code": "host_slot_busy", "message": "slot occupied", "details": {}},
+        )
+        live.finish_provider_attempt(
+            aid, disposition="not_started_failed", receipt_hash=digest,
+            receipt_body_b64=base64.b64encode(raw).decode(),
+            finished_at=datetime.now(timezone.utc),
+            cleanup_state="clean", domain_status="blocked", failure_code="host_slot_busy",
+        )
+        # Immutable receipt check: replacing the persisted receipt for the same attempt fails.
+        other_raw, other_digest = _make_prestart_receipt(
+            status="blocked",
+            error={"code": "host_slot_busy", "message": "tampered", "details": {}},
+        )
+        with pytest.raises(GatewayError) as conflict:
+            live.finish_provider_attempt(
+                aid, disposition="not_started_failed", receipt_hash=other_digest,
+                receipt_body_b64=base64.b64encode(other_raw).decode(),
+                finished_at=datetime.now(timezone.utc),
+                cleanup_state="clean", domain_status="blocked", failure_code="host_slot_busy",
+            )
+        assert conflict.value.code == "conflict"
+        with connect() as conn:
+            assert conn.execute(
+                "select turns_used from autonomy_root_budgets where root_run_id=%s", (run["run_id"],)
+            ).fetchone()["turns_used"] == 0
+            assert conn.execute(
+                "select count(*) n from autonomy_infra_failures where run_id=%s", (run["run_id"],)
+            ).fetchone()["n"] == 0
+            stored = conn.execute(
+                "select receipt_hash, body from autonomy_attempt_receipts where attempt_id=%s", (aid,)
+            ).fetchone()
+            assert stored["receipt_hash"] == digest and bytes(stored["body"]) == raw
+
+    # A 4th attempt after 3 contention retries is still admitted cleanly.
+    aid4 = str(uuid.uuid4())
+    live.start_attempt({
+        "attempt_id": aid4, "run_id": run["run_id"], "turn": 0, "attempt_no": 4,
+        "observed_profile": "trace", "profile_mode": "workbench", "hydration_mode": "workbench",
+        "sandbox_id": "busy-sandbox-4",
+        "requested_route": {"model": "gpt-5.4-mini", "reasoning_effort": "low"},
+        "cleanup_state": "prepared", "provider_started": False,
+    })
+    assert live.admit_provider_turn(run["run_id"], 0, aid4)["new"] is True
+
+
+def test_caller_supplied_host_slot_busy_label_without_receipt_evidence_counts_as_infra_failure(service):
+    svc, connect, _ = service
+    live = PostgresAutonomyService(
+        connect,
+        canonical_task_model=CanonicalTaskInput,
+        canonical_output_model=_MODULE.TaskOutput,
+        fixture_receipts_allowed=False,
+    )
+    run = admit(svc)
+    with connect() as conn:
+        conn.execute("update autonomy_runs set state='running' where run_id=%s", (run["run_id"],))
+
+    spoofed_cases = [
+        ("blocked", {"code": "autonomy_hydration_failed", "message": "not busy", "details": {}}),
+        ("failed", {"code": "host_slot_busy", "message": "wrong status", "details": {}}),
+    ]
+    for attempt_no, (status, error) in enumerate(spoofed_cases, start=1):
+        aid = str(uuid.uuid4())
+        live.start_attempt({
+            "attempt_id": aid, "run_id": run["run_id"], "turn": 0, "attempt_no": attempt_no,
+            "observed_profile": "trace", "profile_mode": "workbench", "hydration_mode": "workbench",
+            "sandbox_id": f"spoof-sandbox-{attempt_no}",
+            "requested_route": {"model": "gpt-5.4-mini", "reasoning_effort": "low"},
+            "cleanup_state": "prepared", "provider_started": False,
+        })
+        assert live.admit_provider_turn(run["run_id"], 0, aid)["new"] is True
+        live.authorize_provider_launch(aid)
+        raw, digest = _make_prestart_receipt(status=status, error=error)
+        live.finish_provider_attempt(
+            aid, disposition="not_started_failed", receipt_hash=digest,
+            receipt_body_b64=base64.b64encode(raw).decode(),
+            finished_at=datetime.now(timezone.utc),
+            cleanup_state="clean", domain_status="blocked",
+            failure_code="host_slot_busy",  # caller-supplied label must NOT bypass receipt check
+        )
+
+    with connect() as conn:
+        assert conn.execute(
+            "select count(*) n from autonomy_infra_failures where run_id=%s", (run["run_id"],)
+        ).fetchone()["n"] == 2
+        assert conn.execute(
+            "select turns_used from autonomy_root_budgets where root_run_id=%s", (run["run_id"],)
+        ).fetchone()["turns_used"] == 0
+
+    aid3 = str(uuid.uuid4())
+    live.start_attempt({
+        "attempt_id": aid3, "run_id": run["run_id"], "turn": 0, "attempt_no": 3,
+        "observed_profile": "trace", "profile_mode": "workbench", "hydration_mode": "workbench",
+        "sandbox_id": "spoof-sandbox-3",
+        "requested_route": {"model": "gpt-5.4-mini", "reasoning_effort": "low"},
+        "cleanup_state": "prepared", "provider_started": False,
+    })
+    with pytest.raises(GatewayError) as exhausted:
+        live.admit_provider_turn(run["run_id"], 0, aid3)
+    assert exhausted.value.code == "budget_exhausted"
+
+
+def test_host_slot_busy_still_enforces_root_deadline_on_readmission(service):
+    svc, connect, _ = service
+    live = PostgresAutonomyService(
+        connect,
+        canonical_task_model=CanonicalTaskInput,
+        canonical_output_model=_MODULE.TaskOutput,
+        fixture_receipts_allowed=False,
+    )
+    run = admit(svc)
+    with connect() as conn:
+        conn.execute("update autonomy_runs set state='running' where run_id=%s", (run["run_id"],))
+
+    aid1 = str(uuid.uuid4())
+    live.start_attempt({
+        "attempt_id": aid1, "run_id": run["run_id"], "turn": 0, "attempt_no": 1,
+        "observed_profile": "trace", "profile_mode": "workbench", "hydration_mode": "workbench",
+        "sandbox_id": "deadline-sandbox-1",
+        "requested_route": {"model": "gpt-5.4-mini", "reasoning_effort": "low"},
+        "cleanup_state": "prepared", "provider_started": False,
+    })
+    assert live.admit_provider_turn(run["run_id"], 0, aid1)["new"] is True
+    live.authorize_provider_launch(aid1)
+    raw, digest = _make_prestart_receipt(
+        status="blocked",
+        error={"code": "host_slot_busy", "message": "slot occupied", "details": {}},
+    )
+    live.finish_provider_attempt(
+        aid1, disposition="not_started_failed", receipt_hash=digest,
+        receipt_body_b64=base64.b64encode(raw).decode(),
+        finished_at=datetime.now(timezone.utc),
+        cleanup_state="clean", domain_status="blocked", failure_code="host_slot_busy",
+    )
+
+    with connect() as conn:
+        conn.execute(
+            "update autonomy_root_budgets set deadline_at=now()-interval '1 second' where root_run_id=%s",
+            (run["run_id"],),
+        )
+
+    aid2 = str(uuid.uuid4())
+    live.start_attempt({
+        "attempt_id": aid2, "run_id": run["run_id"], "turn": 0, "attempt_no": 2,
+        "observed_profile": "trace", "profile_mode": "workbench", "hydration_mode": "workbench",
+        "sandbox_id": "deadline-sandbox-2",
+        "requested_route": {"model": "gpt-5.4-mini", "reasoning_effort": "low"},
+        "cleanup_state": "prepared", "provider_started": False,
+    })
+    with pytest.raises(GatewayError) as expired:
+        live.admit_provider_turn(run["run_id"], 0, aid2)
+    assert expired.value.code == "budget_exhausted"
+
+
+def test_root_budget_guard_rejects_unverified_admission_contention_flag(service):
+    from profile_os.autonomy_budgets import RootBudgetGuard
+    svc, connect, _ = service
+    run = admit(svc)
+    aid = str(uuid.uuid4())
+    with connect() as conn:
+        conn.execute("update autonomy_runs set state='running' where run_id=%s", (run["run_id"],))
+        RootBudgetGuard.admit_turn(conn, run["run_id"], 0, aid)
+        for kwargs, expected_code in [
+            ({"disposition": "not_started_failed", "terminal_receipt_verified": False,
+              "verified_not_started": True, "admission_contention": True}, "indeterminate"),
+            ({"disposition": "not_started_failed", "terminal_receipt_verified": True,
+              "verified_not_started": False, "admission_contention": True}, "indeterminate"),
+            ({"disposition": "complete", "terminal_receipt_verified": True,
+              "verified_not_started": True, "admission_contention": True}, "indeterminate"),
+            ({"disposition": "not_started_failed", "terminal_receipt_verified": True,
+              "verified_not_started": True, "admission_contention": "yes"}, "invalid_input"),
+        ]:
+            with pytest.raises(GatewayError) as exc:
+                RootBudgetGuard.finish(conn, aid, receipt_hash="b" * 64, **kwargs)
+            assert exc.value.code == expected_code

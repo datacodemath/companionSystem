@@ -2853,12 +2853,20 @@ class PostgresAutonomyService:
             if not attempt: raise GatewayError("not_found","attempt not found")
             if receipt is not None and receipt.get("session_id") is not None and receipt.get("session_id")!=attempt["provider_session_id"]:
                 raise GatewayError("conflict","receipt session does not match observed provider session")
+            verified_admission_contention=False
             if disposition=="not_started_failed":
                 metadata=receipt.get("execution_metadata",{}) if receipt else {}
-                verified_not_started=(receipt is not None and metadata.get("provider_started") is False
+                verified_not_started=(receipt is not None and terminal_verified
+                    and metadata.get("provider_started") is False
+                    and receipt.get("session_id") is None
                     and attempt["provider_started"] is False and attempt["provider_pid"] is None
                     and attempt["provider_session_id"] is None)
                 if not verified_not_started: raise GatewayError("indeterminate","provider start cannot be ruled out from trusted receipt evidence")
+                error=receipt.get("error")
+                verified_admission_contention=(
+                    receipt.get("status")=="blocked"
+                    and isinstance(error,dict)
+                    and error.get("code")=="host_slot_busy")
             cleanup_verified=False
             cleanup_proof=None
             if verified_not_started:
@@ -2894,7 +2902,8 @@ class PostgresAutonomyService:
             elif disposition!="not_started_failed":
                 cleanup_state="unknown"
             RootBudgetGuard.finish(conn,attempt_id,disposition=disposition,receipt_hash=receipt_hash,
-                terminal_receipt_verified=terminal_verified,verified_not_started=verified_not_started)
+                terminal_receipt_verified=terminal_verified,verified_not_started=verified_not_started,
+                admission_contention=verified_admission_contention)
             if raw is not None:
                 existing=conn.execute("SELECT receipt_hash,body FROM autonomy_attempt_receipts WHERE attempt_id=%s FOR UPDATE",(attempt_id,)).fetchone()
                 if existing:
