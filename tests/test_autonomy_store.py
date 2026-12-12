@@ -2706,6 +2706,8 @@ def test_native_worker_registration_busy_busy_then_success_uses_real_store_numbe
         connect, canonical_task_model=CanonicalTaskInput,
         canonical_output_model=_MODULE.TaskOutput, fixture_receipts_allowed=False)
     run = admit(svc, "native-worker-busy-busy-success")
+    # The gateway binds open_turn_capability to the worker, not the submitter.
+    svc.grant_project("fixture-worker", "garden", ["spawn"], ["trace"])
     coordinator_id = "native-worker-coordinator-success"
     with connect() as conn:
         run_state = conn.execute(
