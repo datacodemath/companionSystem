@@ -308,6 +308,7 @@ def test_development_executor_round_trip_against_companions_app(tmp_path, monkey
         "blocker": "A required interface is unavailable" if outcome == "blocked" else None,
         "remaining_work": "Finish the review" if outcome == "partial" else None,
         "result": '{"answer":"reference bodies received"}',
+        "subtasks": [],
     }
     stub = tmp_path / "codex"
     stub.write_text(f"#!{sys.executable}\n" + dedent(f"""
