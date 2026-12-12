@@ -146,6 +146,14 @@ CREATE TABLE IF NOT EXISTS autonomy_attempts (
  provider_pid integer,
  UNIQUE(run_id,turn,attempt_no)
 );
+CREATE TABLE IF NOT EXISTS autonomy_native_attempt_registrations (
+ attempt_id uuid PRIMARY KEY, run_id uuid NOT NULL REFERENCES autonomy_runs(run_id),
+ turn integer NOT NULL CHECK(turn BETWEEN 0 AND 63),
+ attempt_no integer NOT NULL CHECK(attempt_no > 0),
+ native_activity_id text NOT NULL UNIQUE, coordinator_run_id text NOT NULL,
+ registered_at timestamptz NOT NULL DEFAULT now(),
+ UNIQUE(run_id,turn,attempt_no)
+);
 -- Worker checkpoint calls are proposals. They become visible project
 -- versions only from the verified turn commit transaction below.
 CREATE TABLE IF NOT EXISTS autonomy_checkpoint_candidates (
@@ -2621,6 +2629,87 @@ class PostgresAutonomyService:
         if elapsed < 0:
             return {"value":None,"unavailable":True,"reason":"incomplete"}
         return {"value":int(elapsed*1000),"unavailable":False,"source":"postgres timestamps"}
+
+    def register_native_attempt(self, run_id: str, turn: int, attempt_id: str,
+                                native_activity_id: str, coordinator_run_id: str) -> dict[str, int]:
+        """Transactionally bind a trusted native activity to its logical-turn attempt number."""
+        try:
+            if (not isinstance(run_id, str) or str(uuid.UUID(run_id)) != run_id
+                    or not isinstance(attempt_id, str) or str(uuid.UUID(attempt_id)) != attempt_id):
+                raise ValueError
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise GatewayError("invalid_input", "native attempt UUID binding is invalid") from exc
+        if (type(turn) is not int or not 0 <= turn < 64
+                or not isinstance(native_activity_id, str) or not native_activity_id
+                or len(native_activity_id) > 512 or native_activity_id != native_activity_id.strip()
+                or "\0" in native_activity_id
+                or not isinstance(coordinator_run_id, str) or not coordinator_run_id
+                or len(coordinator_run_id) > 512 or coordinator_run_id != coordinator_run_id.strip()
+                or "\0" in coordinator_run_id):
+            raise GatewayError("invalid_input", "native attempt binding is invalid")
+
+        from .autonomy_budgets import RootBudgetGuard
+        with self.connect() as conn:
+            # This shared root lock serializes every allocation in a logical
+            # run, including retries, across independent gateway processes.
+            RootBudgetGuard._lock(conn, run_id)
+            run = conn.execute("SELECT native_run_id FROM autonomy_runs WHERE run_id=%s", (run_id,)).fetchone()
+            if not run or run["native_run_id"] != coordinator_run_id:
+                raise GatewayError("conflict", "native coordinator does not match the stored run binding")
+            if conn.execute("SELECT 1 FROM autonomy_turns WHERE run_id=%s AND turn=%s",
+                            (run_id, turn)).fetchone():
+                raise GatewayError("conflict", "logical turn is already committed")
+
+            registered = conn.execute("""SELECT attempt_id,run_id,turn,attempt_no,
+                    native_activity_id,coordinator_run_id
+                FROM autonomy_native_attempt_registrations
+                WHERE native_activity_id=%s OR attempt_id=%s""",
+                (native_activity_id, attempt_id)).fetchall()
+            if registered:
+                if (len(registered) == 1
+                        and str(registered[0]["attempt_id"]) == attempt_id
+                        and str(registered[0]["run_id"]) == run_id
+                        and registered[0]["turn"] == turn
+                        and registered[0]["native_activity_id"] == native_activity_id
+                        and registered[0]["coordinator_run_id"] == coordinator_run_id):
+                    return {"attempt_no": registered[0]["attempt_no"]}
+                raise GatewayError("conflict", "native activity identity is already bound differently")
+
+            existing_attempts = conn.execute("""SELECT attempt_id,run_id,turn,attempt_no,native_activity_id
+                FROM autonomy_attempts WHERE native_activity_id=%s OR attempt_id=%s""",
+                (native_activity_id, attempt_id)).fetchall()
+            if existing_attempts:
+                if (len(existing_attempts) != 1
+                        or str(existing_attempts[0]["attempt_id"]) != attempt_id
+                        or str(existing_attempts[0]["run_id"]) != run_id
+                        or existing_attempts[0]["turn"] != turn
+                        or existing_attempts[0]["native_activity_id"] != native_activity_id):
+                    raise GatewayError("conflict", "attempt identity is already bound differently")
+                attempt_no = existing_attempts[0]["attempt_no"]
+                number_binding = conn.execute("""SELECT attempt_id,native_activity_id,coordinator_run_id
+                    FROM autonomy_native_attempt_registrations
+                    WHERE run_id=%s AND turn=%s AND attempt_no=%s""",
+                    (run_id, turn, attempt_no)).fetchone()
+                if number_binding:
+                    raise GatewayError("conflict", "attempt number is already bound to another native activity")
+                conn.execute("""INSERT INTO autonomy_native_attempt_registrations
+                    (attempt_id,run_id,turn,attempt_no,native_activity_id,coordinator_run_id)
+                    VALUES(%s,%s,%s,%s,%s,%s)""",
+                    (attempt_id, run_id, turn, attempt_no, native_activity_id, coordinator_run_id))
+                return {"attempt_no": attempt_no}
+
+            allocated = conn.execute("""SELECT GREATEST(
+                    COALESCE((SELECT max(attempt_no) FROM autonomy_native_attempt_registrations
+                        WHERE run_id=%s AND turn=%s),0),
+                    COALESCE((SELECT max(attempt_no) FROM autonomy_attempts
+                        WHERE run_id=%s AND turn=%s),0)) + 1 AS attempt_no""",
+                (run_id, turn, run_id, turn)).fetchone()
+            attempt_no = allocated["attempt_no"]
+            conn.execute("""INSERT INTO autonomy_native_attempt_registrations
+                (attempt_id,run_id,turn,attempt_no,native_activity_id,coordinator_run_id)
+                VALUES(%s,%s,%s,%s,%s,%s)""",
+                (attempt_id, run_id, turn, attempt_no, native_activity_id, coordinator_run_id))
+            return {"attempt_no": attempt_no}
 
     def start_attempt(self, attempt: dict) -> None:
         """Idempotently record trusted worker attempt metadata before provider start."""

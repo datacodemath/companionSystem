@@ -24,6 +24,7 @@ PARAMETERS = {
     "commit_turn": ("value", "task", "output", "receipt_ref"),
     "bind_root_native": ("run_id", "native_run_id"),
     "bind_child_native": ("child_run_id", "native_run_id", "native_parent_run_id"),
+    "register_native_attempt": ("run_id", "turn", "attempt_id", "native_activity_id", "coordinator_run_id"),
     "start_attempt": ("attempt",),
     "check_attempt_stop": ("attempt_id",),
     "get_release_pins": ("run_id",),

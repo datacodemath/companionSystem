@@ -2579,3 +2579,258 @@ def test_root_budget_guard_rejects_unverified_admission_contention_flag(service)
             with pytest.raises(GatewayError) as exc:
                 RootBudgetGuard.finish(conn, aid, receipt_hash="b" * 64, **kwargs)
             assert exc.value.code == expected_code
+
+
+def _bind_native_root_for_attempt_registration(connect, run_id, coordinator_id="native-root-registration"):
+    with connect() as conn:
+        conn.execute("UPDATE autonomy_runs SET state='running',native_run_id=%s WHERE run_id=%s",
+                     (coordinator_id, run_id))
+    return coordinator_id
+
+
+def test_native_attempt_registration_allocates_replays_and_fences_second_launch(service):
+    svc, connect, _ = service
+    run = admit(svc, "native-attempt-registration-replay")
+    coordinator_id = _bind_native_root_for_attempt_registration(connect, run["run_id"])
+    activity_id = "native-activity-registration-one"
+    attempt_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"autonomy-attempt:{activity_id}"))
+
+    registration = svc.register_native_attempt(run["run_id"], 0, attempt_id, activity_id, coordinator_id)
+    assert registration == {"attempt_no": 1}
+    assert svc.register_native_attempt(
+        run["run_id"], 0, attempt_id, activity_id, coordinator_id) == registration
+    svc.start_attempt({
+        "attempt_id": attempt_id, "run_id": run["run_id"], "turn": 0,
+        "attempt_no": registration["attempt_no"], "native_activity_id": activity_id,
+        "cleanup_state": "prepared", "provider_started": False,
+    })
+    assert svc.admit_provider_turn(run["run_id"], 0, attempt_id)["new"] is True
+    svc.authorize_provider_launch(attempt_id)
+
+    # A transport replay for the exact identity returns its original number;
+    # the existing launch admission rejects another provider start.
+    replay = svc.register_native_attempt(run["run_id"], 0, attempt_id, activity_id, coordinator_id)
+    assert replay == registration
+    svc.start_attempt({
+        "attempt_id": attempt_id, "run_id": run["run_id"], "turn": 0,
+        "attempt_no": replay["attempt_no"], "native_activity_id": activity_id,
+        "cleanup_state": "prepared", "provider_started": False,
+    })
+    assert svc.admit_provider_turn(run["run_id"], 0, attempt_id)["new"] is False
+
+    second_activity = "native-activity-registration-two"
+    second_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"autonomy-attempt:{second_activity}"))
+    assert svc.register_native_attempt(
+        run["run_id"], 0, second_id, second_activity, coordinator_id) == {"attempt_no": 2}
+
+
+def test_native_attempt_registration_rejects_conflicting_activity_attempt_and_coordinator_bindings(service):
+    svc, connect, _ = service
+    run = admit(svc, "native-attempt-registration-conflicts")
+    coordinator_id = _bind_native_root_for_attempt_registration(connect, run["run_id"])
+    activity_id = "native-activity-registration-conflict"
+    attempt_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"autonomy-attempt:{activity_id}"))
+    assert svc.register_native_attempt(run["run_id"], 0, attempt_id, activity_id, coordinator_id) == {
+        "attempt_no": 1}
+
+    with pytest.raises(GatewayError) as activity_conflict:
+        svc.register_native_attempt(run["run_id"], 0, str(uuid.uuid4()), activity_id, coordinator_id)
+    assert activity_conflict.value.code == "conflict"
+
+    with pytest.raises(GatewayError) as attempt_conflict:
+        svc.register_native_attempt(
+            run["run_id"], 0, attempt_id, "different-native-activity", coordinator_id)
+    assert attempt_conflict.value.code == "conflict"
+
+    with pytest.raises(GatewayError) as coordinator_conflict:
+        svc.register_native_attempt(
+            run["run_id"], 0, attempt_id, activity_id, "different-native-coordinator")
+    assert coordinator_conflict.value.code == "conflict"
+
+    with connect() as conn:
+        assert conn.execute(
+            "SELECT count(*) AS n FROM autonomy_native_attempt_registrations WHERE run_id=%s",
+            (run["run_id"],)).fetchone()["n"] == 1
+        assert conn.execute(
+            "SELECT count(*) AS n FROM autonomy_attempts WHERE run_id=%s",
+            (run["run_id"],)).fetchone()["n"] == 0
+
+
+def test_concurrent_native_attempt_registrations_receive_distinct_numbers(service):
+    svc, connect, _ = service
+    run = admit(svc, "native-attempt-registration-concurrent")
+    coordinator_id = _bind_native_root_for_attempt_registration(connect, run["run_id"])
+    identities = [
+        (str(uuid.uuid5(uuid.NAMESPACE_URL, f"autonomy-attempt:concurrent-{index}")),
+         f"native-activity-concurrent-{index}")
+        for index in range(12)
+    ]
+
+    def register(identity):
+        attempt_id, activity_id = identity
+        return svc.register_native_attempt(
+            run["run_id"], 0, attempt_id, activity_id, coordinator_id)["attempt_no"]
+
+    with ThreadPoolExecutor(max_workers=len(identities)) as workers:
+        allocated = list(workers.map(register, identities))
+
+    assert sorted(allocated) == list(range(1, len(identities) + 1))
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT attempt_no,native_activity_id FROM autonomy_native_attempt_registrations "
+            "WHERE run_id=%s AND turn=0 ORDER BY attempt_no", (run["run_id"],)).fetchall()
+    assert [row["attempt_no"] for row in rows] == list(range(1, len(identities) + 1))
+    assert {row["native_activity_id"] for row in rows} == {activity for _, activity in identities}
+
+
+def test_native_worker_registration_busy_busy_then_success_uses_real_store_numbers(service, monkeypatch):
+    from types import SimpleNamespace
+    from fastapi import FastAPI
+
+    worker_root_value = os.environ.get("AUTONOMY_TASK_SYSTEM_SOURCE")
+    if not worker_root_value:
+        pytest.skip("AUTONOMY_TASK_SYSTEM_SOURCE is required for the combined worker/store regression")
+    worker_root = Path(worker_root_value)
+    if not worker_root.is_dir():
+        pytest.skip("AUTONOMY_TASK_SYSTEM_SOURCE is not a directory")
+    for source in (worker_root, worker_root / "vendor" / "task-system-executor"):
+        if str(source) not in sys.path:
+            sys.path.insert(0, str(source))
+    import httpx
+    import autonomy_hatchet
+    from autonomy_worker_runtime import AttemptLifecycle, TurnContextLoader
+    from profile_os.autonomy_worker_http import WorkerGatewayClient, WorkerGrant, install_worker_routes
+
+    svc, connect, _ = service
+    live = PostgresAutonomyService(
+        connect, canonical_task_model=CanonicalTaskInput,
+        canonical_output_model=_MODULE.TaskOutput, fixture_receipts_allowed=False)
+    run = admit(svc, "native-worker-busy-busy-success")
+    coordinator_id = "native-worker-coordinator-success"
+    with connect() as conn:
+        run_state = conn.execute(
+            "SELECT deadline_at FROM autonomy_root_budgets WHERE root_run_id=%s",
+            (run["run_id"],)).fetchone()
+        conn.execute("UPDATE autonomy_runs SET state='running',native_run_id=%s WHERE run_id=%s",
+                     (coordinator_id, run["run_id"]))
+    monkeypatch.setenv("AUTONOMY_TURN_CAPABILITY_KEY", "fixture-native-registration-key")
+
+    operations = frozenset({
+        "load_turn_context", "register_native_attempt", "start_attempt",
+        "admit_provider_turn", "record_native_status", "open_turn_capability",
+        "record_hydration", "authorize_provider_launch", "record_provider_pid",
+        "record_effective_route", "finish_provider_attempt", "append_attempt_usage",
+    })
+    app = FastAPI()
+    install_worker_routes(
+        app, service=live, settings=SimpleNamespace(),
+        grants={("pilot", "agent"): WorkerGrant(
+            "isolated", "fixture-worker", frozenset({"garden"}), operations)},
+        canonical_task_model=CanonicalTaskInput, canonical_output_model=_MODULE.TaskOutput,
+        binding_matcher=lambda _settings, token: (
+            SimpleNamespace(route="pilot", worker_id="agent") if token == "fixture-worker" else None))
+
+    with TestClient(app) as rpc:
+        def transport(request):
+            response = rpc.request(request.method, request.url.path,
+                headers={"Authorization": request.headers["authorization"],
+                         "Content-Type": request.headers.get("content-type", "application/json")},
+                content=request.content)
+            return httpx.Response(response.status_code, headers=dict(response.headers),
+                                  content=response.content, request=request)
+
+        gateway = WorkerGatewayClient(
+            "https://gateway.fixture.invalid", "fixture-worker",
+            canonical_task_model=CanonicalTaskInput, transport=httpx.MockTransport(transport))
+        try:
+            turn = autonomy_hatchet.TurnInput(
+                project_id="garden", task_id=run["task_id"], run_id=run["run_id"],
+                root_run_id=run["run_id"], deadline_at=run_state["deadline_at"].isoformat(),
+                depth=0, turn=0, result_refs=[])
+            loader = TurnContextLoader(gateway, "https://broker.fixture.invalid/mcp")
+            lifecycles = []
+            for index in range(3):
+                activity_id = f"native-worker-activity-{index + 1}"
+                _, _, context = loader(turn, SimpleNamespace(
+                    task_run_id=activity_id, parent_workflow_run_id=coordinator_id))
+                lifecycle = AttemptLifecycle(gateway, context.trusted, turn, provider_kind="fixture")
+                started = lifecycle.start()
+                lifecycles.append((lifecycle, started))
+                assert started.attempt_no == index + 1
+                lifecycle("hydrated", {
+                    "attempt_id": started.attempt_id,
+                    "hydration_proof": {"receipt_id": f"fixture-hydration-{index + 1}"},
+                })
+                lifecycle("launch_authorized", {"attempt_id": started.attempt_id})
+
+                if index < 2:
+                    raw, digest = _make_prestart_receipt(
+                        status="blocked",
+                        error={"code": "host_slot_busy", "message": "fixture busy", "details": {}})
+                    lifecycle("receipt_persisted", {
+                        "attempt_id": started.attempt_id,
+                        "receipt_hash": digest,
+                        "receipt_body_b64": base64.b64encode(raw).decode(),
+                        "failure_code": "host_slot_busy",
+                        "failure_detail": "fixture busy",
+                    })
+                else:
+                    pid = 7603
+                    session = "native-worker-success-session"
+                    route = started.requested_route
+                    # The third turn is a provider-free fixture observation sent
+                    # through the worker's real lifecycle RPCs.
+                    lifecycle("provider_started", {
+                        "attempt_id": started.attempt_id, "provider_pid": pid, "supervised": True})
+                    lifecycle("session_observed", {
+                        "attempt_id": started.attempt_id, "provider_session_id": session,
+                        "effective_route_verified": True, "runtime_routes": [route],
+                    })
+                    now = datetime.now(timezone.utc)
+                    invocation = add_usage_evidence({
+                        "invocation_id": "native-worker-success-invocation",
+                        "provider": "openai", "model": route["model"], "observed_at": now.isoformat(),
+                        "tokens_in": {"value": 12, "unavailable": False, "source": "fixture"},
+                        "tokens_out": {"value": 6, "unavailable": False, "source": "fixture"},
+                        "cost_usd": {"value": "0.01", "unavailable": False, "source": "fixture"},
+                        "quota": [{"quota_bucket": "fixture", "unit": "request",
+                                   "consumed": {"value": "1", "unavailable": False, "source": "fixture"}}],
+                        "source": "fixture", "price_version": None,
+                    }, session, index=0)
+                    receipt, _, _ = bound_usage_receipt([invocation], session)
+                    receipt["execution_metadata"].update({
+                        "provider_started": True, "provider_process_supervised": True,
+                        "provider_process_id": pid, "provider_exit_code": 0,
+                        "termination_confirmed": True,
+                    })
+                    raw = json.dumps(receipt, sort_keys=True, separators=(",", ":"),
+                                     ensure_ascii=False).encode()
+                    digest = hashlib.sha256(raw).hexdigest()
+                    lifecycle("receipt_persisted", {
+                        "attempt_id": started.attempt_id, "receipt_hash": digest,
+                        "receipt_body_b64": base64.b64encode(raw).decode(),
+                    })
+                    assert lifecycle.receipt_written is True
+        finally:
+            gateway.close()
+
+    assert [started.attempt_no for _, started in lifecycles] == [1, 2, 3]
+    with connect() as conn:
+        attempts = conn.execute(
+            "SELECT attempt_no,native_activity_id,failure_code,cleanup_state FROM autonomy_attempts "
+            "WHERE run_id=%s AND turn=0 ORDER BY attempt_no", (run["run_id"],)).fetchall()
+        admissions = conn.execute(
+            "SELECT state FROM autonomy_turn_admissions WHERE run_id=%s AND turn=0",
+            (run["run_id"],)).fetchone()
+        registrations = conn.execute(
+            "SELECT attempt_no,native_activity_id FROM autonomy_native_attempt_registrations "
+            "WHERE run_id=%s AND turn=0 ORDER BY attempt_no", (run["run_id"],)).fetchall()
+        infrastructure_failures = conn.execute(
+            "SELECT count(*) AS n FROM autonomy_infra_failures WHERE run_id=%s",
+            (run["run_id"],)).fetchone()["n"]
+    assert [row["attempt_no"] for row in attempts] == [1, 2, 3]
+    assert [row["attempt_no"] for row in registrations] == [1, 2, 3]
+    assert [row["failure_code"] for row in attempts] == ["host_slot_busy", "host_slot_busy", None]
+    assert len({row["native_activity_id"] for row in attempts}) == 3
+    assert admissions["state"] == "complete"
+    assert infrastructure_failures == 0

@@ -86,6 +86,18 @@ def test_worker_project_scope_and_successful_canonical_read():
     assert service.calls==1
 
 
+def test_native_attempt_registration_requires_its_explicit_worker_operation_grant():
+    app,service=app_for()
+    request={"arguments":{"run_id":"run","turn":0,
+        "attempt_id":"00000000-0000-4000-8000-000000000001",
+        "native_activity_id":"native-activity","coordinator_run_id":"native-coordinator"}}
+    with TestClient(app) as client:
+        response=client.post("/autonomy-worker/register_native_attempt",json=request,
+            headers={"Authorization":"Bearer worker-only"})
+    assert response.status_code==403
+    assert service.calls==0
+
+
 def test_worker_context_rpc_preserves_complete_native_replay_binding():
     app=FastAPI();service=Service()
     grant=WorkerGrant("pilot","worker-owner",frozenset({"project"}),frozenset({"load_turn_context"}))
