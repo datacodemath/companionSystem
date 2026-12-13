@@ -913,7 +913,7 @@ class PostgresAutonomyService:
         if len(raw)>self.artifact_limit: raise GatewayError("invalid_input","artifact exceeds size limit")
         digest=hashlib.sha256(raw).hexdigest()
         with self.connect() as conn:
-            attempt=conn.execute("SELECT c.attempt_id,a.observed_profile,a.profile_mode,a.hydration_mode,a.provider_session_id,a.sandbox_id,a.hydration_proof,a.provider_started,a.effective_route_verified,a.cleanup_state,t.persona,r.project_id FROM autonomy_turn_capabilities c JOIN autonomy_attempts a ON a.attempt_id=c.attempt_id JOIN autonomy_runs r USING(run_id) JOIN autonomy_tasks t USING(task_id,project_id) WHERE c.capability_hash=%s AND c.principal_id=%s AND c.session_id=%s AND c.run_id=%s AND c.committed_at IS NULL AND c.expires_at>now() AND c.attempt_id IS NOT NULL",
+            attempt=conn.execute("SELECT c.attempt_id,a.observed_profile,a.profile_mode,a.hydration_mode,a.provider_session_id,a.sandbox_id,a.hydration_proof,a.provider_started,a.effective_route_verified,a.cleanup_state,t.persona,r.project_id FROM autonomy_turn_capabilities c JOIN autonomy_attempts a ON a.attempt_id=c.attempt_id JOIN autonomy_runs r ON r.run_id=c.run_id JOIN autonomy_tasks t ON t.task_id=r.task_id AND t.project_id=r.project_id WHERE c.capability_hash=%s AND c.principal_id=%s AND c.session_id=%s AND c.run_id=%s AND c.committed_at IS NULL AND c.expires_at>now() AND c.attempt_id IS NOT NULL",
                 (capability_id,principal_id,session_id,run_id)).fetchone()
             if not attempt: raise GatewayError("forbidden","artifact requires an active trusted attempt")
             a=self._row_dict(attempt)
