@@ -1811,6 +1811,99 @@ def test_uncertain_cancel_reconciles_verified_cleanup_without_another_native_can
     assert svc.get_run_status('owner', run['run_id'])['state'] == 'cancelled'
 
 
+@pytest.mark.parametrize('case', ['early-session', 'no-session', 'wrong-pid', 'no-cleanup'])
+def test_cancel_reconciles_interrupted_container_without_model_route(service, case):
+    svc, connect, _ = service
+
+    class Native:
+        cancels = 0
+
+        def start_root(self, **kwargs):
+            return {'native_run_id': 'cancelled-container-native'}
+
+        def cancel_subtree(self, **kwargs):
+            self.cancels += 1
+            return {'applied': True, 'cleanup_proven': False}
+
+        def inspect_subtree_cancellation(self, **kwargs):
+            return {'applied': True, 'cleanup_proven': svc.verify_subtree_cleanup(kwargs['run_id'])}
+
+    native = Native()
+    svc.native_adapter = native
+    run_id = admit(svc)['run_id']
+    assert svc.dispatch_outbox_once()
+    attempt_id, sandbox_id = str(uuid.uuid4()), str(uuid.uuid4())
+    svc.start_attempt({'attempt_id': attempt_id, 'run_id': run_id, 'turn': 0, 'attempt_no': 1,
+        'sandbox_id': sandbox_id, 'started_at': datetime.now(timezone.utc),
+        'cleanup_state': 'prepared', 'provider_started': False})
+    svc.admit_provider_turn(run_id, 0, attempt_id)
+    svc.authorize_provider_launch(attempt_id)
+    svc.record_provider_pid(attempt_id, 4812, supervised=True)
+    session = None if case in {'no-session', 'no-cleanup'} else 'thread-observed-by-executor'
+    receipt = {'contract_version': '1.0', 'execution_id': str(uuid.uuid4()), 'input_sha256': 'a' * 64,
+        'status': 'interrupted', 'session_id': session, 'observed_session_id': session,
+        'requested_session_id': None, 'result': None, 'structured_result': None, 'task_outcome': None,
+        'result_is_partial': False, 'error': None,
+        'result_validation': {'status': 'not_requested', 'schema_sha256': None, 'errors': []},
+        'execution_metadata': {'receipt_state': 'terminal', 'receipt_persisted': True,
+            'backend': 'codex-container', 'provider_started': True, 'provider_process_supervised': True,
+            'provider_process_id': 4813 if case == 'wrong-pid' else 4812, 'provider_exit_code': None,
+            'cleanup_confirmed': case != 'no-cleanup', 'termination_confirmed': True,
+            'termination_method': 'podman_resource_absence', 'effective_route_verified': False,
+            'autonomy_role': {'attempt_id': attempt_id, 'sandbox_id': sandbox_id, 'provider_session_id': session}}}
+    raw = json.dumps(receipt).encode()
+    digest = hashlib.sha256(raw).hexdigest()
+    evidence = {'disposition': 'unknown', 'receipt_hash': digest, 'receipt_body_b64': base64.b64encode(raw).decode(),
+                'finished_at': datetime.now(timezone.utc), 'cleanup_state': 'unverified',
+                'failure_code': 'route_unverified'}
+    if case == 'early-session':
+        with pytest.raises(GatewayError, match='session does not match'):
+            svc.finish_provider_attempt(attempt_id, **evidence)
+
+    key = 'cancel-container-without-route'
+    assert svc.cancel_run('owner', run_id, key)['applied_at'] is None
+    assert svc.dispatch_outbox_once()
+    assert not svc.dispatch_outbox_once()
+    with pytest.raises(GatewayError):
+        svc.authorize_provider_launch(attempt_id)
+
+    if case in {'wrong-pid', 'no-cleanup'}:
+        if case == 'wrong-pid':
+            with pytest.raises(GatewayError, match='session does not match'):
+                svc.finish_provider_attempt(attempt_id, **evidence)
+        else:
+            svc.finish_provider_attempt(attempt_id, **evidence)
+        assert not svc.dispatch_outbox_once()
+        assert svc.get_run_status('owner', run_id)['state'] == 'cancelling'
+        assert native.cancels == 1
+        return
+
+    svc.finish_provider_attempt(attempt_id, **evidence)
+    svc.finish_provider_attempt(attempt_id, **evidence)
+    altered = raw + b' '
+    with pytest.raises(GatewayError, match='immutable'):
+        svc.finish_provider_attempt(attempt_id, **{**evidence, 'receipt_hash': hashlib.sha256(altered).hexdigest(),
+            'receipt_body_b64': base64.b64encode(altered).decode()})
+    with pytest.raises(GatewayError, match='immutable'):
+        svc.finish_provider_attempt(attempt_id, **{**evidence, 'receipt_body_b64': None})
+    assert svc.dispatch_outbox_once()
+    assert svc.cancel_run('owner', run_id, key)['applied_at']
+    assert native.cancels == 1
+    assert svc.get_run_status('owner', run_id)['state'] == 'cancelled'
+    stored = svc.get_result('owner', run_id, digest)
+    assert base64.b64decode(stored['body_b64']) == raw
+    with connect() as conn:
+        binding = conn.execute('''SELECT provider_session_id,effective_route_verified,cleanup_verified,ad.state
+            FROM autonomy_attempts JOIN autonomy_turn_admissions ad USING(attempt_id)
+            WHERE attempt_id=%s''', (attempt_id,)).fetchone()
+    assert binding == {'provider_session_id': None, 'effective_route_verified': False,
+                       'cleanup_verified': True, 'state': 'unknown'}
+    candidate = admit(svc, key='after-cancelled-container', task_id='next-container')
+    queue = svc.get_run_status('owner', candidate['run_id'])['queue']
+    assert not queue['cancelling']
+    assert [str(row['run_id']) for row in queue['eligible']] == [candidate['run_id']]
+
+
 def test_queue_reads_real_deadline_dependency_and_active_execution_claim_facts(service):
     svc, connect, _ = service
     expired, producer, consumer, holder, candidate = [admit(svc, key=f'facts-{i}', task_id=f'facts-task-{i}')

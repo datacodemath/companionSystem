@@ -2795,7 +2795,11 @@ class PostgresAutonomyService:
                     if isinstance(proof,str):
                         try: proof=json.loads(proof)
                         except ValueError: return False
-                    if (state!="complete" or not attempt["provider_observed"]
+                    interrupted_container = (state == "unknown" and isinstance(proof, dict)
+                        and proof.get("terminal_status") == "interrupted"
+                        and proof.get("termination_method") == "podman_resource_absence"
+                        and proof.get("termination_confirmed") is True)
+                    if ((state!="complete" and not interrupted_container) or not attempt["provider_observed"]
                             or attempt["cleanup_state"]!="reaped" or not attempt["cleanup_verified"]
                             or type(attempt["provider_pid"]) is not int or attempt["provider_pid"]<=0
                             or not isinstance(proof,dict)
@@ -2937,11 +2941,36 @@ class PostgresAutonomyService:
         with self.connect() as conn:
             admission=conn.execute("SELECT run_id FROM autonomy_turn_admissions WHERE attempt_id=%s",(attempt_id,)).fetchone()
             if not admission: raise GatewayError("not_found","attempt budget admission not found")
-            RootBudgetGuard.lock_root(conn,str(admission["run_id"]))
-            attempt=conn.execute("SELECT provider_started,provider_pid,provider_session_id,effective_route_verified FROM autonomy_attempts WHERE attempt_id=%s FOR UPDATE",(attempt_id,)).fetchone()
+            _, budget, run = RootBudgetGuard.lock_root(conn, str(admission["run_id"]))
+            attempt=conn.execute("SELECT provider_started,provider_pid,provider_session_id,effective_route_verified,sandbox_id FROM autonomy_attempts WHERE attempt_id=%s FOR UPDATE",(attempt_id,)).fetchone()
             if not attempt: raise GatewayError("not_found","attempt not found")
-            if receipt is not None and receipt.get("session_id") is not None and receipt.get("session_id")!=attempt["provider_session_id"]:
+            cancelling = (run["admission_closed"] and budget["root_admission_closed"]
+                and run["state"] in {"cancelling", "cancelled"}
+                and budget["root_state"] in {"cancelling", "cancelled"})
+            metadata = receipt.get("execution_metadata", {}) if receipt is not None else {}
+            pid = metadata.get("provider_process_id")
+            session = receipt.get("session_id") if receipt is not None else None
+            role = metadata.get("autonomy_role")
+            # Container teardown can prove reaping even before a rollout proves the route.
+            # Keep the admission unknown and the session unbound unless actually observed.
+            interrupted_container = (cancelling and disposition == "unknown" and terminal_verified
+                and receipt["status"] == "interrupted" and metadata.get("backend") == "codex-container"
+                and receipt.get("task_outcome") is None and receipt.get("result") is None
+                and receipt.get("structured_result") is None and metadata.get("publication") is None
+                and attempt["provider_started"] and metadata.get("provider_started") is True
+                and metadata.get("provider_process_supervised") is True
+                and type(pid) is int and pid > 0 and pid == attempt["provider_pid"]
+                and metadata.get("cleanup_confirmed") is True and metadata.get("termination_confirmed") is True
+                and metadata.get("termination_method") == "podman_resource_absence"
+                and isinstance(role, dict) and role.get("attempt_id") == str(attempt_id)
+                and role.get("sandbox_id") == str(attempt["sandbox_id"])
+                and role.get("provider_session_id") == session == receipt.get("observed_session_id")
+                and attempt["provider_session_id"] in (None, session))
+            if session is not None and session != attempt["provider_session_id"] and not interrupted_container:
                 raise GatewayError("conflict","receipt session does not match observed provider session")
+            existing = conn.execute("SELECT receipt_hash,body FROM autonomy_attempt_receipts WHERE attempt_id=%s FOR UPDATE", (attempt_id,)).fetchone()
+            if existing and (existing["receipt_hash"] != receipt_hash or bytes(existing["body"]) != raw):
+                raise GatewayError("conflict", "attempt receipt bytes are immutable")
             verified_admission_contention=False
             if disposition=="not_started_failed":
                 metadata=receipt.get("execution_metadata",{}) if receipt else {}
@@ -2963,6 +2992,13 @@ class PostgresAutonomyService:
                 cleanup_state="clean"
                 cleanup_proof={"provider_started":False,"provider_pid":None,"receipt_hash":receipt_hash,
                     "terminal_status":receipt.get("status") if receipt else None}
+            elif interrupted_container:
+                cleanup_verified = True
+                cleanup_state = "reaped"
+                cleanup_proof = {"provider_started": True, "provider_pid": pid,
+                    "provider_process_supervised": True, "termination_confirmed": True,
+                    "terminal_status": "interrupted", "termination_method": "podman_resource_absence",
+                    "receipt_hash": receipt_hash}
             elif attempt["provider_started"]:
                 metadata=receipt.get("execution_metadata",{}) if receipt else {}
                 pid=metadata.get("provider_process_id")
@@ -2993,22 +3029,14 @@ class PostgresAutonomyService:
             RootBudgetGuard.finish(conn,attempt_id,disposition=disposition,receipt_hash=receipt_hash,
                 terminal_receipt_verified=terminal_verified,verified_not_started=verified_not_started,
                 admission_contention=verified_admission_contention)
-            if raw is not None:
-                existing=conn.execute("SELECT receipt_hash,body FROM autonomy_attempt_receipts WHERE attempt_id=%s FOR UPDATE",(attempt_id,)).fetchone()
-                if existing:
-                    old_hash=existing["receipt_hash"] if isinstance(existing,dict) else existing[0]
-                    old_body=existing["body"] if isinstance(existing,dict) else existing[1]
-                    if old_hash!=receipt_hash or bytes(old_body)!=raw:
-                        raise GatewayError("conflict","attempt receipt bytes are immutable")
-                else:
-                    binding=conn.execute("SELECT run_id FROM autonomy_attempts WHERE attempt_id=%s",(attempt_id,)).fetchone()
-                    conn.execute("INSERT INTO autonomy_attempt_receipts(attempt_id,run_id,receipt_hash,body) VALUES(%s,%s,%s,%s)",
-                        (attempt_id,binding["run_id"],receipt_hash,raw))
+            if raw is not None and not existing:
+                conn.execute("INSERT INTO autonomy_attempt_receipts(attempt_id,run_id,receipt_hash,body) VALUES(%s,%s,%s,%s)",
+                    (attempt_id,admission["run_id"],receipt_hash,raw))
             conn.execute("UPDATE autonomy_attempts SET finished_at=%s,cleanup_state=%s,cleanup_verified=%s,cleanup_proof=%s,receipt_hash=%s,domain_status=%s,failure_code=%s,failure_detail=%s WHERE attempt_id=%s",
                 (finished_at,cleanup_state,cleanup_verified,json.dumps(cleanup_proof) if cleanup_proof else None,
                  receipt_hash,domain_status,failure_code,failure_detail,attempt_id))
-            if disposition=="unknown":
-                conn.execute("UPDATE autonomy_runs SET state='uncertain',failure=%s WHERE run_id=(SELECT run_id FROM autonomy_attempts WHERE attempt_id=%s)",
+            if disposition=="unknown" and not cancelling:
+                conn.execute("UPDATE autonomy_runs SET state='uncertain',failure=%s WHERE run_id=(SELECT run_id FROM autonomy_attempts WHERE attempt_id=%s) AND state NOT IN ('cancelling','cancelled')",
                     (json.dumps({"phase":"provider_cleanup","code":"cleanup_unverified",
                         "detail":"terminal receipt was retained but provider process reaping was not verified",
                         "attempt_id":attempt_id,"receipt_hash":receipt_hash}),attempt_id))
