@@ -1,0 +1,10 @@
+# Place within the provisioned operator hostname block.
+@autonomy path /mcp /.well-known/* /oauth/* /health
+handle @autonomy {
+	reverse_proxy https://127.0.0.1:30889 {
+		transport http {
+			tls_trusted_ca_certs /etc/caddy/autonomy-ca.crt
+			tls_server_name 127.0.0.1
+		}
+	}
+}
