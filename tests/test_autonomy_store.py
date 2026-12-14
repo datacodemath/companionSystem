@@ -2272,7 +2272,8 @@ def test_metrics_project_stable_unknown_launch_claim_until_receipt_usage_reconci
     assert pre_metrics["runs"][0]["attempts"][0]["usage"]==[]
 
 
-@pytest.mark.parametrize('defect', [None, 'partial_child', 'receipt', 'child', 'native_parent', 'project', 'cleanup', 'active_sibling'])
+@pytest.mark.parametrize('defect', [None, 'partial_child', 'receipt', 'child', 'native_parent', 'project', 'cleanup', 'active_sibling',
+                                   'native_exception', 'native_exception_bad_receipt', 'native_exception_cancelled'])
 def test_native_join_failure_preserves_partial_without_continuation(service, defect):
     svc, connect, _ = service
     root = admit(svc)
@@ -2300,17 +2301,46 @@ def test_native_join_failure_preserves_partial_without_continuation(service, def
     proof = {'binding': {**binding, **({'project_id': 'foreign'} if defect == 'project' else {})},
              'native_parent_run_id': None, 'child_run_id': str(uuid.uuid4()) if defect == 'child' else child_id,
              'receipt_ref': 'b'*64 if defect == 'receipt' else 'e'*64, 'finished_at': None}
+    native_exception = defect is not None and defect.startswith('native_exception')
+    if native_exception:
+        child_attempt = str(uuid.uuid4())
+        svc.start_attempt({'attempt_id': child_attempt, 'run_id': child_id, 'turn': 0, 'attempt_no': 1,
+            'observed_profile': 'trace', 'profile_mode': 'conversation', 'hydration_mode': 'conversation',
+            'sandbox_id': 'child-fixture', 'requested_route': 'gpt-5.6-luna/medium', 'cleanup_state': 'prepared'})
+        raw = b'{"status":"blocked","error":{"code":"autonomy_hydration_failed","message":"Unavailable"}}'
+        digest = hashlib.sha256(raw).hexdigest() if defect != 'native_exception_bad_receipt' else 'b'*64
+        root_state = 'cancelled' if defect == 'native_exception_cancelled' else 'uncertain'
+        with connect() as conn:
+            conn.execute("update autonomy_runs set state=%s,admission_closed=true,failure=%s where run_id=%s",
+                         (root_state, json.dumps({'code': 'native_failure_cleanup_unknown'}), root['run_id']))
+            conn.execute("update autonomy_runs set state='running',failure=null where run_id=%s", (child_id,))
+            conn.execute("""update autonomy_attempts set finished_at=now(),cleanup_state='clean',
+                cleanup_verified=true,receipt_hash=%s where attempt_id=%s""", (digest, child_attempt))
+            conn.execute("""insert into autonomy_turn_admissions(run_id,turn,root_run_id,attempt_id,state,receipt_hash)
+                values(%s,0,%s,%s,'not_started_failed',%s)""", (child_id, root['run_id'], child_attempt, digest))
+            conn.execute("""insert into autonomy_attempt_receipts(attempt_id,run_id,receipt_hash,body)
+                values(%s,%s,%s,%s)""", (child_attempt, child_id, digest, raw))
+        proof = {'binding': binding, 'native_parent_run_id': None, 'native_join_failed': True, 'finished_at': None}
     class Native:
         def inspect_prerequisite_failure(self, **kw):
             return proof if kw['logical_run_id'] == root['run_id'] else None
+        def inspect_prestart_failure(self, **kw):
+            if native_exception and kw['logical_run_id'] == child_id:
+                assert kw['native_parent_run_id'] == native
+                return {'state': 'failed', 'binding': {'run_id': child_id, 'root_run_id': root['run_id'],
+                    'parent_run_id': root['run_id'], 'task_id': child_id, 'project_id': 'garden'}}
     svc.native_adapter = Native()
     status = svc.get_run_status('owner', root['run_id'])
-    valid = defect in (None, 'partial_child')
-    assert status['state'] == ('blocked' if valid else 'waiting')
+    valid = defect in (None, 'partial_child', 'native_exception')
+    assert status['state'] == ('blocked' if valid else root_state if native_exception else 'waiting')
     if valid:
         assert status['failure']['child_run_id'] == child_id
         if defect == 'partial_child':
             assert status['failure']['child_state'] == 'partial' and status['failure']['cause'] is None
+        elif native_exception:
+            assert status['failure']['cause']['code'] == 'autonomy_hydration_failed'
+            child_status = svc.get_run_status('owner', child_id)
+            assert child_status['state'] == 'failed' and child_status['receipt_hash'] == digest
         else:
             assert status['failure']['cause']['code'] == 'fixture_prerequisite_failure'
         result = svc.get_result('owner', root['run_id'], None)

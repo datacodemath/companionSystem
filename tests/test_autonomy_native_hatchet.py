@@ -220,6 +220,12 @@ def test_prerequisite_failure_reads_completed_bound_coordinator_only(native_pare
     proof = api.inspect_prerequisite_failure(logical_run_id=root, native_run_id=native_id)
     assert proof['child_run_id'] == child and proof['receipt_ref'] == 'e'*64
     assert proof['native_parent_run_id'] == (None if native_parent == '' else native_parent)
+    direct = native.output
+    native.output = {'coordinate': direct}
+    assert api.inspect_prerequisite_failure(logical_run_id=root, native_run_id=native_id) == proof
+    native.output = direct
+    native.status.value = 'FAILED'
+    assert api.inspect_prerequisite_failure(logical_run_id=root, native_run_id=native_id)['native_join_failed']
     native.status.value = 'RUNNING'
     assert api.inspect_prerequisite_failure(logical_run_id=root, native_run_id=native_id) is None
     native.status.value = 'COMPLETED'

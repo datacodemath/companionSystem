@@ -1831,20 +1831,25 @@ class PostgresAutonomyService:
         d.pop("admission_xid", None)
         native_id=d.get("native_run_id")
         inspect_join = getattr(self.native_adapter, "inspect_prerequisite_failure", None)
-        if native_id and inspect_join and d["state"] in {"accepted", "queued", "running", "waiting"}:
+        native_failure_fenced = (d["state"] == "uncertain" and isinstance(d["failure"], dict)
+            and d["failure"].get("code") == "native_failure_cleanup_unknown")
+        if native_id and inspect_join and (native_failure_fenced or d["state"] in {"accepted", "queued", "running", "waiting"}):
             try:
                 joined = inspect_join(logical_run_id=run_id, native_run_id=str(native_id))
             except Exception:
                 joined = None
             if joined and _join_depth < 4:
+                if joined.get("native_join_failed"):
+                    joined = self._observe_failed_native_join(run_id, str(native_id), joined)
                 # Reconcile a completed nested join first, outside the root
                 # transaction. Only stored direct children may be inspected.
-                with self.connect() as conn:
-                    direct = conn.execute("SELECT run_id FROM autonomy_runs WHERE run_id=%s AND parent_run_id=%s AND root_run_id=%s AND project_id=%s",
-                        (joined.get("child_run_id"), run_id, d["root_run_id"], d["project_id"])).fetchone()
-                if direct:
-                    self.get_run_status(principal_id, str(direct["run_id"]), _join_depth=_join_depth + 1)
-                if self._reconcile_prerequisite_failure(run_id, str(native_id), joined):
+                elif joined.get("child_run_id"):
+                    with self.connect() as conn:
+                        direct = conn.execute("SELECT run_id FROM autonomy_runs WHERE run_id=%s AND parent_run_id=%s AND root_run_id=%s AND project_id=%s",
+                            (joined["child_run_id"], run_id, d["root_run_id"], d["project_id"])).fetchone()
+                    if direct:
+                        self.get_run_status(principal_id, str(direct["run_id"]), _join_depth=_join_depth + 1)
+                if joined and self._reconcile_prerequisite_failure(run_id, str(native_id), joined):
                     return self.get_run_status(principal_id, run_id, _join_depth=_join_depth)
         inspect_failure=getattr(self.native_adapter,"inspect_prestart_failure",None)
         if (native_id and d.get("failure") is None and inspect_failure
@@ -1864,6 +1869,29 @@ class PostgresAutonomyService:
         value["queue"] = self._queue_projection(d["project_id"], value)
         return value
 
+    def _observe_failed_native_join(self, run_id: str, native_run_id: str, outcome: dict) -> dict | None:
+        """Locate the one failed, bound child of the last committed join."""
+        with self.connect() as conn:
+            children = conn.execute("""SELECT c.run_id,c.native_run_id,c.native_parent_run_id,t.receipt_ref
+                FROM autonomy_turns t JOIN autonomy_turn_children j
+                  ON j.parent_run_id=t.run_id AND j.turn=t.turn
+                JOIN autonomy_runs c ON c.run_id=j.child_run_id
+                WHERE t.run_id=%s AND t.turn=(SELECT max(turn) FROM autonomy_turns WHERE run_id=%s)
+                  AND c.state IN ('running','waiting') AND c.native_parent_run_id=%s""",
+                (run_id, run_id, native_run_id)).fetchall()
+        if len(children) != 1 or not children[0]["native_run_id"]:
+            return None
+        child = children[0]
+        try:
+            proof = self.native_adapter.inspect_prestart_failure(logical_run_id=str(child["run_id"]),
+                native_run_id=str(child["native_run_id"]), native_parent_run_id=native_run_id)
+        except Exception:
+            return None
+        if not proof or proof.get("state") != "failed" or not proof.get("binding"):
+            return None
+        return {**outcome, "child_run_id": str(child["run_id"]), "receipt_ref": child["receipt_ref"],
+                "failed_child_proof": proof, "child_native_run_id": child["native_run_id"]}
+
     def _reconcile_prerequisite_failure(self, run_id: str, native_run_id: str,
                                         outcome: dict[str, Any]) -> bool:
         """Publish a proven join failure without inventing a final model receipt.
@@ -1878,10 +1906,14 @@ class PostgresAutonomyService:
             return False
         with self.connect() as conn:
             _root, budget, state = RootBudgetGuard.lock_root(conn, run_id)
-            if (state["admission_closed"] or budget["root_admission_closed"]
+            run = conn.execute("SELECT * FROM autonomy_runs WHERE run_id=%s", (run_id,)).fetchone()
+            failed_child_proof = outcome.get("failed_child_proof")
+            correcting_native_fence = (failed_child_proof and str(run["root_run_id"]) == run_id
+                and run["state"] == "uncertain" and isinstance(run["failure"], dict)
+                and run["failure"].get("code") == "native_failure_cleanup_unknown")
+            if not correcting_native_fence and (state["admission_closed"] or budget["root_admission_closed"]
                     or state["state"] not in {"accepted", "queued", "running", "waiting"}):
                 return False
-            run = conn.execute("SELECT * FROM autonomy_runs WHERE run_id=%s", (run_id,)).fetchone()
             if (str(run["native_run_id"]) != native_run_id
                     or outcome.get("native_parent_run_id") != (str(run["native_parent_run_id"]) if run["native_parent_run_id"] else None)
                     or any(str(binding.get(key)) != str(run[key]) for key in
@@ -1896,8 +1928,6 @@ class PostgresAutonomyService:
                 FROM autonomy_turn_children j JOIN autonomy_runs c ON c.run_id=j.child_run_id
                 WHERE j.parent_run_id=%s AND j.turn=%s""", (run_id, turn["turn"])).fetchall()
             terminal = {"succeeded", "partial", "failed", "blocked", "cancelled", "uncertain"}
-            if not children or any(c["state"] not in terminal for c in children):
-                return False
             child = next((c for c in children if str(c["run_id"]) == outcome.get("child_run_id")), None)
             if (not child or child["state"] == "succeeded" or not child["native_run_id"]
                     or str(child["native_parent_run_id"]) != native_run_id
@@ -1911,6 +1941,26 @@ class PostgresAutonomyService:
                 AND (receipt_hash IS NULL OR NOT cleanup_verified OR cleanup_state NOT IN ('reaped','clean')) LIMIT 1""", (run_id,)).fetchone()
             if unsafe:
                 return False
+            if any(c["state"] not in terminal for c in children if c is not child):
+                return False
+            if failed_child_proof:
+                # The engine raised instead of returning the typed join result.
+                # Require a settled subtree before converting its uncertainty.
+                unsettled = conn.execute("""WITH RECURSIVE tree(run_id,state) AS (
+                    SELECT run_id,state FROM autonomy_runs WHERE parent_run_id=%s AND run_id<>%s
+                    UNION ALL SELECT r.run_id,r.state FROM autonomy_runs r JOIN tree t ON r.parent_run_id=t.run_id)
+                    SELECT 1 FROM tree LEFT JOIN autonomy_attempts a USING(run_id)
+                    WHERE tree.state NOT IN ('succeeded','failed','blocked','partial','cancelled')
+                       OR (a.attempt_id IS NOT NULL AND (NOT a.cleanup_verified OR a.receipt_hash IS NULL))
+                    LIMIT 1""", (run_id, child["run_id"])).fetchone()
+                if unsettled:
+                    return False
+                cause = self._reconcile_clean_prestart_child(conn, run_id, turn["turn"], child, outcome)
+                if cause is None:
+                    return False
+                child = {**child, "state": "failed", "failure": cause}
+            elif child["state"] not in terminal:
+                return False
             failure = {"phase": "prerequisite", "code": "prerequisite_failed",
                        "child_run_id": str(child["run_id"]), "child_state": child["state"],
                        "cause": child["failure"], "last_partial_receipt": turn["receipt_ref"]}
@@ -1919,6 +1969,50 @@ class PostgresAutonomyService:
                 (outcome.get("finished_at"), json.dumps(failure), run_id))
             conn.execute("UPDATE autonomy_turn_capabilities SET committed_at=COALESCE(committed_at,now()) WHERE run_id=%s AND committed_at IS NULL", (run_id,))
             return True
+
+    def _reconcile_clean_prestart_child(self, conn, run_id, parent_turn, child, outcome) -> dict | None:
+        """Classify an engine failure only with immutable proof that launch never occurred."""
+        binding = outcome["failed_child_proof"]["binding"]
+        row = conn.execute("""SELECT r.task_id,r.admission_closed,a.attempt_id,a.receipt_hash,a.finished_at,b.body
+            FROM autonomy_runs r JOIN autonomy_attempts a USING(run_id)
+            JOIN autonomy_turn_admissions d ON d.attempt_id=a.attempt_id
+            JOIN autonomy_attempt_receipts b ON b.attempt_id=a.attempt_id AND b.receipt_hash=a.receipt_hash
+            WHERE r.run_id=%s AND r.state IN ('running','waiting') AND r.native_run_id=%s
+              AND a.turn=0 AND NOT a.provider_started AND a.provider_pid IS NULL
+              AND a.provider_session_id IS NULL AND NOT a.effective_route_verified
+              AND a.cleanup_verified AND a.cleanup_state='clean' AND d.state='not_started_failed'
+              AND d.receipt_hash=a.receipt_hash
+              AND NOT EXISTS (SELECT 1 FROM autonomy_attempts x WHERE x.run_id=r.run_id AND x.attempt_id<>a.attempt_id)
+              AND NOT EXISTS (SELECT 1 FROM autonomy_turns t WHERE t.run_id=r.run_id)
+              AND NOT EXISTS (SELECT 1 FROM autonomy_runs descendant WHERE descendant.parent_run_id=r.run_id)
+              AND NOT EXISTS (SELECT 1 FROM autonomy_attempts later WHERE later.run_id=%s AND later.turn>%s)
+            FOR UPDATE OF r,a""", (child["run_id"], outcome["child_native_run_id"], run_id, parent_turn)).fetchone()
+        if (not row or row["admission_closed"] or any(str(binding.get(key)) != str(child[key])
+                for key in ("run_id", "root_run_id", "parent_run_id", "project_id"))
+                or binding.get("task_id") != row["task_id"]):
+            return None
+        raw = bytes(row["body"])
+        if hashlib.sha256(raw).hexdigest() != row["receipt_hash"]:
+            return None
+        try:
+            receipt = json.loads(raw)
+        except ValueError:
+            return None
+        if not isinstance(receipt, dict):
+            return None
+        error = receipt.get("error")
+        if (receipt.get("status") not in {"blocked", "failed"} or not isinstance(error, dict)
+                or not isinstance(error.get("code"), str) or error["code"] == "host_slot_busy"
+                or not isinstance(error.get("message"), str)):
+            return None
+        cause = {"phase": "prestart", "code": error["code"], "detail": error["message"],
+                 "receipt_hash": row["receipt_hash"]}
+        conn.execute("""UPDATE autonomy_runs SET state='failed',admission_closed=true,finished_at=%s,
+            receipt_hash=%s,failure=%s WHERE run_id=%s""",
+            (row["finished_at"], row["receipt_hash"], json.dumps(cause), child["run_id"]))
+        conn.execute("UPDATE autonomy_turn_capabilities SET committed_at=COALESCE(committed_at,now()) WHERE run_id=%s",
+            (child["run_id"],))
+        return cause
 
     def _reconcile_native_failure(self, run_id: str, native_run_id: str,
                                   failure: dict[str, Any],

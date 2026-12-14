@@ -308,8 +308,9 @@ class PinnedHatchetAdapter:
             raise GatewayError("indeterminate", "engine did not return native run identity")
         return {"native_run_id": str(native_id)}
 
-    def inspect_prestart_failure(self, *, logical_run_id: str, native_run_id: str) -> dict[str, Any] | None:
-        """Return sanitized terminal failure only for an exact, pre-attempt root binding."""
+    def inspect_prestart_failure(self, *, logical_run_id: str, native_run_id: str,
+                                 native_parent_run_id: str | None = None) -> dict[str, Any] | None:
+        """Return sanitized failure for an exact native binding."""
         UUID(logical_run_id)
         if not native_run_id:
             return None
@@ -321,12 +322,16 @@ class PinnedHatchetAdapter:
             raise GatewayError("conflict","native run does not match the stored logical root binding") from exc
         if (native is None or getattr(meta,"id",None)!=native_run_id
                 or payload.get("run_id")!=logical_run_id
-                or payload.get("root_run_id")!=logical_run_id):
+                or (native_parent_run_id is None and payload.get("root_run_id")!=logical_run_id)):
             raise GatewayError("conflict","native run does not match the stored logical root binding")
         status=getattr(getattr(native,"status",None),"value",getattr(native,"status",None))
         if status!="FAILED":
             return None
-        return {"state":"failed","started_at":getattr(native,"started_at",None),
+        binding = None
+        if native_parent_run_id is not None:
+            binding = self.verify_child_native_identity(logical_run_id=logical_run_id,
+                native_run_id=native_run_id, native_parent_run_id=native_parent_run_id)
+        return {"state":"failed","binding":binding,"started_at":getattr(native,"started_at",None),
             "finished_at":getattr(native,"finished_at",None),
             "failure":{"phase":"native_execution","code":"native_workflow_failed",
                 "detail":"The native workflow failed before a verified logical result was stored."}}
@@ -338,7 +343,7 @@ class PinnedHatchetAdapter:
         details = self._observe_native(native_run_id)
         native = getattr(details, "run", None)
         status = getattr(getattr(native, "status", None), "value", getattr(native, "status", None))
-        if status != "COMPLETED":
+        if status not in {"COMPLETED", "FAILED"}:
             return None
         payload = _unwrap_native_input(getattr(native, "input", None))
         self._require_coordinator_identity(native, "prerequisite coordinator")
@@ -352,6 +357,15 @@ class PinnedHatchetAdapter:
         if (getattr(getattr(native, "metadata", None), "id", None) != native_run_id
                 or payload.get("run_id") != logical_run_id):
             raise GatewayError("conflict", "native coordinator binding mismatch")
+        if status == "FAILED":
+            # A native exception has no trusted child ID in its output. The
+            # store must prove the exact committed join and failed child.
+            if value.parent_run_id is None and value.root_run_id == logical_run_id:
+                return {"binding": payload, "native_parent_run_id": None,
+                        "native_join_failed": True, "finished_at": getattr(native, "finished_at", None)}
+            return None
+        if isinstance(output, dict) and isinstance(output.get("coordinate"), dict):
+            output = output["coordinate"]
         if not isinstance(output, dict) or output.get("status") != "blocked":
             return None
         code = output.get("failure_code")
