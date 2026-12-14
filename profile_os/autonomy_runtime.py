@@ -70,6 +70,14 @@ def _create_autonomy_mcp_app(
     app.state.autonomy_only = not broker_only
     app.state.autonomy_broker_only = broker_only
 
+    if not broker_only:
+        from profile_os.mcp_server import create_mcp_app as _create_oauth_host
+        _oauth_host = _create_oauth_host(settings=resolved_settings, oauth_state=app.state.oauth)
+        for _route in _oauth_host.routes:
+            _path = getattr(_route, "path", "")
+            if _path.startswith("/.well-known/") or _path.startswith("/oauth/"):
+                app.router.routes.append(_route)
+
     @app.get("/health", name="health")
     async def health():
         return {"status": "ok", "service": "autonomy-broker" if broker_only else "autonomy-mcp"}
