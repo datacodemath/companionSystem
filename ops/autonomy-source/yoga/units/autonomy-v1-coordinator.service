@@ -1,0 +1,18 @@
+[Unit]
+Description=Autonomy V1 durable coordinator worker
+After=autonomy-v1-tunnel.service autonomy-v1-gateway-tunnel.service
+Wants=autonomy-v1-tunnel.service autonomy-v1-gateway-tunnel.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/agent/work/h1-native-attempt-numbering/task-system
+EnvironmentFile=/home/agent/.config/autonomy-v1/worker-common.env
+EnvironmentFile=/home/agent/work/autonomy-v1-foundation/handoff/vps/coordinator-worker.env
+EnvironmentFile=/home/agent/work/autonomy-v1-foundation/handoff/vps/at-trace-reserved-coordinator-gateway.env
+ExecStart=/home/agent/work/task-system-autonomy-executor/.venv/bin/python -m autonomy_worker_runtime --role coordinator
+Restart=always
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "image": "sha256:d497f3e5689c500c07dd6c13dee73cd21ed4da604e09ecd99059843c09ab8cd6",
+  "release_dir": "/path/to/yoga-home/.codex/packages/standalone/releases/0.174.0-x86_64-unknown-linux-musl",
+  "provider": "codex",
+  "auth_source": "/path/to/private/provider-auth",
+  "engineering_projects": {
+    "PROJECT_ID": {
+      "repository": "OWNER/REPOSITORY",
+      "branch": "work/APPROVED_BRANCH"
+    }
+  },
+  "github_app_helper": "/path/to/yoga-home/work/autonomy-engineering-release/app-helper/gh_app_git.py"
+}

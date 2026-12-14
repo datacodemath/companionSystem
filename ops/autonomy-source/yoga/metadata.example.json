@@ -1,0 +1,9 @@
+{
+  "allowed_profiles": ["APPROVED_PROFILE"],
+  "authentication_home": "/path/to/private/provider-auth",
+  "certificate_file": "/path/to/tls/metadata.crt",
+  "private_key_file": "/path/to/tls/metadata.key",
+  "executable": "/path/to/codex/bin/codex",
+  "state_directory": "/path/to/private/metadata-state",
+  "token": "PROVISION_FROM_SECRET_STORE"
+}

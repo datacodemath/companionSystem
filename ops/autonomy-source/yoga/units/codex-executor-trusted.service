@@ -1,0 +1,26 @@
+[Unit]
+Description=Autonomy V1 Codex executor trusted container controller
+After=host-lease-broker.service
+Requires=host-lease-broker.service
+
+[Service]
+Slice=executors.slice
+Type=simple
+WorkingDirectory=/home/agent/work/h1-native-attempt-numbering/task-system
+RuntimeDirectory=autonomy-v1/codex
+RuntimeDirectoryMode=0700
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONPATH=/home/agent/work/h1-native-attempt-numbering/task-system/vendor/task-system-executor
+ExecStart=/home/agent/work/task-system-autonomy-executor/.venv/bin/python /home/agent/work/h1-native-attempt-numbering/task-system/codex_executor_service.py --socket /run/user/1001/autonomy-v1/codex/api.sock --state /home/agent/.local/state/autonomy-v1/executor-state --workspace-root /home/agent/.local/state/autonomy-v1/workspaces --container-config /home/agent/work/at-trace-20261213-operation/config/codex-container.json --capacity 1 --host-lease-state /home/agent/.local/state/yoga-stack/hlb
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+TimeoutStartSec=360
+TimeoutStopSec=90
+MemoryMax=1G
+CPUQuota=100%
+TasksMax=160
+UMask=0077
+
+[Install]
+WantedBy=default.target

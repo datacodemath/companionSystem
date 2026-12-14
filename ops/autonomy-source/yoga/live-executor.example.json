@@ -1,0 +1,24 @@
+{
+  "workspaces_root": "/path/to/yoga-home/.local/state/autonomy-v1/workspaces",
+  "receipts_root": "/path/to/yoga-home/.local/state/autonomy-v1/receipts",
+  "hydration_state_dir": "/path/to/yoga-home/.local/state/autonomy-v1/hydration",
+  "sources": {
+    "datacodemath/task-system": {
+      "fix/native-attempt-numbering": "/path/to/yoga-home/.local/state/autonomy-v1/source-task-system"
+    },
+    "datacodemath/hilo-dev-site": {
+      "main": "/path/to/yoga-home/.local/state/autonomy-v1/source-hilo-dev-site"
+    }
+  },
+  "executable": "/path/to/yoga-home/.codex/packages/standalone/releases/0.174.0-x86_64-unknown-linux-musl/bin/codex",
+  "authentication_home": "/path/to/private/provider-auth",
+  "broker_url": "https://127.0.0.1:30889/broker/mcp",
+  "read_only_qualification": false,
+  "engineering_projects": {
+    "PROJECT_ID": {
+      "repository": "OWNER/REPOSITORY",
+      "branch": "work/APPROVED_BRANCH"
+    }
+  },
+  "github_app_helper": "/path/to/yoga-home/work/autonomy-engineering-release/app-helper/gh_app_git.py"
+}
