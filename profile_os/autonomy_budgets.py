@@ -25,6 +25,11 @@ ALTER TABLE autonomy_turn_admissions ADD COLUMN IF NOT EXISTS provider_observed 
 ALTER TABLE autonomy_root_budgets ADD COLUMN IF NOT EXISTS commission jsonb;
 ALTER TABLE autonomy_root_budgets ADD COLUMN IF NOT EXISTS max_tasks integer NOT NULL DEFAULT 32 CHECK(max_tasks BETWEEN 1 AND 32);
 ALTER TABLE autonomy_root_budgets ADD COLUMN IF NOT EXISTS max_provider_turns integer NOT NULL DEFAULT 64 CHECK(max_provider_turns BETWEEN 1 AND 64);
+CREATE TABLE IF NOT EXISTS autonomy_engineering_publication_admissions (
+ attempt_id uuid PRIMARY KEY REFERENCES autonomy_attempts(attempt_id),
+ repository text NOT NULL, branch text NOT NULL, base_commit text NOT NULL,
+ candidate_commit text NOT NULL, admitted_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
 CREATE TABLE IF NOT EXISTS autonomy_infra_failures (
  attempt_id uuid PRIMARY KEY, run_id uuid NOT NULL REFERENCES autonomy_runs(run_id),
  created_at timestamptz NOT NULL DEFAULT now()

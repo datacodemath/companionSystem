@@ -98,6 +98,41 @@ def test_native_attempt_registration_requires_its_explicit_worker_operation_gran
     assert service.calls==0
 
 
+def test_engineering_publication_rpc_uses_existing_worker_launch_grant():
+    app = FastAPI()
+    service = Service()
+    calls = []
+
+    def authorize(attempt_id, repository, branch, base_commit, candidate_commit):
+        calls.append((attempt_id, repository, branch, base_commit, candidate_commit))
+        return {"admitted": True}
+
+    service.authorize_engineering_publication = authorize
+    grant = WorkerGrant("pilot", "worker-owner", frozenset({"project"}),
+                        frozenset({"authorize_provider_launch"}))
+    install_worker_routes(app, service=service, settings=None,
+        grants={("pilot", "provider"): grant}, canonical_task_model=models.TaskInput,
+        canonical_output_model=models.TaskOutput,
+        binding_matcher=lambda _, token: SimpleNamespace(route="pilot", worker_id="provider")
+        if token == "worker-only" else None)
+    args = {"attempt_id": "attempt", "repository": "owner/repo", "branch": "main",
+            "base_commit": "a" * 40, "candidate_commit": "b" * 40}
+    path = "/autonomy-worker/authorize_engineering_publication"
+    with TestClient(app) as client:
+        for token in ("model-turn-capability", "worker-only"):
+            response = client.post(path, json={"arguments": args},
+                                   headers={"Authorization": f"Bearer {token}"})
+            if token == "worker-only":
+                assert response.json() == {"result": {"admitted": True}}
+            else:
+                assert response.status_code == 403
+    assert calls == [tuple(args.values())]
+    ungranted, _ = app_for()
+    with TestClient(ungranted) as client:
+        assert client.post(path, json={"arguments": args},
+                           headers={"Authorization": "Bearer worker-only"}).status_code == 403
+
+
 def test_worker_context_rpc_preserves_complete_native_replay_binding():
     app=FastAPI();service=Service()
     grant=WorkerGrant("pilot","worker-owner",frozenset({"project"}),frozenset({"load_turn_context"}))

@@ -88,7 +88,12 @@ def task(task_id="root", parent_id=None):
             "branch":"main","deliverable":"script","acceptance_criteria":["complete"]}
 
 
-def test_signed_commission_reuses_root_budget_launch_fence_and_subtree_cancel(service, monkeypatch):
+@pytest.mark.parametrize("publication_order", [
+    "queued_child", "revoked_first", "revocation_races_admission", "admitted_first",
+])
+def test_signed_commission_reuses_root_budget_launch_fence_and_subtree_cancel(
+    service, monkeypatch, publication_order,
+):
     from types import SimpleNamespace
 
     from test_autonomy_commission import child_of, example, signed
@@ -157,7 +162,64 @@ def test_signed_commission_reuses_root_budget_launch_fence_and_subtree_cancel(se
     monkeypatch.setenv("AUTONOMY_TURN_CAPABILITY_KEY", "fixture-key-does-not-leave-this-test")
     token = svc.open_turn_capability("owner", root_id, 0, "test-session", attempt_id=root_attempt)
     assert svc.authenticate_turn_token(token)["run_id"] == root_id
-    svc.cancel_run("owner", root_id, "revoke")
+    candidate = "b" * 40
+    target = (child_task.repository, child_task.branch, child_task.base_commit, candidate)
+    if publication_order != "queued_child":
+        with connect() as conn:
+            conn.execute("UPDATE autonomy_runs SET state='running' WHERE run_id=%s", (child["run_id"],))
+        svc.authorize_provider_launch(child_attempt)
+        for attempt, route in ((root_attempt, root.model), (child_attempt, child_task.model)):
+            svc.record_provider_pid(attempt, 123, supervised=True)
+            svc.record_effective_route(attempt, session_id=attempt, model=route, reasoning_effort="low",
+                proof={"runtime_routes": [{"model": route, "reasoning_effort": "low"}]})
+        with pytest.raises(GatewayError, match="engineering grant"):
+            svc.authorize_engineering_publication(root_attempt, *target)
+        with pytest.raises(GatewayError, match="engineering grant"):
+            svc.authorize_engineering_publication(child_attempt, child_task.repository,
+                                                  "other-branch", child_task.base_commit, candidate)
+    if publication_order == "admitted_first":
+        assert svc.authorize_engineering_publication(child_attempt, *target) == {"admitted": True}
+        for proposed in (candidate, "c" * 40):
+            with pytest.raises(GatewayError, match="already used"):
+                svc.authorize_engineering_publication(child_attempt, *target[:3], proposed)
+
+    # No stop delivery precedes the second transaction. Admission must see
+    # the committed root cancellation even with a still-live executor.
+    if publication_order == "revocation_races_admission":
+        from profile_os.autonomy_budgets import RootBudgetGuard
+
+        cancel_locked, publication_waiting, release = (threading.Event() for _ in range(3))
+        original_lock = RootBudgetGuard.lock_root
+
+        def hold_revoke_lock(conn, run_id):
+            thread = threading.current_thread().name
+            if thread.startswith("c3-publish"):
+                publication_waiting.set()
+            result = original_lock(conn, run_id)
+            if thread.startswith("c3-revoke"):
+                cancel_locked.set()
+                assert release.wait(10)
+            return result
+
+        monkeypatch.setattr(RootBudgetGuard, "lock_root", staticmethod(hold_revoke_lock))
+        with (ThreadPoolExecutor(max_workers=1, thread_name_prefix="c3-revoke") as revoker,
+              ThreadPoolExecutor(max_workers=1, thread_name_prefix="c3-publish") as publisher):
+            revocation = revoker.submit(svc.cancel_run, "owner", root_id, "revoke")
+            try:
+                assert cancel_locked.wait(10)
+                publication = publisher.submit(svc.authorize_engineering_publication, child_attempt, *target)
+                assert publication_waiting.wait(10)
+                assert not publication.done()
+            finally:
+                release.set()
+            cancel = revocation.result(timeout=10)
+            with pytest.raises(GatewayError, match="fenced"):
+                publication.result(timeout=10)
+    else:
+        cancel = svc.cancel_run("owner", root_id, "revoke")
+        with pytest.raises(GatewayError, match="fenced"):
+            svc.authorize_engineering_publication(child_attempt, *target)
+    assert cancel["applied_at"] is None
     assert svc.authenticate_turn_token(token) is None
     assert svc.check_attempt_stop(root_attempt)["reason"] == "cancellation"
     with pytest.raises(GatewayError, match="fenced"):
@@ -167,7 +229,10 @@ def test_signed_commission_reuses_root_budget_launch_fence_and_subtree_cancel(se
             assert conn.execute("SELECT admission_closed FROM autonomy_runs WHERE run_id=%s",
                                 (run_id,)).fetchone()["admission_closed"]
         assert conn.execute("SELECT turns_used FROM autonomy_root_budgets WHERE root_run_id=%s",
-                            (root_id,)).fetchone()["turns_used"] == 1
+                            (root_id,)).fetchone()["turns_used"] == (1 if publication_order == "queued_child" else 2)
+        admission = conn.execute("SELECT candidate_commit FROM autonomy_engineering_publication_admissions "
+                                 "WHERE attempt_id=%s", (child_attempt,)).fetchone()
+        assert admission == ({"candidate_commit": candidate} if publication_order == "admitted_first" else None)
     assert svc.get_project("owner", "garden", 1)["version"] == 1
 
 

@@ -31,6 +31,7 @@ PARAMETERS = {
     "collect_turn_artifacts": ("attempt_id",),
     "admit_provider_turn": ("run_id", "turn", "attempt_id"),
     "authorize_provider_launch": ("attempt_id",),
+    "authorize_engineering_publication": ("attempt_id", "repository", "branch", "base_commit", "candidate_commit"),
     "record_hydration": ("attempt_id",),
     "record_provider_pid": ("attempt_id", "provider_pid"),
     "record_effective_route": ("attempt_id",),
@@ -115,7 +116,9 @@ def install_worker_routes(app, *, service, settings, grants, canonical_task_mode
             binding = binding_matcher(settings, header[7:]) if header.startswith("Bearer ") else None
             grant = grants.get((binding.route, binding.worker_id)) if binding else None
             operation = request.path_params["operation"]
-            if not grant or operation not in grant.operations:
+            required_operation = ("authorize_provider_launch"
+                                  if operation == "authorize_engineering_publication" else operation)
+            if not grant or required_operation not in grant.operations:
                 raise GatewayError("forbidden", "worker operation denied")
             raw = await request.body()
             if len(raw) > 4_000_000:

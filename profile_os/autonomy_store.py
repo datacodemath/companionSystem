@@ -3025,6 +3025,52 @@ class PostgresAutonomyService:
                                self.canonical_task_model.model_validate(binding["canonical_input"]))
             RootBudgetGuard.mark_launched(conn,attempt_id)
 
+    def authorize_engineering_publication(
+        self, attempt_id: str, repository: str, branch: str, base_commit: str, candidate_commit: str,
+    ) -> dict:
+        """Consume one publication admission under the same root lock as revocation."""
+        from .autonomy_budgets import RootBudgetGuard
+
+        if (not isinstance(candidate_commit, str)
+                or re.fullmatch(r"[0-9a-f]{40}", candidate_commit) is None
+                or candidate_commit == base_commit):
+            raise GatewayError("invalid_input", "publication requires a distinct full candidate commit")
+        with self.connect() as conn:
+            binding = conn.execute(
+                "SELECT run_id FROM autonomy_turn_admissions WHERE attempt_id=%s", (attempt_id,),
+            ).fetchone()
+            if not binding:
+                raise GatewayError("forbidden", "publication requires an admitted provider attempt")
+            run_id = binding["run_id"]
+            _, budget = RootBudgetGuard._lock(conn, run_id)
+            row = conn.execute("""SELECT t.canonical_input, t.persona, p.route_policy
+                FROM autonomy_turn_admissions d
+                JOIN autonomy_attempts a USING (attempt_id, run_id, turn)
+                JOIN autonomy_runs r USING (run_id)
+                JOIN autonomy_tasks t ON t.project_id=r.project_id AND t.task_id=r.task_id
+                JOIN autonomy_projects p ON p.project_id=r.project_id
+                WHERE a.attempt_id=%s AND r.state='running' AND p.active
+                  AND d.state='launched' AND d.provider_observed
+                  AND a.provider_started AND a.effective_route_verified AND a.cleanup_state='active'
+                FOR UPDATE OF d, a""", (attempt_id,)).fetchone()
+            if not row or budget["commission"] is None:
+                raise GatewayError("forbidden", "publication requires an active signed engineering attempt")
+            task = self.canonical_task_model.model_validate(row["canonical_input"])
+            authorize_task(Commission.model_validate(budget["commission"]["commission"]),
+                           row["route_policy"], row["persona"], task)
+            if (ENGINEERING not in task.allowed_actions
+                    or (repository, branch, base_commit) != (task.repository, task.branch, task.base_commit)):
+                raise GatewayError("forbidden", "publication target exceeds the engineering grant")
+            admitted = conn.execute("""INSERT INTO autonomy_engineering_publication_admissions
+                (attempt_id, repository, branch, base_commit, candidate_commit)
+                SELECT %s, %s, %s, %s, %s WHERE clock_timestamp() < %s
+                ON CONFLICT (attempt_id) DO NOTHING RETURNING attempt_id""",
+                (attempt_id, repository, branch, base_commit, candidate_commit, budget["deadline_at"]),
+            ).fetchone()
+            if not admitted:
+                raise GatewayError("conflict", "publication admission was already used or expired")
+        return {"admitted": True}
+
     def record_provider_started(self,attempt_id:str)->None:
         """Trusted executor callback after an actual provider start is observed."""
         with self.connect() as conn:
