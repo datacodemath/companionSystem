@@ -2584,6 +2584,7 @@ def test_cancel_replay_reports_application_only_after_verified_cleanup(service, 
         def cancel_subtree(self, **kw):
             return {'applied': applied, 'cleanup_proven': cleanup_proven}
     svc.native_adapter = Native()
+    svc._record_root_binding(root["run_id"], "already-bound")
     requested = svc.cancel_run('owner', root['run_id'], 'stop')
     assert requested['applied_at'] is None
     with connect() as conn:
@@ -3107,3 +3108,359 @@ def test_native_worker_registration_busy_busy_then_success_uses_real_store_numbe
     assert len({row["native_activity_id"] for row in attempts}) == 3
     assert admissions["state"] == "complete"
     assert infrastructure_failures == 0
+
+
+def test_zero_attempt_cancelling_child_reconciles_to_cancelled_with_truthful_receipt(service):
+    svc, connect, _ = service
+
+    class Native:
+        reads = 0
+
+        def start_root(self, **kw):
+            return {"native_run_id": "parent-native-72fd"}
+
+        def inspect_subtree_cancellation(self, **kw):
+            self.reads += 1
+            assert kw["native_run_id"] == "child-native-72fd"
+            return {"applied": True, "cleanup_proven": svc.verify_subtree_cleanup(kw["run_id"])}
+
+    native = Native()
+    svc.native_adapter = native
+    parent = admit(svc)
+    assert svc.dispatch_outbox_once()
+    child_id = str(uuid.uuid4())
+    child_task_id = f"child-{uuid.uuid4().hex[:8]}"
+    with connect() as conn:
+        parent_row = conn.execute(
+            "SELECT project_id,task_id,root_run_id,project_version_read FROM autonomy_runs WHERE run_id=%s",
+            (parent["run_id"],),
+        ).fetchone()
+        conn.execute(
+            "INSERT INTO autonomy_tasks(task_id,project_id,parent_task_id,persona,canonical_input,canonical_input_hash) "
+            "VALUES(%s,%s,%s,'limo','{}'::jsonb,%s)",
+            (child_task_id, parent_row["project_id"], parent_row["task_id"], hashlib.sha256(b"{}").hexdigest()),
+        )
+        conn.execute(
+            "INSERT INTO autonomy_runs(run_id,task_id,project_id,root_run_id,parent_run_id,native_run_id,"
+            "project_version_read,state,admission_closed,origin) VALUES(%s,%s,%s,%s,%s,'child-native-72fd',%s,'cancelling',true,'spawn')",
+            (child_id, child_task_id, parent_row["project_id"], parent_row["root_run_id"],
+             parent["run_id"], parent_row["project_version_read"]),
+        )
+
+    assert svc.verify_subtree_cleanup(child_id) is True
+    status = svc.get_run_status("owner", child_id)
+    assert status["state"] == "cancelled"
+    assert status["admission_closed"] is True
+    assert native.reads == 1
+
+    # Repeat reconciliation is idempotent and does not re-query native adapter.
+    assert svc.reconcile_zero_attempt_cancelling_run(child_id) is False
+    status_again = svc.get_run_status("owner", child_id)
+    assert status_again["state"] == "cancelled"
+    assert native.reads == 1
+
+    with connect() as conn:
+        result = conn.execute("SELECT task_output,receipt FROM autonomy_results WHERE run_id=%s", (child_id,)).fetchone()
+        parent_state = conn.execute("SELECT state FROM autonomy_runs WHERE run_id=%s", (parent["run_id"],)).fetchone()["state"]
+    assert result is not None
+    assert result["task_output"]["status"] == "blocked"
+    assert result["receipt"]["status"] == "cancelled"
+    assert result["receipt"]["cleanup_proven"] is True
+    assert result["receipt"]["zero_attempt"] is True
+    assert result["receipt"]["attempts_observed"] == 0
+    assert parent_state == "queued"
+
+
+def test_zero_attempt_cancelling_child_fails_closed_when_native_not_terminal_or_attempt_exists(service):
+    svc, connect, _ = service
+
+    class Native:
+        terminal = False
+
+        def start_root(self, **kw):
+            return {"native_run_id": "parent-native-fc"}
+
+        def inspect_subtree_cancellation(self, **kw):
+            return {"applied": self.terminal, "cleanup_proven": self.terminal and svc.verify_subtree_cleanup(kw["run_id"])}
+
+    native = Native()
+    svc.native_adapter = native
+    parent = admit(svc)
+    assert svc.dispatch_outbox_once()
+    child_id = str(uuid.uuid4())
+    child_task_id = f"child-{uuid.uuid4().hex[:8]}"
+    with connect() as conn:
+        parent_row = conn.execute(
+            "SELECT project_id,task_id,root_run_id,project_version_read FROM autonomy_runs WHERE run_id=%s",
+            (parent["run_id"],),
+        ).fetchone()
+        conn.execute(
+            "INSERT INTO autonomy_tasks(task_id,project_id,parent_task_id,persona,canonical_input,canonical_input_hash) "
+            "VALUES(%s,%s,%s,'limo','{}'::jsonb,%s)",
+            (child_task_id, parent_row["project_id"], parent_row["task_id"], hashlib.sha256(b"{}").hexdigest()),
+        )
+        conn.execute(
+            "INSERT INTO autonomy_runs(run_id,task_id,project_id,root_run_id,parent_run_id,native_run_id,"
+            "project_version_read,state,admission_closed,origin) VALUES(%s,%s,%s,%s,%s,'child-native-fc',%s,'cancelling',true,'spawn')",
+            (child_id, child_task_id, parent_row["project_id"], parent_row["root_run_id"],
+             parent["run_id"], parent_row["project_version_read"]),
+        )
+
+    # Non-terminal native status must fail closed.
+    assert svc.reconcile_zero_attempt_cancelling_run(child_id) is False
+    assert svc.get_run_status("owner", child_id)["state"] == "cancelling"
+
+    # Once an attempt exists, zero-attempt reconciliation must fail closed even if native is terminal.
+    native.terminal = True
+    attempt_id = str(uuid.uuid4())
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO autonomy_attempts(attempt_id,run_id,turn,attempt_no,sandbox_id,started_at,cleanup_state,provider_started) "
+            "VALUES(%s,%s,0,1,%s,now(),'prepared',false)",
+            (attempt_id, child_id, str(uuid.uuid4())),
+        )
+    assert svc.reconcile_zero_attempt_cancelling_run(child_id) is False
+    assert svc.get_run_status("owner", child_id)["state"] == "cancelling"
+
+
+def _stage_native_dispatch_child(svc, connect):
+    from types import SimpleNamespace
+
+    root = admit(svc)
+    svc._record_root_binding(root["run_id"], "parent-coordinator")
+    with connect() as conn:
+        conn.execute("UPDATE autonomy_runs SET state='running' WHERE run_id=%s", (root["run_id"],))
+        parent_task = CanonicalTaskInput.model_validate(conn.execute(
+            "SELECT canonical_input FROM autonomy_tasks WHERE task_id=%s", (root["task_id"],),
+        ).fetchone()["canonical_input"])
+    svc.verify_turn_capability = lambda *_: {"capability_id": "cap-1", "turn_id": 0}
+    child_task = CanonicalTaskInput.model_validate(task("dispatch-child", root["task_id"]))
+    child = svc.spawn_subtask("owner", root["run_id"], "trace", child_task, [], "spawn", "valid")
+    value = SimpleNamespace(run_id=root["run_id"], root_run_id=root["run_id"],
+                            project_id="garden", task_id=root["task_id"], depth=0, turn=0)
+    output = _MODULE.TaskOutput(task_id=root["task_id"], status=_MODULE.TaskStatus.PARTIAL,
+                                summary="Continue after the child", remaining_work="Join child")
+    return root, child, value, parent_task, output
+
+
+def test_undispatched_deadline_expired_accepted_child_reconciles_to_failed_preserving_parent(service):
+    svc, connect, _ = service
+    parent, child, *_ = _stage_native_dispatch_child(svc, connect)
+    child_id = child["run_id"]
+    with connect() as conn:
+        conn.execute("UPDATE autonomy_runs SET state='uncertain' WHERE run_id=%s", (parent["run_id"],))
+        conn.execute("UPDATE autonomy_root_budgets SET deadline_at=now() - interval '10 minutes' "
+                     "WHERE root_run_id=%s", (parent["run_id"],))
+
+    status = svc.get_run_status("owner", child_id)
+    assert status["state"] == "failed"
+    assert status["admission_closed"] is True
+    assert status["failure"]["code"] == "undispatched_deadline_expired"
+
+    # Repeat reconciliation is idempotent.
+    assert svc.reconcile_undispatched_deadline_child(child_id) is False
+
+    with connect() as conn:
+        result = conn.execute("SELECT task_output,receipt FROM autonomy_results WHERE run_id=%s", (child_id,)).fetchone()
+        parent_state = conn.execute("SELECT state FROM autonomy_runs WHERE run_id=%s", (parent["run_id"],)).fetchone()["state"]
+    assert result is not None
+    assert result["task_output"]["status"] == "blocked"
+    assert result["receipt"]["status"] == "failed"
+    assert result["receipt"]["cause"] == "undispatched_deadline_expired"
+    assert result["receipt"]["zero_attempt"] is True
+    assert result["receipt"]["attempts_observed"] == 0
+    assert result["receipt"]["native_dispatched"] is False
+    # Parent uncertainty is preserved untouched.
+    assert parent_state == "uncertain"
+
+
+def test_undispatched_deadline_child_fails_closed_on_future_deadline_native_binding_or_attempt(service):
+    svc, connect, _ = service
+    parent = admit(svc)
+    child_id = str(uuid.uuid4())
+    child_task_id = f"child-{uuid.uuid4().hex[:8]}"
+    with connect() as conn:
+        parent_row = conn.execute(
+            "SELECT project_id,task_id,root_run_id,project_version_read FROM autonomy_runs WHERE run_id=%s",
+            (parent["run_id"],),
+        ).fetchone()
+        conn.execute(
+            "INSERT INTO autonomy_tasks(task_id,project_id,parent_task_id,persona,canonical_input,canonical_input_hash) "
+            "VALUES(%s,%s,%s,'limo','{}'::jsonb,%s)",
+            (child_task_id, parent_row["project_id"], parent_row["task_id"], hashlib.sha256(b"{}").hexdigest()),
+        )
+        conn.execute(
+            "INSERT INTO autonomy_runs(run_id,task_id,project_id,root_run_id,parent_run_id,native_run_id,"
+            "project_version_read,state,admission_closed,origin) VALUES(%s,%s,%s,%s,%s,NULL,%s,'accepted',false,'spawn')",
+            (child_id, child_task_id, parent_row["project_id"], parent_row["root_run_id"],
+             parent["run_id"], parent_row["project_version_read"]),
+        )
+
+    # Future deadline must fail closed.
+    assert svc.reconcile_undispatched_deadline_child(child_id) is False
+
+    # Past deadline with native_run_id bound must fail closed.
+    with connect() as conn:
+        conn.execute(
+            "UPDATE autonomy_root_budgets SET deadline_at=now() - interval '10 minutes' WHERE root_run_id=%s",
+            (parent_row["root_run_id"],),
+        )
+        conn.execute("UPDATE autonomy_runs SET native_run_id='bound-native-child' WHERE run_id=%s", (child_id,))
+    assert svc.reconcile_undispatched_deadline_child(child_id) is False
+
+    # Past deadline with native_run_id NULL but an attempt present must fail closed.
+    with connect() as conn:
+        conn.execute("UPDATE autonomy_runs SET native_run_id=NULL WHERE run_id=%s", (child_id,))
+        conn.execute(
+            "INSERT INTO autonomy_attempts(attempt_id,run_id,turn,attempt_no,sandbox_id,started_at,cleanup_state,provider_started) "
+            "VALUES(%s,%s,0,1,%s,now(),'prepared',false)",
+            (str(uuid.uuid4()), child_id, str(uuid.uuid4())),
+        )
+    assert svc.reconcile_undispatched_deadline_child(child_id) is False
+    assert svc.get_run_status("owner", child_id)["state"] == "accepted"
+
+
+def test_undispatched_root_cancellation_suppresses_unclaimed_native_start(service):
+    svc, connect, _ = service
+
+    class Native:
+        def start_root(self, **kw):
+            pytest.fail("the suppressed outbox must never dispatch")
+
+    svc.native_adapter = Native()
+    root = admit(svc)
+    ack = svc.cancel_run("owner", root["run_id"], "cancel-before-claim")
+    assert ack["applied_at"] is None
+    assert svc.dispatch_outbox_once()
+    assert svc.get_run_status("owner", root["run_id"])["state"] == "cancelled"
+    assert not svc.dispatch_outbox_once()
+    with connect() as conn:
+        start = conn.execute("SELECT state,attempts FROM autonomy_outbox WHERE kind='root_run' "
+                             "AND entity_id=%s", (root["run_id"],)).fetchone()
+        receipt = conn.execute("SELECT receipt FROM autonomy_results WHERE run_id=%s",
+                               (root["run_id"],)).fetchone()["receipt"]
+    assert start == {"state": "suppressed", "attempts": 0}
+    assert receipt["source"] == "verified_dispatch_fence"
+    assert svc.cancel_run("owner", root["run_id"], "cancel-before-claim")["applied_at"] == receipt["verified_at"]
+
+
+def test_uncommitted_cancelled_child_cannot_be_published_by_later_parent_commit(service):
+    svc, connect, _ = service
+    parent, child, value, parent_task, output = _stage_native_dispatch_child(svc, connect)
+    svc.cancel_run("owner", child["run_id"], "close-child")
+    assert svc.get_run_status("owner", child["run_id"])["state"] == "cancelled"
+    assert svc.commit_turn(value, parent_task, output, "e" * 64) == []
+    with connect() as conn:
+        assert not conn.execute("SELECT 1 FROM autonomy_turn_children WHERE child_run_id=%s",
+                                (child["run_id"],)).fetchone()
+
+
+@pytest.mark.parametrize("operation", ["deadline", "cancel", "cancel_bound_parent"])
+def test_committed_child_dispatched_before_binding_stays_fenced_without_receipt(service, operation):
+    svc, connect, _ = service
+    parent, child, value, parent_task, output = _stage_native_dispatch_child(svc, connect)
+    children = svc.commit_turn(value, parent_task, output, "e" * 64)
+    assert [item["run_id"] for item in children] == [child["run_id"]]
+
+    class Native:
+        dispatched = []
+        reads = 0
+
+        def start_child_before_callback(self, envelope):
+            self.dispatched.append((envelope["run_id"], "unbound-child-native"))
+
+        def cancel_subtree(self, **kw):
+            # Terminal parent-only readback must not stand in for the
+            # separately dispatched child whose identity is still missing.
+            assert operation == "cancel_bound_parent"
+            return self.inspect_subtree_cancellation(**kw)
+
+        def inspect_subtree_cancellation(self, **kw):
+            assert operation == "cancel_bound_parent"
+            assert kw["native_run_ids"] == ["parent-coordinator"]
+            self.reads += 1
+            return {"applied": True, "cleanup_proven": True}
+
+    native = Native()
+    svc.native_adapter = native
+    native.start_child_before_callback(children[0])
+    assert native.dispatched == [(child["run_id"], "unbound-child-native")]
+    with connect() as conn:
+        assert conn.execute("SELECT intent_state,native_run_id FROM autonomy_runs WHERE run_id=%s",
+                            (child["run_id"],)).fetchone() == {"intent_state": "ready", "native_run_id": None}
+        attempt_id = str(uuid.uuid4())
+        body = b'{"fixture":"retained parent receipt"}'
+        receipt_hash = hashlib.sha256(body).hexdigest()
+        conn.execute("""INSERT INTO autonomy_attempts
+            (attempt_id,run_id,turn,attempt_no,sandbox_id,cleanup_state,provider_started,receipt_hash)
+            VALUES(%s,%s,0,1,'history','clean',false,%s)""",
+            (attempt_id, parent["run_id"], receipt_hash))
+        conn.execute("INSERT INTO autonomy_attempt_receipts(attempt_id,run_id,receipt_hash,body) "
+                     "VALUES(%s,%s,%s,%s)", (attempt_id, parent["run_id"], receipt_hash, body))
+        previous_receipts = conn.execute("SELECT * FROM autonomy_attempt_receipts").fetchall()
+        previous_attempts = conn.execute("SELECT * FROM autonomy_attempts").fetchall()
+        previous_turns = conn.execute("SELECT * FROM autonomy_turns").fetchall()
+        if operation != "cancel_bound_parent":
+            conn.execute("UPDATE autonomy_runs SET state='uncertain' WHERE run_id=%s", (parent["run_id"],))
+        if operation == "deadline":
+            conn.execute("UPDATE autonomy_root_budgets SET deadline_at=now() - interval '1 minute' "
+                         "WHERE root_run_id=%s", (parent["run_id"],))
+
+    if operation == "deadline":
+        expected_state = "uncertain"
+    else:
+        expected_state = "cancelling"
+        target = parent if operation == "cancel_bound_parent" else child
+        ack = svc.cancel_run("owner", target["run_id"], "cancel-after-dispatch")
+        assert svc.dispatch_outbox_once()
+        assert not svc.dispatch_outbox_once()
+        assert svc.cancel_run("owner", target["run_id"], "cancel-after-dispatch") == ack
+        assert ack["applied_at"] is None
+    for _ in range(2):
+        status = svc.get_run_status("owner", child["run_id"])
+        assert status["state"] == expected_state and status["admission_closed"] is True
+        if operation == "deadline":
+            assert status["failure"]["code"] == "native_dispatch_unverified"
+    with connect() as conn:
+        assert not conn.execute("SELECT 1 FROM autonomy_results").fetchone()
+        assert conn.execute("SELECT * FROM autonomy_attempts").fetchall() == previous_attempts
+        assert conn.execute("SELECT * FROM autonomy_turns").fetchall() == previous_turns
+        assert conn.execute("SELECT * FROM autonomy_attempt_receipts").fetchall() == previous_receipts
+        assert conn.execute("SELECT state FROM autonomy_runs WHERE run_id=%s", (parent["run_id"],)
+                            ).fetchone()["state"] == ("cancelling" if operation == "cancel_bound_parent" else "uncertain")
+
+
+@pytest.mark.parametrize("cancel_during_start", [False, True])
+def test_lost_root_native_ack_never_proves_zero_attempt_cancellation(service, cancel_during_start):
+    svc, connect, _ = service
+    root = admit(svc)
+
+    class Native:
+        starts = 0
+
+        def start_root(self, **kw):
+            self.starts += 1
+            assert kw["logical_run_id"] == root["run_id"]
+            if cancel_during_start:
+                svc.cancel_run("owner", root["run_id"], "cancel-lost-ack")
+            raise TimeoutError("engine accepted start but acknowledgement was lost")
+
+    native = Native()
+    svc.native_adapter = native
+    assert svc.dispatch_outbox_once()
+    ack = svc.cancel_run("owner", root["run_id"], "cancel-lost-ack")
+    assert svc.dispatch_outbox_once()
+    assert not svc.dispatch_outbox_once()
+    for _ in range(2):
+        status = svc.get_run_status("owner", root["run_id"])
+        assert status["state"] == "cancelling" and status["admission_closed"] is True
+        assert svc.cancel_run("owner", root["run_id"], "cancel-lost-ack") == ack
+        assert ack["applied_at"] is None
+    assert native.starts == 1
+    with connect() as conn:
+        rows = conn.execute("SELECT kind,state,attempts FROM autonomy_outbox WHERE entity_id=%s ORDER BY id",
+                            (root["run_id"],)).fetchall()
+        assert rows == [{"kind": "root_run", "state": "uncertain", "attempts": 1},
+                        {"kind": "cancel_run", "state": "uncertain", "attempts": 1}]
+        assert not conn.execute("SELECT 1 FROM autonomy_results").fetchone()
+        assert not conn.execute("SELECT 1 FROM autonomy_attempts").fetchone()
