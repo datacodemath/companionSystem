@@ -25,6 +25,16 @@ from .autonomy_checkpoint import CommitTurnOutcome, proposal_hash
 from .autonomy_status import NativeStatusObserver, project_queue, selected_observed_worker
 
 
+def _contains_nul(value: Any) -> bool:
+    if isinstance(value, str):
+        return "\x00" in value
+    if isinstance(value, dict):
+        return any(_contains_nul(k) or _contains_nul(v) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_nul(item) for item in value)
+    return False
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS autonomy_projects (
  project_id text PRIMARY KEY, environment text NOT NULL, active boolean NOT NULL DEFAULT true,
@@ -823,6 +833,12 @@ class PostgresAutonomyService:
     def assert_broker_run(self, principal_id:str,session_id:str|None,run_id:str,*,result:bool=False,
                           digest:str|None=None,broker_run_id:str|None=None,broker_turn_id:int|None=None,
                           capability_id:str|None=None)->None:
+        try:
+            if not isinstance(run_id, str):
+                raise ValueError("run_id must be a string")
+            uuid.UUID(run_id)
+        except ValueError as exc:
+            raise GatewayError("invalid_input", "run_id must be a valid UUID") from exc
         context=self.broker_context(principal_id,session_id,broker_run_id,broker_turn_id,capability_id)
         if result and not digest: raise GatewayError("invalid_input","broker result reads require an exact receipt or artifact digest")
         with self.connect() as conn:
@@ -909,6 +925,10 @@ class PostgresAutonomyService:
         if (not isinstance(inputs,list) or len(inputs)>16 or len(inputs)!=len(set(inputs))
                 or any(not isinstance(value,str) or not re.fullmatch(r"[0-9a-f]{64}",value) for value in inputs)):
             raise GatewayError("invalid_input","artifact inputs must be up to sixteen unique SHA-256 references")
+        if _contains_nul(detail):
+            raise GatewayError("invalid_input","artifact detail must not contain NUL bytes")
+        if not isinstance(media_type,str) or "\x00" in media_type:
+            raise GatewayError("invalid_input","artifact media_type must not contain NUL bytes")
         raw=body.encode("utf-8")
         if len(raw)>self.artifact_limit: raise GatewayError("invalid_input","artifact exceeds size limit")
         digest=hashlib.sha256(raw).hexdigest()

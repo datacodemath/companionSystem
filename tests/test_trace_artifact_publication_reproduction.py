@@ -245,13 +245,15 @@ def test_authorized_evaluation_publish_and_scope_denials_return_200_structured_r
         assert "not a scoped immutable reference" in denied_res["structuredContent"]["error"]["detail"]
 
 
-def test_publish_artifact_uncaught_postgres_errors_reproduce_http_500(isolated_service, monkeypatch):
-    """Demonstrate actual HTTP 500 paths in _handle_autonomy_rpc (autonomy_runtime.py:134-162)."""
-    svc, _ = isolated_service
-    fx = _setup_evaluator_fixture(svc, _, monkeypatch)
+def test_publish_artifact_invalid_inputs_return_structured_errors_without_writing_artifacts(
+    isolated_service, monkeypatch
+):
+    """Malformed UUID run_id and embedded NUL in JSONB detail return structured invalid_input errors."""
+    svc, connect = isolated_service
+    fx = _setup_evaluator_fixture(svc, connect, monkeypatch)
 
     with TestClient(fx["app"], raise_server_exceptions=False) as client:
-        # Path A: Non-UUID run_id passes JSON Schema (minLength: 1) and hits Postgres uuid cast -> HTTP 500
+        # Path A: Non-UUID run_id is rejected at the boundary with structured invalid_input (not HTTP 500)
         bad_uuid = _rpc_publish(
             client,
             fx["token"],
@@ -269,9 +271,13 @@ def test_publish_artifact_uncaught_postgres_errors_reproduce_http_500(isolated_s
             },
             req_id=3,
         )
-        assert bad_uuid.status_code == 500
+        assert bad_uuid.status_code == 200, bad_uuid.text
+        bad_uuid_res = bad_uuid.json()["result"]
+        assert bad_uuid_res["isError"] is True
+        assert bad_uuid_res["structuredContent"]["error"]["code"] == "invalid_input"
+        assert "UUID" in bad_uuid_res["structuredContent"]["error"]["detail"]
 
-        # Path B: NUL byte in detail string passes JSON Schema and hits Postgres jsonb rejection -> HTTP 500
+        # Path B: NUL byte in detail string is rejected at the boundary with structured invalid_input (not HTTP 500)
         nul_detail = _rpc_publish(
             client,
             fx["token"],
@@ -289,4 +295,61 @@ def test_publish_artifact_uncaught_postgres_errors_reproduce_http_500(isolated_s
             },
             req_id=4,
         )
-        assert nul_detail.status_code == 500
+        assert nul_detail.status_code == 200, nul_detail.text
+        nul_res = nul_detail.json()["result"]
+        assert nul_res["isError"] is True
+        assert nul_res["structuredContent"]["error"]["code"] == "invalid_input"
+        assert "NUL" in nul_res["structuredContent"]["error"]["detail"]
+
+    with connect() as conn:
+        art_count = conn.execute(
+            "SELECT count(*) AS n FROM autonomy_artifacts WHERE run_id = %s",
+            (fx["evaluator_run_id"],),
+        ).fetchone()["n"]
+        ev_count = conn.execute(
+            "SELECT count(*) AS n FROM autonomy_stage_evidence WHERE run_id = %s",
+            (fx["evaluator_run_id"],),
+        ).fetchone()["n"]
+    assert art_count == 0
+    assert ev_count == 0
+
+
+def test_publish_artifact_unexpected_db_error_returns_structured_internal_error_with_correlation(
+    isolated_service, monkeypatch
+):
+    """Unexpected psycopg failures return structured internal_error with correlation ID and no secret leak."""
+    svc, connect = isolated_service
+    fx = _setup_evaluator_fixture(svc, connect, monkeypatch)
+
+    def _boom(*args, **kwargs):
+        raise psycopg.OperationalError("simulated secret_dsn=postgres://user:pass@db/prod failure")
+
+    monkeypatch.setattr(svc, "publish_artifact", _boom)
+
+    with TestClient(fx["app"], raise_server_exceptions=False) as client:
+        resp = _rpc_publish(
+            client,
+            fx["token"],
+            {
+                "run_id": fx["evaluator_run_id"],
+                "stage": "evaluation",
+                "body": "Evaluation body",
+                "media_type": "text/markdown",
+                "inputs": [fx["rev_digest"]],
+                "detail": {
+                    "verdict": "sufficient",
+                    "locations": [{"location": "L1", "finding": "ok", "suggestion": "none"}],
+                    "whole_work_hash": fx["rev_digest"],
+                },
+            },
+            req_id=5,
+        )
+        assert resp.status_code == 200, resp.text
+        res = resp.json()["result"]
+        assert res["isError"] is True
+        err = res["structuredContent"]["error"]
+        assert err["code"] == "internal_error"
+        assert err.get("error_id")
+        assert f"ref: {err['error_id']}" in err["detail"]
+        assert "secret_dsn" not in err["detail"]
+        assert "postgres://" not in err["detail"]

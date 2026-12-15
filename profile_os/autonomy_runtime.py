@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import threading
+import uuid
 from typing import Any
 
 from fastapi import FastAPI, Request, Response
@@ -29,6 +31,12 @@ from .autonomy_mcp import (
 )
 from .autonomy_native_hatchet import PinnedHatchetAdapter
 from .autonomy_store import PostgresAutonomyService
+
+_LOGGER = logging.getLogger(__name__)
+
+
+def _is_db_error(exc: BaseException) -> bool:
+    return type(exc).__module__.startswith("psycopg")
 
 
 def _create_autonomy_mcp_app(
@@ -158,6 +166,33 @@ def _create_autonomy_mcp_app(
                         "content": [{"type": "text", "text": str(exc)}],
                         "isError": True,
                         "structuredContent": {"error": {"code": "invalid_input", "detail": str(exc)}},
+                    },
+                )
+            except Exception as exc:
+                error_id = uuid.uuid4().hex[:12]
+                _LOGGER.exception(
+                    "autonomy_rpc_internal_error error_id=%s tool=%s exc_type=%s",
+                    error_id,
+                    name,
+                    type(exc).__name__,
+                )
+                detail = (
+                    f"internal database error (ref: {error_id})"
+                    if _is_db_error(exc)
+                    else f"internal error (ref: {error_id})"
+                )
+                return _rpc_result(
+                    request_id,
+                    {
+                        "content": [{"type": "text", "text": detail}],
+                        "isError": True,
+                        "structuredContent": {
+                            "error": {
+                                "code": "internal_error",
+                                "detail": detail,
+                                "error_id": error_id,
+                            }
+                        },
                     },
                 )
         return _rpc_error(request_id, -32601, f"method not found: {method}")
