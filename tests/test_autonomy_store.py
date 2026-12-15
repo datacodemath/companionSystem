@@ -88,6 +88,89 @@ def task(task_id="root", parent_id=None):
             "branch":"main","deliverable":"script","acceptance_criteria":["complete"]}
 
 
+def test_signed_commission_reuses_root_budget_launch_fence_and_subtree_cancel(service, monkeypatch):
+    from types import SimpleNamespace
+
+    from test_autonomy_commission import child_of, example, signed
+
+    svc, connect, _ = service
+    _, policy, data, key = example()
+    root = CanonicalTaskInput.model_validate(data["root_task"])
+    with connect() as conn:
+        conn.execute("UPDATE autonomy_projects SET route_policy=%s WHERE project_id='garden'",
+                     (json.dumps(policy),))
+    svc.grant_project("owner", "garden", ["submit", "spawn", "read", "cancel", "checkpoint"],
+                      ["coordinator", "builder"])
+    with pytest.raises(GatewayError, match="owner-signed"):
+        svc.submit_task("owner", "garden", "coordinator", root, "unsigned", 1)
+    approval = signed(data, key)
+    accepted = svc.submit_task("owner", "garden", "coordinator", root, "signed", 1, approval=approval)
+    assert svc.submit_task("owner", "garden", "coordinator", root, "signed", 1, approval=approval) == accepted
+    with pytest.raises(GatewayError, match="already been used"):
+        svc.submit_task("owner", "garden", "coordinator", root, "new-request-key", 1, approval=approval)
+    root_id = accepted["run_id"]
+    with connect() as conn:
+        budget = conn.execute("SELECT * FROM autonomy_root_budgets WHERE root_run_id=%s", (root_id,)).fetchone()
+        assert budget["commission"] == approval
+        assert budget["max_tasks"] == budget["max_provider_turns"] == 2
+        assert budget["deadline_at"] == datetime.fromisoformat(data["deadline_utc"])
+        conn.execute("UPDATE autonomy_runs SET state='running' WHERE run_id=%s", (root_id,))
+    assert svc.checkpoint_project("owner", "garden", 1, {"goal": "new"}, [], "", "active",
+                                  [], "advance-checkpoint")["version"] == 2
+    hydrated, _ = svc.load_turn_task(SimpleNamespace(run_id=root_id, root_run_id=root_id,
+        project_id="garden", task_id=root.task_id, depth=0, turn=0, result_refs=[]),
+        profile_mode="workbench")
+    assert any('"version":1' in entry.replace(" ", "") for entry in hydrated.context)
+    monkeypatch.setattr("profile_os.autonomy_store.load_public_companion_catalog", lambda: {
+        "items": [{"id": role, "display_name": role, "lane": "test"} for role in policy["profile_modes"]],
+    })
+    envelope = svc.load_turn_context({
+        "run_id": root_id, "root_run_id": root_id, "project_id": "garden", "task_id": root.task_id,
+        "depth": 0, "turn": 0, "result_refs": [], "deadline_at": data["deadline_utc"],
+    })
+    packet = envelope["authorized_packet"]
+    assert envelope["admitted"] and envelope["project_version_read"] == 1
+    assert packet["commission"]["engineering"] is False
+    assert packet["commission"]["child_routes"]["builder"]["model"] == "gpt-6-luna"
+    assert [item["profile_id"] for item in packet["available_personas"]] == ["builder"]
+    svc.verify_turn_capability = lambda *_: {"capability_id": "cap-1", "turn_id": 0}
+    child_task = CanonicalTaskInput.model_validate(child_of(root).model_dump(mode="json"))
+    with pytest.raises(GatewayError, match="target"):
+        svc.spawn_subtask("owner", root_id, "builder", child_task.model_copy(update={"branch": "main"}),
+                          [], "wrong-branch", "test-token")
+    child = svc.spawn_subtask("owner", root_id, "builder", child_task, [], "in-scope", "test-token")
+    with pytest.raises(GatewayError, match="task ceiling"):
+        svc.spawn_subtask("owner", root_id, "builder", child_task.model_copy(update={"task_id": "extra"}),
+                          [], "over-budget", "test-token")
+    def prepare(run_id, persona, model):
+        attempt = str(uuid.uuid4())
+        svc.start_attempt({"attempt_id": attempt, "run_id": run_id, "turn": 0, "attempt_no": 1,
+            "observed_profile": persona, "profile_mode": "workbench", "hydration_mode": "workbench",
+            "sandbox_id": f"commission-{persona}", "requested_route": f"{model}/low",
+            "started_at": datetime.now(timezone.utc), "cleanup_state": "prepared"})
+        assert svc.admit_provider_turn(run_id, 0, attempt)["new"]
+        return attempt
+
+    root_attempt = prepare(root_id, "coordinator", "gpt-6-sol")
+    svc.authorize_provider_launch(root_attempt)
+    child_attempt = prepare(child["run_id"], "builder", "gpt-6-luna")
+    monkeypatch.setenv("AUTONOMY_TURN_CAPABILITY_KEY", "fixture-key-does-not-leave-this-test")
+    token = svc.open_turn_capability("owner", root_id, 0, "test-session", attempt_id=root_attempt)
+    assert svc.authenticate_turn_token(token)["run_id"] == root_id
+    svc.cancel_run("owner", root_id, "revoke")
+    assert svc.authenticate_turn_token(token) is None
+    assert svc.check_attempt_stop(root_attempt)["reason"] == "cancellation"
+    with pytest.raises(GatewayError, match="fenced"):
+        svc.authorize_provider_launch(child_attempt)
+    with connect() as conn:
+        for run_id in (root_id, child["run_id"]):
+            assert conn.execute("SELECT admission_closed FROM autonomy_runs WHERE run_id=%s",
+                                (run_id,)).fetchone()["admission_closed"]
+        assert conn.execute("SELECT turns_used FROM autonomy_root_budgets WHERE root_run_id=%s",
+                            (root_id,)).fetchone()["turns_used"] == 1
+    assert svc.get_project("owner", "garden", 1)["version"] == 1
+
+
 def admit(svc, key="key", task_id="root", objective="write"):
     parsed=CanonicalTaskInput.model_validate({**task(task_id),"objective":objective})
     return svc.submit_task("owner","garden","trace",parsed,key,1)

@@ -1,0 +1,45 @@
+{
+  "version": "autonomy-commission-v1",
+  "project_id": "jobops-fixture",
+  "environment": "isolated-review",
+  "project_version": 1,
+  "root_persona": "coordinator",
+  "deadline_utc": "2026-12-16T08:30:00Z",
+  "max_tasks": 3,
+  "max_provider_turns": 4,
+  "roles": {
+    "coordinator": {
+      "model": "gpt-6-sol",
+      "reasoning_effort": "low",
+      "delegates_to": ["implementation"],
+      "engineering": false
+    },
+    "implementation": {
+      "model": "gpt-6-luna",
+      "reasoning_effort": "low",
+      "delegates_to": [],
+      "engineering": true
+    }
+  },
+  "root_task": {
+    "task_id": "jobops-fixture-example-001",
+    "parent_id": null,
+    "hydration_mode": "workbench",
+    "model": "gpt-6-sol",
+    "reasoning_effort": "low",
+    "objective": "Reduce repeated answer entry for the approved JobOps fixture offers.",
+    "context": [],
+    "repository": "example/jobops-fixture",
+    "branch": "review/commission-example",
+    "base_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "allowed_actions": ["spawn_subtask"],
+    "constraints": [
+      "Use only synthetic offers and candidate information.",
+      "Keep the pinned prior revision available.",
+      "No production deploys or real applications."
+    ],
+    "time_limit_minutes": 20,
+    "deliverable": "A reviewable fixture-branch patch and a two-offer regression report.",
+    "acceptance_criteria": ["Two fixture offers reach human review without submitting."]
+  }
+}

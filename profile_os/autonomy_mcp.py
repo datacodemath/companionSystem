@@ -72,6 +72,9 @@ def _tool(name: str, properties: dict[str, Any], required: list[str], descriptio
 
 AUTONOMY_TOOLS = [
     _tool("submit_task", {"project_id": ID, "persona": ID, "task": TASK_SCHEMA,
+                          "approval": {"type": "object", "properties": {
+                              "commission": {"type": "object"}, "signature": ID},
+                              "required": ["commission", "signature"], "additionalProperties": False},
                           "request_key": KEY, "expected_version": {"type": "integer", "minimum": 1}},
           ["project_id", "persona", "task", "request_key"], "Durably admit an authorized root task and return immediately."),
     _tool("spawn_subtask", {"parent_run_id": ID, "persona": ID, "task": TASK_SCHEMA,
@@ -158,7 +161,8 @@ class AutonomyService(Protocol):
     def authorize(self, principal_id: str, project_id: str, operation: str,
                   persona: str | None = None) -> None: ...
     def submit_task(self, principal_id: str, project_id: str, persona: str,
-                    task: TaskInput, request_key: str, expected_version: int | None) -> dict: ...
+                    task: TaskInput, request_key: str, expected_version: int | None,
+                    *, approval: dict | None = None) -> dict: ...
     def spawn_subtask(self, principal_id: str, parent_run_id: str, persona: str,
                       task: TaskInput, depends_on: list[str], request_key: str,
                       turn_capability: str | None, caller_session_id: str | None) -> dict: ...
@@ -208,6 +212,9 @@ class AutonomyMCPGateway:
             if broker_context.get("broker_scope") == "own_status" and (
                     name != "get_run_status" or args.get("run_id") != broker_context["run_id"]):
                 raise GatewayError("forbidden", "own_status capability permits only its bound run status")
+            if broker_context.get("commission_bound") and name not in {
+                    "get_run_status", "get_result", "get_project", "read_reference", "spawn_subtask"}:
+                raise GatewayError("forbidden", "commission turns permit only scoped reads and delegation")
             if (name in {"spawn_subtask","get_project","checkpoint_project"}
                     and broker_context.get("profile_mode") not in {"conversation","workbench"}):
                 raise GatewayError("forbidden",
@@ -225,7 +232,8 @@ class AutonomyMCPGateway:
                 raise GatewayError("invalid_input", "root TaskInput.parent_id must be null")
             self.service.authorize(principal_id, args["project_id"], "submit", args["persona"])
             return self.service.submit_task(principal_id, args["project_id"], args["persona"],
-                                            args["task"], args["request_key"], args.get("expected_version"))
+                                            args["task"], args["request_key"], args.get("expected_version"),
+                                            **({"approval": args["approval"]} if "approval" in args else {}))
         if name == "spawn_subtask":
             if not args["task"].parent_id:
                 raise GatewayError("invalid_input", "child TaskInput.parent_id is required")
@@ -287,6 +295,11 @@ class AutonomyMCPGateway:
             self.service.authorize(principal_id,args["project_id"],"read")
             if self.broker_only and args["project_id"]!=broker_context["project_id"]:
                 raise GatewayError("forbidden", "project is outside this turn capability")
+            if self.broker_only and broker_context.get("commission_bound"):
+                version = broker_context["project_version_read"]
+                if args.get("version", version) != version:
+                    raise GatewayError("forbidden", "checkpoint version is outside this commission")
+                args["version"] = version
             return self.service.get_project(principal_id,args["project_id"],args.get("version"))
         if name == "checkpoint_project":
             self.service.authorize(principal_id,args["project_id"],"checkpoint")

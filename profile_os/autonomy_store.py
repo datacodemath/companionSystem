@@ -22,6 +22,9 @@ from typing import Any, Callable
 from .autonomy_catalog import load_public_companion_catalog
 from .autonomy_mcp import GatewayError, TaskInput
 from .autonomy_checkpoint import CommitTurnOutcome, proposal_hash
+from .autonomy_commission import (CODEX_PROVIDER_DESTINATIONS, DELEGATE, ENGINEERING,
+                                  PRIVATE_BROKER_URL, Commission, authorize_child,
+                                  authorize_task, reject_unsigned_protected_task, verify_root)
 from .autonomy_status import NativeStatusObserver, project_queue, selected_observed_worker
 
 
@@ -558,20 +561,30 @@ class PostgresAutonomyService:
         conn.execute("SELECT pg_advisory_xact_lock(%s)", (int.from_bytes(lock_key, "big", signed=True),))
 
     def submit_task(self, principal_id: str, project_id: str, persona: str, task: TaskInput,
-                    request_key: str, expected_version: int | None) -> dict:
+                    request_key: str, expected_version: int | None, *, approval: dict | None = None) -> dict:
         self.authorize(principal_id, project_id, "submit", persona)
         payload = {"project_id": project_id, "persona": persona, "task": task.model_dump(mode="json"),
                    "expected_version": expected_version}
+        if approval is not None:
+            payload["approval"] = approval
         digest = canonical_hash(payload)
         with self.connect() as conn:
             self._lock_command(conn, principal_id, "submit_task", request_key)
             prior = self._command(conn, principal_id, "submit_task", request_key, digest)
             if prior is not None:
                 return prior
-            _, version, route_policy = self._active_project(conn, project_id)
+            environment, version, route_policy = self._active_project(conn, project_id)
             if expected_version is not None and expected_version != version:
                 raise GatewayError("conflict", f"expected project version {expected_version}; current version is {version}")
             task=self._resolve_route(task,route_policy)
+            commission = None
+            if approval is None:
+                reject_unsigned_protected_task(task.allowed_actions, route_policy)
+            else:
+                commission = verify_root(approval, policy=route_policy, project_id=project_id, environment=environment,
+                    project_version=version, persona=persona, task=task)
+                if conn.execute("SELECT 1 FROM autonomy_tasks WHERE task_id=%s", (task.task_id,)).fetchone():
+                    raise GatewayError("conflict", "this commission task ID has already been used")
             # Persist the resolved route, while keeping idempotency bound to
             # the caller's exact canonical request above.
             task_json = task.model_dump(mode="json")
@@ -582,6 +595,12 @@ class PostgresAutonomyService:
                          (run_id, task_id, project_id, run_id, version))
             from .autonomy_budgets import RootBudgetGuard
             RootBudgetGuard.register_root(conn,str(run_id))
+            if commission is not None:
+                conn.execute("""UPDATE autonomy_root_budgets
+                    SET commission=%s, deadline_at=LEAST(deadline_at,%s), max_tasks=%s, max_provider_turns=%s
+                    WHERE root_run_id=%s""",
+                    (json.dumps(approval), commission.deadline, commission.max_tasks,
+                     commission.max_provider_turns, str(run_id)))
             deadline=conn.execute("SELECT deadline_at FROM autonomy_root_budgets WHERE root_run_id=%s",(str(run_id),)).fetchone()["deadline_at"].isoformat()
             response = {"run_id": str(run_id), "task_id": task_id, "project_id": project_id, "state": "accepted"}
             conn.execute("INSERT INTO autonomy_commands(principal_id,operation,request_key,payload_hash,run_id,binding_state,response) VALUES(%s,'submit_task',%s,%s,%s,'accepted',%s)",
@@ -639,6 +658,16 @@ class PostgresAutonomyService:
             route_policy=policy_row["route_policy"] if isinstance(policy_row,dict) else policy_row[0]
             if isinstance(route_policy,str): route_policy=json.loads(route_policy)
             task=self._resolve_route(task,route_policy)
+            approval=conn.execute("SELECT commission FROM autonomy_root_budgets WHERE root_run_id=%s",
+                                  (root_run_id,)).fetchone()["commission"]
+            if approval is None:
+                reject_unsigned_protected_task(task.allowed_actions, route_policy)
+            else:
+                commission = Commission.model_validate(approval["commission"])
+                parent_task = conn.execute("SELECT canonical_input,persona FROM autonomy_tasks WHERE task_id=%s",
+                                           (parent_task_id,)).fetchone()
+                authorize_child(commission, route_policy, parent_task["persona"],
+                    task.__class__.model_validate(parent_task["canonical_input"]), persona, task)
             approved_handoffs=[]
             if handoff_refs:
                 with self.connect() as verify_conn:
@@ -665,6 +694,11 @@ class PostgresAutonomyService:
                 conn.execute("INSERT INTO autonomy_child_handoffs(parent_run_id,parent_turn,child_run_id,attempt_id,digest) VALUES(%s,%s,%s,%s,%s)",
                     (parent_run_id,handoff_turn,child_run_id,attempt_id,ref))
             for dep in depends_on:
+                if approval is not None:
+                    scoped = conn.execute("SELECT 1 FROM autonomy_runs WHERE run_id=%s AND root_run_id=%s",
+                                          (dep, root_run_id)).fetchone()
+                    if not scoped:
+                        raise GatewayError("forbidden", "commission dependencies must belong to this root")
                 dep_row = conn.execute("SELECT project_id,state,receipt_hash FROM autonomy_runs WHERE run_id=%s", (dep,)).fetchone()
                 if not dep_row:
                     raise GatewayError("not_found", "dependency not found")
@@ -800,12 +834,15 @@ class PostgresAutonomyService:
             row=conn.execute("""SELECT r.run_id,r.project_id,r.task_id,r.root_run_id,r.parent_run_id,
                 t.persona,c.turn,c.attempt_id,a.profile_mode,a.hydration_mode,a.observed_profile,
                 a.provider_session_id,a.sandbox_id,a.hydration_proof,a.effective_route_verified,
-                a.provider_started,a.cleanup_state,c.broker_scope
+                a.provider_started,a.cleanup_state,c.broker_scope,
+                (b.commission IS NOT NULL) AS commission_bound,r.project_version_read
                 FROM autonomy_turn_capabilities c JOIN autonomy_runs r USING(run_id)
                 JOIN autonomy_tasks t ON t.task_id=r.task_id AND t.project_id=r.project_id
+                LEFT JOIN autonomy_root_budgets b ON b.root_run_id=r.root_run_id
                 LEFT JOIN autonomy_attempts a ON a.attempt_id=c.attempt_id
                 WHERE c.principal_id=%s AND c.session_id=%s AND c.expires_at>now()
                   AND c.committed_at IS NULL AND r.state='running' AND r.admission_closed=false
+                  AND (b.commission IS NULL OR b.deadline_at>now())
                   AND (%s::uuid IS NULL OR r.run_id=%s::uuid)
                   AND (%s::integer IS NULL OR c.turn=%s::integer)
                   AND (%s::char(64) IS NULL OR c.capability_hash=%s::char(64))
@@ -1095,7 +1132,9 @@ class PostgresAutonomyService:
                  UNION ALL SELECT p.run_id,p.parent_run_id,a.depth+1 FROM autonomy_runs p JOIN ancestry a ON p.run_id=a.parent_run_id)
                  SELECT t.canonical_input,t.persona,t.project_id,r.root_run_id,r.parent_run_id,
                    (SELECT max(depth) FROM ancestry) AS depth,r.project_version_read,
-                   r.state,r.admission_closed
+                   r.state,r.admission_closed,
+                   EXISTS (SELECT 1 FROM autonomy_root_budgets b WHERE b.root_run_id=r.root_run_id
+                           AND b.commission IS NOT NULL) AS commission_bound
                  FROM autonomy_tasks t JOIN autonomy_runs r USING(task_id,project_id)
                  WHERE r.run_id=%s AND r.task_id=%s AND r.project_id=%s
                  FOR UPDATE OF r""",
@@ -1110,6 +1149,7 @@ class PostgresAutonomyService:
             turn_number=getattr(value,"turn",None)
             if (turn_number==0 and str(data["root_run_id"])==str(value.run_id)
                     and data["parent_run_id"] is None
+                    and not data.get("commission_bound")
                     and not data["admission_closed"]
                     and data["state"] in {"accepted","queued","running","waiting"}):
                 attempt=conn.execute("SELECT 1 FROM autonomy_attempts WHERE run_id=%s AND turn=0 LIMIT 1",
@@ -1226,7 +1266,7 @@ class PostgresAutonomyService:
         with self.connect() as conn:
             row=conn.execute("""SELECT r.state,r.admission_closed,r.project_version_read,b.deadline_at,
                 floor(extract(epoch from b.deadline_at-now()))::integer AS remaining_seconds,
-                t.canonical_input,t.persona,p.route_policy FROM autonomy_runs r JOIN autonomy_root_budgets b ON b.root_run_id=r.root_run_id
+                t.canonical_input,t.persona,p.route_policy,b.commission FROM autonomy_runs r JOIN autonomy_root_budgets b ON b.root_run_id=r.root_run_id
                 JOIN autonomy_tasks t ON t.task_id=r.task_id AND t.project_id=r.project_id
                 JOIN autonomy_projects p ON p.project_id=r.project_id
                 WHERE r.run_id=%s AND r.task_id=%s AND r.project_id=%s AND r.root_run_id=%s""",
@@ -1249,6 +1289,14 @@ class PostgresAutonomyService:
         if isinstance(row["canonical_input"],str): original=json.loads(row["canonical_input"])
         else: original=row["canonical_input"]
         profile_id=row["persona"]
+        approval = row.get("commission")
+        commission = None
+        if approval is None:
+            reject_unsigned_protected_task(original.get("allowed_actions", []), policy)
+        else:
+            commission = Commission.model_validate(approval["commission"])
+            authorize_task(commission, policy, profile_id,
+                           self.canonical_task_model.model_validate(original))
         profile_mode=policy.get("profile_modes",{}).get(profile_id)
         if profile_mode not in {"actor","editor","conversation","workbench"}:
             raise GatewayError("forbidden","project policy does not authorize a trusted mode for this profile")
@@ -1282,7 +1330,24 @@ class PostgresAutonomyService:
             if not isinstance(profile_modes,dict) or not profile_modes:
                 raise GatewayError("forbidden","project policy has no approved persona roster")
             available=[]
-            for profile in sorted(profile_modes):
+            eligible = profile_modes
+            if commission is not None:
+                role = commission.roles[profile_id]
+                eligible = role.delegates_to if DELEGATE in original["allowed_actions"] else []
+                packet["commission"] = {
+                    "root_task_id": commission.root_task["task_id"],
+                    "deadline_utc": commission.deadline_utc,
+                    "broker_url": PRIVATE_BROKER_URL,
+                    "provider_destinations": list(CODEX_PROVIDER_DESTINATIONS),
+                    "engineering": ENGINEERING in original["allowed_actions"],
+                    "delegation_instruction": "Use the explicit spawn_subtask tool for any approved child.",
+                    "child_routes": {child: {
+                        "model": commission.roles[child].model,
+                        "reasoning_effort": commission.roles[child].reasoning_effort,
+                        "engineering": commission.roles[child].engineering,
+                    } for child in eligible},
+                }
+            for profile in sorted(eligible):
                 mode=profile_modes[profile]
                 identity=identities.get(profile)
                 if mode not in {"actor","editor","conversation","workbench"} or identity is None:
@@ -1702,6 +1767,11 @@ class PostgresAutonomyService:
             # the next fresh ordinary turn must re-evaluate them against the
             # winning checkpoint.
             child_specs=[] if checkpoint_outcome and checkpoint_outcome.get("status")=="conflict" else list(getattr(output,"subtasks",[]) or [])
+            if child_specs:
+                budget = conn.execute("SELECT commission FROM autonomy_root_budgets WHERE root_run_id=%s",
+                                      (value.root_run_id,)).fetchone()
+                if budget and budget["commission"] is not None:
+                    raise GatewayError("forbidden", "commission descendants require explicit role-bound spawn")
             if child_specs and trusted_profile_mode not in {"conversation","workbench"}:
                 raise GatewayError("forbidden","fallback child intents require the trusted conversation or workbench role")
             if value.depth>=4 and child_specs:
@@ -2560,6 +2630,7 @@ class PostgresAutonomyService:
             self._lock_command(conn,principal_id,"schedule_task",request_key)
             _,version,route_policy=self._active_project(conn,project_id)
             task=self._resolve_route(task,route_policy)
+            reject_unsigned_protected_task(task.allowed_actions, route_policy)
             payload["task"]=task.model_dump(mode="json")
             existing = conn.execute("SELECT schedule_id,native_trigger_id,enabled,next_fire_at,task_template,when_spec,project_id,persona FROM autonomy_schedules WHERE principal_id=%s AND request_key=%s FOR UPDATE", (principal_id,request_key)).fetchone()
             if existing:
@@ -2611,6 +2682,7 @@ class PostgresAutonomyService:
             task_id=f"schedule-{run_id}"
             task=parsed.__class__.model_validate({**parsed.model_dump(mode="json"),"task_id":task_id,"parent_id":None})
             task=self._resolve_route(task,policy)
+            reject_unsigned_protected_task(task.allowed_actions, policy)
             task_json=task.model_dump(mode="json")
             conn.execute("INSERT INTO autonomy_tasks(task_id,project_id,parent_task_id,persona,canonical_input,canonical_input_hash) VALUES(%s,%s,NULL,%s,%s,%s)",(task_id,s["project_id"],s["persona"],json.dumps(task_json),canonical_hash(task_json)))
             conn.execute("INSERT INTO autonomy_runs(run_id,task_id,project_id,root_run_id,project_version_read,state,origin,schedule_id,occurrence_at) VALUES(%s,%s,%s,%s,%s,'accepted','schedule',%s,%s)",(run_id,task_id,s["project_id"],run_id,version,schedule_id,occurrence))
@@ -2936,7 +3008,21 @@ class PostgresAutonomyService:
             row=conn.execute("SELECT run_id FROM autonomy_turn_admissions WHERE attempt_id=%s",(attempt_id,)).fetchone()
             if not row: raise GatewayError("forbidden","provider attempt has no root-budget admission")
             run_id=str(row["run_id"])
-            RootBudgetGuard._lock(conn,run_id)
+            _, budget = RootBudgetGuard._lock(conn,run_id)
+            binding = conn.execute("""SELECT t.canonical_input,t.persona,p.route_policy
+                FROM autonomy_runs r JOIN autonomy_tasks t USING(task_id,project_id)
+                JOIN autonomy_projects p USING(project_id) WHERE r.run_id=%s AND p.active""",
+                (run_id,)).fetchone()
+            if not binding:
+                raise GatewayError("forbidden", "provider launch has no active project policy")
+            approval = budget["commission"]
+            if approval is None:
+                reject_unsigned_protected_task(binding["canonical_input"].get("allowed_actions", []),
+                                         binding["route_policy"])
+            else:
+                authorize_task(Commission.model_validate(approval["commission"]),
+                               binding["route_policy"], binding["persona"],
+                               self.canonical_task_model.model_validate(binding["canonical_input"]))
             RootBudgetGuard.mark_launched(conn,attempt_id)
 
     def record_provider_started(self,attempt_id:str)->None:

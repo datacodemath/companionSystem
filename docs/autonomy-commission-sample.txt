@@ -1,0 +1,35 @@
+AUTONOMY OWNER AUTHORIZATION
+
+Commission: jobops-fixture-example-001 · jobops-fixture v1 · isolated-review
+Objective: Reduce repeated answer entry for the approved JobOps fixture offers.
+Deliverable: A reviewable fixture-branch patch and a two-offer regression report.
+Ends: 2026-12-16T08:30:00Z. Root task limit: 20 minutes.
+Quota: 3 tasks and 4 provider turns across the tree.
+Provider billing remains governed by the existing account quota. This approval has no currency cap.
+Root role: coordinator
+
+RESOURCE | OPERATION | REASON
+example/jobops-fixture @ review/commission-example (aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa) | Read pinned source | Establish evidence and prepare the requested deliverable
+Approved project checkpoint version | Read | Recover the task context and last known good work
+Current turn and declared in-tree evidence | Read | Review progress and child results
+Signed role graph below | Delegate | Split the approved objective within the same target and quota
+example/jobops-fixture @ review/commission-example (aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa) | Luna edit in the isolated checkout | Implement the approved deliverable
+example/jobops-fixture @ review/commission-example (aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa) | Trusted publication to the same authorized branch on success | Retain a recoverable version
+chatgpt.com:443, api.openai.com:443, auth.openai.com:443 | Existing Codex provider transport | Run the approved model
+https://127.0.0.1:30889/broker/mcp (container alias autonomy-v1-hatchet:30889 over the private socket) | Existing private turn broker | Read scoped evidence and delegate
+
+Excluded: other repositories, branches, secrets, destinations and deployment.
+Revocation: use the existing cancel operation on the root run.
+
+ROLE | MODEL / EFFORT | APPROVED CHILD ROLES | ENGINEERING
+coordinator | gpt-6-sol / low | implementation | No
+implementation | gpt-6-luna / low | None | Yes
+
+Signed constraints:
+• Use only synthetic offers and candidate information.
+• Keep the pinned prior revision available.
+• No production deploys or real applications.
+Acceptance:
+• Two fixture offers reach human review without submitting.
+
+Signing payload SHA-256: 3b6b6dca1838857bdb6fafbbd3b834169a45666f1f5b97f3255aecbf4f7ac869

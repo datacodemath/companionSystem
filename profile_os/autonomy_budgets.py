@@ -22,6 +22,9 @@ CREATE TABLE IF NOT EXISTS autonomy_turn_admissions (
 );
 ALTER TABLE autonomy_turn_admissions ADD COLUMN IF NOT EXISTS turn_counted boolean NOT NULL DEFAULT false;
 ALTER TABLE autonomy_turn_admissions ADD COLUMN IF NOT EXISTS provider_observed boolean NOT NULL DEFAULT false;
+ALTER TABLE autonomy_root_budgets ADD COLUMN IF NOT EXISTS commission jsonb;
+ALTER TABLE autonomy_root_budgets ADD COLUMN IF NOT EXISTS max_tasks integer NOT NULL DEFAULT 32 CHECK(max_tasks BETWEEN 1 AND 32);
+ALTER TABLE autonomy_root_budgets ADD COLUMN IF NOT EXISTS max_provider_turns integer NOT NULL DEFAULT 64 CHECK(max_provider_turns BETWEEN 1 AND 64);
 CREATE TABLE IF NOT EXISTS autonomy_infra_failures (
  attempt_id uuid PRIMARY KEY, run_id uuid NOT NULL REFERENCES autonomy_runs(run_id),
  created_at timestamptz NOT NULL DEFAULT now()
@@ -55,7 +58,7 @@ class RootBudgetGuard:
             raise GatewayError("not_found", "run not found")
         root = str(relation["root_run_id"])
         cls.register_root(conn, root)
-        budget = conn.execute("SELECT root_run_id,turns_used,deadline_at,"
+        budget = conn.execute("SELECT root_run_id,turns_used,deadline_at,commission,max_tasks,max_provider_turns,"
             "floor(extract(epoch from deadline_at-now()))::integer AS remaining_seconds "
             "FROM autonomy_root_budgets WHERE root_run_id=%s FOR UPDATE", (root,)).fetchone()
         if not budget:
@@ -84,7 +87,7 @@ class RootBudgetGuard:
             raise GatewayError("invalid_input", "invalid child count")
         root, budget = cls._lock(conn, parent_run_id)
         count = conn.execute("SELECT count(*) AS n FROM autonomy_runs WHERE root_run_id=%s", (root,)).fetchone()["n"]
-        if count + child_count > 32:
+        if count + child_count > budget["max_tasks"]:
             raise GatewayError("budget_exhausted", "root task ceiling reached")
         return budget["remaining_seconds"]
 
@@ -110,7 +113,7 @@ class RootBudgetGuard:
             conn.execute("UPDATE autonomy_turn_admissions SET attempt_id=%s,state='admitted',receipt_hash=NULL,turn_counted=false,provider_observed=false "
                          "WHERE run_id=%s AND turn=%s", (attempt_id, run_id, turn))
         else:
-            if budget["turns_used"] >= 64:
+            if budget["turns_used"] >= budget["max_provider_turns"]:
                 raise GatewayError("budget_exhausted", "root agent-turn ceiling reached")
             conn.execute("INSERT INTO autonomy_turn_admissions(run_id,turn,root_run_id,attempt_id,state) "
                          "VALUES(%s,%s,%s,%s,'admitted')", (run_id, turn, root, attempt_id))
@@ -126,7 +129,7 @@ class RootBudgetGuard:
         row = conn.execute("SELECT state FROM autonomy_turn_admissions WHERE attempt_id=%s FOR UPDATE", (attempt_id,)).fetchone()
         if row["state"] != "admitted":
             raise GatewayError("conflict", "provider launch is not authorized by a new admission")
-        if budget["turns_used"] >= 64:
+        if budget["turns_used"] >= budget["max_provider_turns"]:
             raise GatewayError("budget_exhausted", "root agent-turn ceiling reached")
         conn.execute("UPDATE autonomy_root_budgets SET turns_used=turns_used+1 WHERE root_run_id=%s", (root,))
         conn.execute("UPDATE autonomy_turn_admissions SET state='launched',turn_counted=true WHERE attempt_id=%s", (attempt_id,))
