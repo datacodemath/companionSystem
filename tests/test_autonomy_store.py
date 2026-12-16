@@ -1255,8 +1255,9 @@ def test_committed_turn_context_replays_exact_native_activity_without_mutating_l
         before={table:conn.execute(f"select count(*) from {table}").fetchone()["count"] for table in tables}
         version_before=conn.execute("select project_version_read from autonomy_runs where run_id=%s",
                                     (run["run_id"],)).fetchone()["project_version_read"]
+    deadline_utc=deadline.astimezone(timezone.utc).isoformat()
     request={"project_id":"garden","task_id":run["task_id"],"run_id":run["run_id"],
-        "root_run_id":run["run_id"],"deadline_at":deadline.isoformat(),"depth":0,"turn":0,
+        "root_run_id":run["run_id"],"deadline_at":deadline_utc,"depth":0,"turn":0,
         "result_refs":[],"attempt_id":attempt_id,"activity_id":activity_id,
         "coordinator_run_id":coordinator_id}
     def forbidden_hydration(*_args,**_kwargs):
@@ -1272,7 +1273,7 @@ def test_committed_turn_context_replays_exact_native_activity_without_mutating_l
     from autonomy_worker_runtime import TurnContextLoader
     activity_context=SimpleNamespace(task_run_id=activity_id,parent_workflow_run_id=coordinator_id)
     turn=TurnInput(project_id="garden",task_id=run["task_id"],run_id=run["run_id"],
-        root_run_id=run["run_id"],deadline_at=deadline.isoformat(),depth=0,turn=0,result_refs=[])
+        root_run_id=run["run_id"],deadline_at=deadline_utc,depth=0,turn=0,result_refs=[])
     class ServiceGateway:
         def load_turn_context(self,*,value): return live.load_turn_context(value)
     typed_replay=TurnContextLoader(ServiceGateway(),"https://gateway.fixture.invalid/mcp")(
