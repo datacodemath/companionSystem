@@ -9,10 +9,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import stat
 import subprocess
 import sys
-import tempfile
 
 # Allow running both as a standalone script and as an imported module.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -42,31 +40,6 @@ def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _sync_dir(path: Path) -> None:
-    fd = os.open(path, os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
-def _atomic_write_json(path: Path, payload: dict) -> None:
-    parent = path.parent
-    require(parent.is_dir(), f"Parent directory does not exist: {parent}")
-    body = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
-    with tempfile.NamedTemporaryFile(dir=parent, delete=False) as stream:
-        staging = Path(stream.name)
-        try:
-            stream.write(body)
-            stream.flush()
-            os.fchmod(stream.fileno(), 0o600)
-            os.fsync(stream.fileno())
-            os.replace(staging, path)
-            _sync_dir(parent)
-        finally:
-            staging.unlink(missing_ok=True)
-
-
 class RealCutoverController:
     """Fail-closed controller for coordinated gateway, worker, executor, and broker cutover."""
 
@@ -80,8 +53,7 @@ class RealCutoverController:
                 "units",
                 "broker_socket_host",
                 "broker_socket_path",
-                "admission_fence_file",
-                "drain_probes",
+                "maintenance_command",
                 "gateway_health_probe",
                 "broker_tls_probe",
             ),
@@ -116,23 +88,12 @@ class RealCutoverController:
             "Controller broker_socket_path disagrees with manifest",
         )
 
-        self.admission_fence_file = absolute_path(config["admission_fence_file"])
-        require(
-            self.admission_fence_file.parent.resolve(strict=True) == self.admission_fence_file.parent,
-            "admission_fence_file parent must be canonical",
-        )
-
-        # Drain probes: list of allowlisted argv lists; each must exit 0 and print {"idle": true}.
-        drain_probes = config["drain_probes"]
-        require(isinstance(drain_probes, list), "drain_probes must be a list")
-        self.drain_probes = []
-        for idx, probe in enumerate(drain_probes):
-            require(
-                isinstance(probe, list) and len(probe) >= 1 and all(isinstance(a, str) and a for a in probe),
-                f"drain_probes[{idx}]: must be a non-empty argv list",
-            )
-            absolute_path(probe[0])
-            self.drain_probes.append(probe)
+        command = config["maintenance_command"]
+        require(isinstance(command, list) and command
+                and all(isinstance(arg, str) and arg for arg in command),
+                "maintenance_command must be a non-empty fixed argv")
+        absolute_path(command[0])
+        self.maintenance_command = tuple(command)
 
         self.gateway_health_probe = config["gateway_health_probe"]
         if self.gateway_health_probe is not None:
@@ -157,30 +118,31 @@ class RealCutoverController:
         )
         return json.loads(self.manifest_path.read_text(encoding="utf-8"))
 
-    def _read_admission_open(self) -> bool:
-        """Read durable admission state from admission_fence_file.
-
-        File format: {"admission_open": bool}. Fails closed if missing or corrupt.
-        """
-        require(
-            self.admission_fence_file.is_file(),
-            f"Admission fence state file missing: {self.admission_fence_file}",
-        )
-        info = os.lstat(self.admission_fence_file)
-        require(stat.S_ISREG(info.st_mode), "Admission fence file must be a regular file")
+    def _maintenance(self, operation, generation=None):
+        argv = [*self.maintenance_command, operation]
+        if generation is not None:
+            argv.append(str(generation))
         try:
-            data = json.loads(self.admission_fence_file.read_text(encoding="utf-8"))
-        except ValueError:
-            raise TransportError("Corrupt admission fence state file") from None
-        exact_keys(data, ("admission_open",))
-        require(type(data["admission_open"]) is bool, "Invalid admission_open value")
-        return data["admission_open"]
+            result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True,
+                                    text=True, timeout=30, check=True)
+            data = json.loads(result.stdout)
+        except (subprocess.SubprocessError, OSError, ValueError):
+            raise ControllerError("Durable maintenance evidence unavailable") from None
+        require(isinstance(data, dict)
+                and type(data.get("admission_open")) is bool
+                and type(data.get("generation")) is int and data["generation"] >= 0
+                and type(data.get("drained")) is bool
+                and not (data["admission_open"] and data["drained"]),
+                "Malformed durable maintenance evidence")
+        return data
 
-    def _write_admission_open(self, open_state: bool) -> None:
-        require(type(open_state) is bool, "admission payload must be a boolean")
-        _atomic_write_json(self.admission_fence_file, {"admission_open": open_state})
-        observed = self._read_admission_open()
-        require(observed is open_state, "Admission fence readback failed")
+    def _read_admission_open(self):
+        return self._maintenance("observe")["admission_open"]
+
+    def _require_drained(self):
+        state = self._maintenance("assert_sealed")
+        require(not state["admission_open"] and state["drained"] and state.get("idle") is True,
+                "Refusing service mutation without verified drain")
 
     def observe(self) -> dict:
         # Re-verify manifest integrity on every observation so stale manifests fail closed.
@@ -207,39 +169,38 @@ class RealCutoverController:
         # Verify host identities before mutating admission state.
         for host in HOSTS:
             self.transports[host].verify_identity()
-        self._write_admission_open(payload)
+        if payload:
+            prior = self._maintenance("observe")
+            require(not prior["admission_open"] and prior["drained"],
+                    "Reopen requires a verified closed generation")
+            gateway = absolute_path(self.manifest["gateway_link"]).resolve(strict=True)
+            for role_set in ("previous", "candidate"):
+                paths = {role: self.manifest[role_set][role]["path"] for role in ROLES}
+                if paths["gateway"] == str(gateway):
+                    self.probe(paths)
+                    break
+            else:
+                raise ControllerError("Reopen requires a manifest-pinned gateway")
+            changed = self._maintenance("open", prior["generation"])
+        else:
+            changed = self._maintenance("close")
+        observed = self._maintenance("observe")
+        require(changed["admission_open"] is payload
+                and observed["admission_open"] is payload
+                and changed["generation"] == observed["generation"],
+                "Durable admission readback failed")
         return True
 
     def drain(self) -> bool:
         self._load_verified_manifest()
-        if self._read_admission_open():
-            return False
         for host in HOSTS:
             self.transports[host].verify_identity()
-        for probe_argv in self.drain_probes:
-            try:
-                result = subprocess.run(
-                    probe_argv,
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                    check=False,
-                )
-            except (subprocess.TimeoutExpired, OSError):
-                return False
-            if result.returncode != 0:
-                return False
-            try:
-                body = json.loads(result.stdout)
-            except ValueError:
-                return False
-            if not isinstance(body, dict) or body.get("idle") is not True:
-                return False
-        return True
+        state = self._maintenance("drain")
+        return not state["admission_open"] and state["drained"] and state.get("idle") is True
 
     def set_active(self, payload) -> bool:
         self._load_verified_manifest()
-        require(not self._read_admission_open(), "Refusing service mutation while admission is open")
+        self._require_drained()
         exact_keys(payload, ("unit", "value"))
         logical_unit = payload["unit"]
         value = payload["value"]
@@ -254,7 +215,7 @@ class RealCutoverController:
 
     def set_enabled(self, payload) -> bool:
         self._load_verified_manifest()
-        require(not self._read_admission_open(), "Refusing enablement mutation while admission is open")
+        self._require_drained()
         exact_keys(payload, ("unit", "value"))
         logical_unit = payload["unit"]
         value = payload["value"]
@@ -266,7 +227,7 @@ class RealCutoverController:
 
     def reload(self) -> bool:
         self._load_verified_manifest()
-        require(not self._read_admission_open(), "Refusing daemon-reload while admission is open")
+        self._require_drained()
         for host in HOSTS:
             self.transports[host].daemon_reload()
         return True

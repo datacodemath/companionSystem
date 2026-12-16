@@ -321,11 +321,30 @@ class TestRealCutoverControllerQualification(unittest.TestCase):
         yoga_id_stub.write_text("#!/bin/sh\nprintf 'yoga-host-01\\n'\n")
         yoga_id_stub.chmod(0o755)
 
-        drain_stub = bin_dir / "drain-probe"
-        drain_stub.write_text(
-            f"#!/bin/sh\ncat {str(case_dir / 'drain-state.json')!r}\n"
-        )
-        drain_stub.chmod(0o755)
+        maintenance_stub = bin_dir / "maintenance"
+        maintenance_stub.write_text(f"#!{sys.executable}\n" + """
+import json
+import os
+from pathlib import Path
+import sys
+state_path = Path(os.environ["STUB_MAINTENANCE_STATE"])
+state = json.loads(state_path.read_text())
+operation = sys.argv[1]
+idle = json.loads(Path(os.environ["STUB_DRAIN_STATE"]).read_text())["idle"]
+if operation == "close" and state["admission_open"]:
+    state.update(admission_open=False, generation=state["generation"]+1, drained=False)
+elif operation == "drain":
+    state["drained"] = idle and not state["admission_open"]
+elif operation == "open":
+    if not idle or not state["drained"] or int(sys.argv[2]) != state["generation"]:
+        raise SystemExit(1)
+    state.update(admission_open=True, drained=False)
+state_path.write_text(json.dumps(state))
+if operation in {"drain", "assert_sealed"}:
+    state["idle"] = idle and state["drained"]
+print(json.dumps(state))
+""")
+        maintenance_stub.chmod(0o755)
 
         drain_state_path = case_dir / "drain-state.json"
         drain_state_path.write_text(json.dumps({"idle": drain_idle}))
@@ -352,7 +371,7 @@ class TestRealCutoverControllerQualification(unittest.TestCase):
         systemctl_state_path.write_text(json.dumps(systemctl_state))
 
         fence_file = case_dir / "admission-fence.json"
-        fence_file.write_text(json.dumps({"admission_open": True}))
+        fence_file.write_text(json.dumps({"admission_open": True, "generation": 0, "drained": False}))
         fence_file.chmod(0o600)
 
         controller_config = {
@@ -384,8 +403,7 @@ class TestRealCutoverControllerQualification(unittest.TestCase):
             },
             "broker_socket_host": "yoga",
             "broker_socket_path": str(broker_sock),
-            "admission_fence_file": str(fence_file),
-            "drain_probes": [[str(drain_stub)]],
+            "maintenance_command": [str(maintenance_stub)],
             "gateway_health_probe": {
                 "url": f"https://127.0.0.1:{self.tls_server.port}/health",
                 "ca_file": str(self.ca_crt),
@@ -406,6 +424,7 @@ class TestRealCutoverControllerQualification(unittest.TestCase):
         env["AUTONOMY_CUTOVER_CONTROLLER_CONFIG"] = str(config_path)
         env["STUB_SYSTEMCTL_STATE"] = str(systemctl_state_path)
         env["STUB_SYSTEMCTL_LOG"] = str(systemctl_log_path)
+        env["STUB_MAINTENANCE_STATE"] = str(fence_file)
         env["STUB_DRAIN_STATE"] = str(drain_state_path)
 
         return {
@@ -452,7 +471,7 @@ class TestRealCutoverControllerQualification(unittest.TestCase):
         self.assertTrue(stat.S_ISSOCK(info.st_mode))
         self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
         # Verify admission restored to open.
-        self.assertEqual(json.loads(ctx["fence_file"].read_text()), {"admission_open": True})
+        self.assertTrue(json.loads(ctx["fence_file"].read_text())["admission_open"])
 
         # Verify exact systemctl command construction: no --now on enable, daemon-reload on both hosts.
         logged = [json.loads(line) for line in ctx["systemctl_log_path"].read_text().splitlines()]
@@ -550,17 +569,19 @@ class TestRealCutoverControllerQualification(unittest.TestCase):
                     self.releases["previous"]["gateway"]["path"],
                 )
 
-    def test_drain_busy_blocks_mutation_and_restores_admission(self):
-        """When drain probe reports busy (idle=false), cutover aborts cleanly without mutating."""
+    def test_drain_busy_blocks_mutation_and_leaves_admission_fenced(self):
+        """Busy evidence prevents both service mutation and reopening."""
         ctx = self._build_env(drain_idle=False)
         res = self._run_cutover(ctx, "yoga-workers.sh")
         self.assertNotEqual(res.returncode, 0)
-        self.assertIn("Original release and admission state verified.", res.stderr)
+        self.assertIn("Rollback uncertain. Admission fenced.", res.stderr)
         self.assertEqual(
             str(ctx["gateway_link"].resolve(strict=True)),
             self.releases["previous"]["gateway"]["path"],
         )
-        self.assertEqual(json.loads(ctx["fence_file"].read_text()), {"admission_open": True})
+        self.assertFalse(json.loads(ctx["fence_file"].read_text())["admission_open"])
+        self.assertTrue((ctx["state_dir"] / "unresolved").exists())
+        self.assertFalse(ctx["systemctl_log_path"].exists())
 
     def test_fault_injection_before_after_ack_loss_and_wrong_socket_mode(self):
         """Failure before/after consequential steps, ACK loss, and wrong socket mode all roll back cleanly."""
@@ -580,7 +601,7 @@ class TestRealCutoverControllerQualification(unittest.TestCase):
                     str(ctx["gateway_link"].resolve(strict=True)),
                     self.releases["previous"]["gateway"]["path"],
                 )
-                self.assertEqual(json.loads(ctx["fence_file"].read_text()), {"admission_open": True})
+                self.assertTrue(json.loads(ctx["fence_file"].read_text())["admission_open"])
                 self.assertFalse((ctx["state_dir"] / "unresolved").exists())
 
     def test_rollback_uncertainty_keeps_admission_fenced_and_blocks_retry(self):
@@ -595,7 +616,7 @@ class TestRealCutoverControllerQualification(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("Rollback uncertain. Admission fenced.", res.stderr)
         # Durable admission fence MUST remain closed.
-        self.assertEqual(json.loads(ctx["fence_file"].read_text()), {"admission_open": False})
+        self.assertFalse(json.loads(ctx["fence_file"].read_text())["admission_open"])
         # Protected unresolved snapshot must exist.
         unresolved = ctx["state_dir"] / "unresolved"
         self.assertTrue((unresolved / "snapshot.json").is_file())
