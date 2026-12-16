@@ -354,3 +354,13 @@ def test_hlb_acquisition_serializes_before_durable_close(lease_control, monkeypa
         assert closed.result(timeout=5) == {"generation": 1, "closed": True, "idle": False}
     with pytest.raises(sqlite3.IntegrityError, match="closed for maintenance"):
         broker.acquire("later", {"build_test": 1})
+
+
+def test_stale_snapshot_isolation_cannot_bypass_fence(service):
+    _, connect, _ = service
+    with connect() as conn:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        with pytest.raises(GatewayError, match="transaction isolation is unsupported"):
+            read_fence(conn, lock="shared")
+        with pytest.raises(ObjectNotInPrerequisiteState, match="admission is closed"), conn.transaction():
+            conn.execute("INSERT INTO autonomy_runs (run_id) VALUES (%s)", (uuid.uuid4(),))

@@ -22,9 +22,10 @@ def read_fence(conn, *, lock=None):
     elif lock == "exclusive":
         conn.execute("SELECT pg_advisory_xact_lock(%s)", (LOCK_KEY,))
     row = conn.execute("""SELECT admission_open, generation, drained
-        FROM autonomy_maintenance WHERE singleton""").fetchone()
+        FROM autonomy_maintenance
+        WHERE singleton AND current_setting('transaction_isolation') = 'read committed'""").fetchone()
     if row is None:
-        raise GatewayError("unavailable", "maintenance state is missing")
+        raise GatewayError("unavailable", "maintenance state is missing or transaction isolation is unsupported")
     if isinstance(row, dict):
         return row
     return dict(zip(("admission_open", "generation", "drained"), row, strict=True))
@@ -150,7 +151,8 @@ def install_compatibility_guards(conn):
         BEGIN
             PERFORM pg_advisory_xact_lock_shared({LOCK_KEY}::bigint);
             SELECT * INTO gate FROM autonomy_maintenance WHERE singleton;
-            IF NOT FOUND OR (NOT gate.admission_open AND
+            IF current_setting('transaction_isolation') != 'read committed'
+                    OR NOT FOUND OR (NOT gate.admission_open AND
                     (gate.drained OR TG_TABLE_NAME != 'autonomy_outbox'
                      OR to_jsonb(NEW)->>'kind' NOT IN ('cancel_run','disable_schedule'))) THEN
                 RAISE EXCEPTION 'admission is closed for maintenance' USING ERRCODE='55000';
