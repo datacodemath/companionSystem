@@ -20,7 +20,9 @@ from datetime import datetime, timezone, timedelta
 from typing import Any, Callable
 
 from .autonomy_catalog import load_public_companion_catalog
-from .autonomy_maintenance import SCHEMA as MAINTENANCE_SCHEMA, read_fence, require_open
+from .autonomy_maintenance import (
+    SCHEMA as MAINTENANCE_SCHEMA, install_compatibility_guards, read_fence, require_open,
+)
 from .autonomy_mcp import GatewayError, TaskInput
 from .autonomy_checkpoint import CommitTurnOutcome, proposal_hash
 from .autonomy_commission import (CODEX_PROVIDER_DESTINATIONS, DELEGATE, ENGINEERING, V2, may_publish,
@@ -452,13 +454,20 @@ class PostgresAutonomyService:
                    canonical_output_model=canonical_output_model,broker_route_refresher=broker_route_refresher,
                    turn_capability_verifier=turn_capability_verifier)
 
-    def bootstrap(self) -> None:
+    def bootstrap(self, *, restrict_runtime_role=False) -> None:
         with self.connect() as conn:
-            for statement in (SCHEMA + MAINTENANCE_SCHEMA).split(";"):
+            for statement in SCHEMA.split(";"):
                 if statement.strip():
                     conn.execute(statement)
+            existing_fence = conn.execute("SELECT to_regclass('autonomy_maintenance') IS NOT NULL").fetchone()
+            if not next(iter(existing_fence.values() if isinstance(existing_fence, dict) else existing_fence)):
+                conn.execute(MAINTENANCE_SCHEMA)
+                conn.execute("INSERT INTO autonomy_maintenance VALUES (true, true, 0, false)")
             from .autonomy_budgets import RootBudgetGuard
             RootBudgetGuard.bootstrap(conn)
+            install_compatibility_guards(conn)
+            if restrict_runtime_role:
+                conn.execute("REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON autonomy_maintenance FROM autonomy_app")
 
     @staticmethod
     def bootstrap_from_owner_env() -> None:
@@ -467,7 +476,7 @@ class PostgresAutonomyService:
         dsn=os.environ.get("AUTONOMY_DB_OWNER_URL")
         if not dsn: raise RuntimeError("AUTONOMY_DB_OWNER_URL is required for schema bootstrap")
         service=PostgresAutonomyService(lambda:psycopg.connect(dsn))
-        service.bootstrap()
+        service.bootstrap(restrict_runtime_role=True)
         # The owner URL is used only for this one-shot migration. Give the
         # dedicated runtime role access to the resulting schema and to any
         # tables/sequences added by later owner-run migrations.
@@ -1839,12 +1848,13 @@ class PostgresAutonomyService:
                 conn.execute("INSERT INTO autonomy_runs(run_id,task_id,project_id,root_run_id,parent_run_id,project_version_read,state,origin,caller_run_id,spawn_turn,spawn_attempt_id,intent_state) VALUES(%s,%s,%s,%s,%s,%s,'accepted','agent_spawn',%s,%s,%s,'ready')",
                              (child_run_id,child_task_id,value.project_id,value.root_run_id,value.run_id,project_version,value.run_id,value.turn,verified_attempt_id))
                 total+=1
-            # A child may have been fenced before the parent's turn committed.
-            # Publishing that intent now would invalidate the no-dispatch proof.
+            # Commit the attempt while fenced, but do not publish staged
+            # children into a new native dispatch envelope. Existing intents
+            # stay visible and can be cancelled or reconciled by their owner.
             intents=conn.execute("""SELECT run_id,task_id FROM autonomy_runs
                 WHERE parent_run_id=%s AND spawn_turn=%s AND intent_state IN ('accepted','ready')
-                  AND NOT admission_closed ORDER BY accepted_at,run_id FOR UPDATE""",
-                (value.run_id,value.turn)).fetchall()
+                  AND NOT admission_closed AND %s ORDER BY accepted_at,run_id FOR UPDATE""",
+                (value.run_id,value.turn,fence["admission_open"])).fetchall()
             children=[]
             for r in intents:
                 child_id=str(r["run_id"] if isinstance(r,dict) else r[0])
@@ -2963,8 +2973,8 @@ class PostgresAutonomyService:
                                     (attempt["attempt_id"],)).fetchone()
             if not existing:
                 require_open(fence)
-            conn.execute("INSERT INTO autonomy_attempts(attempt_id,run_id,turn,attempt_no,native_activity_id,observed_profile,hydration_mode,canonical_hydration_mode,sandbox_id,provider_session_id,requested_route,effective_route,started_at,cleanup_state,provider_started,provider_kind,effective_route_verified,profile_mode,hydration_proof) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(run_id,turn,attempt_no) DO NOTHING",
-                (attempt["attempt_id"],attempt["run_id"],attempt["turn"],attempt["attempt_no"],attempt.get("native_activity_id"),attempt.get("observed_profile"),attempt.get("hydration_mode"),attempt.get("canonical_hydration_mode"),attempt.get("sandbox_id"),attempt.get("provider_session_id"),requested_route,effective_route,attempt.get("started_at"),attempt.get("cleanup_state","prepared"),attempt.get("provider_started",False),attempt.get("provider_kind"),attempt.get("effective_route_verified",False),attempt.get("profile_mode"),json.dumps(attempt.get("hydration_proof"))))
+                conn.execute("INSERT INTO autonomy_attempts(attempt_id,run_id,turn,attempt_no,native_activity_id,observed_profile,hydration_mode,canonical_hydration_mode,sandbox_id,provider_session_id,requested_route,effective_route,started_at,cleanup_state,provider_started,provider_kind,effective_route_verified,profile_mode,hydration_proof) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(run_id,turn,attempt_no) DO NOTHING",
+                    (attempt["attempt_id"],attempt["run_id"],attempt["turn"],attempt["attempt_no"],attempt.get("native_activity_id"),attempt.get("observed_profile"),attempt.get("hydration_mode"),attempt.get("canonical_hydration_mode"),attempt.get("sandbox_id"),attempt.get("provider_session_id"),requested_route,effective_route,attempt.get("started_at"),attempt.get("cleanup_state","prepared"),attempt.get("provider_started",False),attempt.get("provider_kind"),attempt.get("effective_route_verified",False),attempt.get("profile_mode"),json.dumps(attempt.get("hydration_proof"))))
             old=conn.execute("SELECT attempt_id,native_activity_id FROM autonomy_attempts WHERE run_id=%s AND turn=%s AND attempt_no=%s",
                 (attempt["run_id"],attempt["turn"],attempt["attempt_no"])).fetchone()
             if not old or str(old["attempt_id"])!=str(attempt["attempt_id"]) or old["native_activity_id"]!=attempt.get("native_activity_id"):

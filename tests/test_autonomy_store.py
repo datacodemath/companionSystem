@@ -40,7 +40,7 @@ def test_one_shot_owner_bootstrap_grants_app_role_without_runtime_owner_access(m
         def __exit__(self,*args): return None
         def execute(self,statement): statements.append(statement)
     monkeypatch.setenv("AUTONOMY_DB_OWNER_URL","postgresql://one-shot-owner-only")
-    monkeypatch.setattr(PostgresAutonomyService,"bootstrap",lambda self: None)
+    monkeypatch.setattr(PostgresAutonomyService,"bootstrap",lambda self, *, restrict_runtime_role: None)
     monkeypatch.setattr(psycopg,"connect",lambda dsn: Connection())
     PostgresAutonomyService.bootstrap_from_owner_env()
     assert statements==[
