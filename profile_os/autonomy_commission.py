@@ -10,12 +10,15 @@ from typing import Literal
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 from .autonomy_mcp import GatewayError
 
 
 ENGINEERING = "engineering"
+PUBLISH = "publish_engineering"
+V1 = "autonomy-commission-v1"
+V2 = "autonomy-commission-v2"
 DELEGATE = "spawn_subtask"
 LUNA = "gpt-6-luna"
 CODEX_COMMISSION_MODELS = frozenset({"gpt-6-sol", LUNA})
@@ -32,10 +35,11 @@ class CommissionRole(StrictModel):
     reasoning_effort: str
     delegates_to: list[str]
     engineering: bool
+    publication: bool | None = None
 
 
 class Commission(StrictModel):
-    version: Literal["autonomy-commission-v1"]
+    version: Literal["autonomy-commission-v1", "autonomy-commission-v2"]
     project_id: str
     environment: str
     project_version: int = Field(ge=1)
@@ -45,6 +49,24 @@ class Commission(StrictModel):
     max_tasks: int = Field(ge=1, le=32)
     max_provider_turns: int = Field(ge=1, le=64)
     roles: dict[str, CommissionRole] = Field(min_length=1, max_length=32)
+
+    @model_validator(mode="after")
+    def check_publication_contract(self):
+        for role in self.roles.values():
+            if self.version == V1:
+                if "publication" in role.model_fields_set:
+                    raise ValueError("v1 roles cannot specify publication")
+            elif role.publication is None or (role.publication and not role.engineering):
+                raise ValueError("v2 roles require an explicit publication flag and engineering authority to publish")
+        return self
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler):
+        value = handler(self)
+        if self.version == V1:
+            for role in value.get("roles", {}).values():
+                role.pop("publication", None)
+        return value
 
     @property
     def deadline(self) -> datetime:
@@ -56,11 +78,12 @@ class Commission(StrictModel):
 def signing_bytes(commission: Commission) -> bytes:
     canonical = json.dumps(commission.model_dump(mode="json"), ensure_ascii=False,
                            sort_keys=True, separators=(",", ":"), allow_nan=False)
-    return b"datacodemath/autonomy/commission/v1\n" + canonical.encode("utf-8")
+    domain = b"v1" if commission.version == V1 else b"v2"
+    return b"datacodemath/autonomy/commission/" + domain + b"\n" + canonical.encode("utf-8")
 
 
 def reject_unsigned_protected_task(actions, policy):
-    if "commission_owner_public_key" in policy or ENGINEERING in actions:
+    if "commission_owner_public_key" in policy or {ENGINEERING, PUBLISH}.intersection(actions):
         raise GatewayError("forbidden", "an owner-signed commission is required")
 
 
@@ -83,8 +106,16 @@ def authorize_task(commission, policy, persona, task):
         allowed.add(DELEGATE)
     if role.engineering and role.model == LUNA:
         allowed.add(ENGINEERING)
+        if commission.version == V2 and role.publication and ENGINEERING in task.allowed_actions:
+            allowed.add(PUBLISH)
     if not set(task.allowed_actions).issubset(allowed):
         raise GatewayError("forbidden", "requested actions exceed the role's authority")
+
+
+def may_publish(commission, persona, task):
+    role = commission.roles[persona]
+    return (role.engineering and role.model == LUNA and ENGINEERING in task.allowed_actions
+            and (commission.version == V1 or (role.publication and PUBLISH in task.allowed_actions)))
 
 
 def verify_root(approval, *, policy, project_id, environment, project_version, persona, task, now=None):
@@ -158,19 +189,23 @@ def authorization_page(commission: Commission) -> str:
     if any(role.engineering for role in commission.roles.values()):
         lines += [
             f"{target} | Luna edit in the isolated checkout | Implement the approved deliverable",
-            f"{target} | Trusted publication to the same authorized branch on success | Retain a recoverable version",
+
         ]
+    if any(role.engineering and (commission.version == V1 or role.publication)
+           for role in commission.roles.values()):
+        lines.append(f"{target} | Trusted publication when effective task authority allows | Retain a recoverable version")
     lines += [
         f"{', '.join(CODEX_PROVIDER_DESTINATIONS)} | Existing Codex provider transport | Run the approved model",
         f"{PRIVATE_BROKER_URL} (container alias autonomy-v1-hatchet:30889 over the private socket)"
         " | Existing private turn broker | Read scoped evidence and delegate",
         "", "Excluded: other repositories, branches, secrets, destinations and deployment.",
         "Revocation: use the existing cancel operation on the root run.",
-        "", "ROLE | MODEL / EFFORT | APPROVED CHILD ROLES | ENGINEERING",
+        "", "ROLE | MODEL / EFFORT | APPROVED CHILD ROLES | ENGINEERING | PUBLICATION",
     ]
     for persona, role in sorted(commission.roles.items()):
         lines.append(f"{display(persona)} | {display(role.model)} / {display(role.reasoning_effort)} | "
-                     f"{', '.join(map(display, role.delegates_to)) or 'None'} | {'Yes' if role.engineering else 'No'}")
+                     f"{', '.join(map(display, role.delegates_to)) or 'None'} | {'Yes' if role.engineering else 'No'} | "
+                     f"{'Yes' if role.engineering and (commission.version == V1 or role.publication) else 'No'}")
     lines += ["", "Signed constraints:", *[f"• {display(item)}" for item in task["constraints"]],
               "Acceptance:", *[f"• {display(item)}" for item in task["acceptance_criteria"]],
               "", f"Signing payload SHA-256: {hashlib.sha256(signing_bytes(commission)).hexdigest()}"]

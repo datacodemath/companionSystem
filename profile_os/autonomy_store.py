@@ -22,7 +22,7 @@ from typing import Any, Callable
 from .autonomy_catalog import load_public_companion_catalog
 from .autonomy_mcp import GatewayError, TaskInput
 from .autonomy_checkpoint import CommitTurnOutcome, proposal_hash
-from .autonomy_commission import (CODEX_PROVIDER_DESTINATIONS, DELEGATE, ENGINEERING,
+from .autonomy_commission import (CODEX_PROVIDER_DESTINATIONS, DELEGATE, ENGINEERING, V2, may_publish,
                                   PRIVATE_BROKER_URL, Commission, authorize_child,
                                   authorize_task, reject_unsigned_protected_task, verify_root)
 from .autonomy_status import NativeStatusObserver, project_queue, selected_observed_worker
@@ -1367,6 +1367,12 @@ class PostgresAutonomyService:
                         "engineering": commission.roles[child].engineering,
                     } for child in eligible},
                 }
+                if commission.version == V2:
+                    packet["commission"]["version"] = V2
+                    packet["commission"]["publication"] = may_publish(
+                        commission, profile_id, self.canonical_task_model.model_validate(original))
+                    for child in eligible:
+                        packet["commission"]["child_routes"][child]["publication"] = commission.roles[child].publication
             for profile in sorted(eligible):
                 mode=profile_modes[profile]
                 identity=identities.get(profile)
@@ -3099,9 +3105,9 @@ class PostgresAutonomyService:
             if not row or budget["commission"] is None:
                 raise GatewayError("forbidden", "publication requires an active signed engineering attempt")
             task = self.canonical_task_model.model_validate(row["canonical_input"])
-            authorize_task(Commission.model_validate(budget["commission"]["commission"]),
-                           row["route_policy"], row["persona"], task)
-            if (ENGINEERING not in task.allowed_actions
+            commission = Commission.model_validate(budget["commission"]["commission"])
+            authorize_task(commission, row["route_policy"], row["persona"], task)
+            if (not may_publish(commission, row["persona"], task)
                     or (repository, branch, base_commit) != (task.repository, task.branch, task.base_commit)):
                 raise GatewayError("forbidden", "publication target exceeds the engineering grant")
             admitted = conn.execute("""INSERT INTO autonomy_engineering_publication_admissions
@@ -3301,6 +3307,9 @@ class PostgresAutonomyService:
             if raw is not None and not existing:
                 conn.execute("INSERT INTO autonomy_attempt_receipts(attempt_id,run_id,receipt_hash,body) VALUES(%s,%s,%s,%s)",
                     (attempt_id,admission["run_id"],receipt_hash,raw))
+            if cleanup_verified and cleanup_state == "reaped" and metadata.get("engineering_contract_version") == 3:
+                self._retain_engineering_candidate(conn, admission["run_id"], budget, attempt_id,
+                                                   receipt_hash, metadata.get("publication"))
             conn.execute("UPDATE autonomy_attempts SET finished_at=%s,cleanup_state=%s,cleanup_verified=%s,cleanup_proof=%s,receipt_hash=%s,domain_status=%s,failure_code=%s,failure_detail=%s WHERE attempt_id=%s",
                 (finished_at,cleanup_state,cleanup_verified,json.dumps(cleanup_proof) if cleanup_proof else None,
                  receipt_hash,domain_status,failure_code,failure_detail,attempt_id))
@@ -3309,6 +3318,38 @@ class PostgresAutonomyService:
                     (json.dumps({"phase":"provider_cleanup","code":"cleanup_unverified",
                         "detail":"terminal receipt was retained but provider process reaping was not verified",
                         "attempt_id":attempt_id,"receipt_hash":receipt_hash}),attempt_id))
+
+    def _retain_engineering_candidate(self, conn, run_id, budget, attempt_id, receipt_hash, publication):
+        if not isinstance(publication, dict) or "candidate_artifact" not in publication:
+            return
+        artifact = publication["candidate_artifact"]
+        task = conn.execute("""SELECT t.canonical_input, t.persona, r.project_id
+            FROM autonomy_runs r JOIN autonomy_tasks t USING(task_id,project_id) WHERE r.run_id=%s""",
+            (run_id,)).fetchone()
+        approval = budget["commission"]
+        commission = Commission.model_validate(approval["commission"]) if approval else None
+        canonical = self.canonical_task_model.model_validate(task["canonical_input"])
+        role = commission.roles.get(task["persona"]) if commission else None
+        try:
+            if (not commission or commission.version != V2 or not role or not role.engineering
+                    or ENGINEERING not in canonical.allowed_actions
+                    or any(publication.get(key) != getattr(canonical, key)
+                           for key in ("repository", "branch", "base_commit"))
+                    or not re.fullmatch(r"[0-9a-f]{40}", publication.get("candidate_commit", ""))
+                    or not isinstance(artifact, dict) or set(artifact) != {"digest", "body_b64"}):
+                raise ValueError("unbound candidate")
+            body = base64.b64decode(artifact["body_b64"], validate=True)
+            digest = hashlib.sha256(body).hexdigest()
+            if not body or len(body) > min(self.artifact_limit, 128_000) or artifact["digest"] != digest:
+                raise ValueError("invalid candidate digest or size")
+        except (ValueError, TypeError) as exc:
+            raise GatewayError("invalid_input", "invalid engineering candidate receipt evidence") from exc
+        artifact_metadata = {"role": "engineering_candidate_patch", "attempt_id": str(attempt_id),
+                             "receipt_hash": receipt_hash, "base_commit": canonical.base_commit,
+                             "candidate_commit": publication["candidate_commit"]}
+        conn.execute("""INSERT INTO autonomy_artifacts(project_id,digest,run_id,media_type,body,metadata)
+            VALUES(%s,%s,%s,'text/x-diff',%s,%s) ON CONFLICT(project_id,digest,run_id) DO NOTHING""",
+            (task["project_id"], digest, run_id, body, json.dumps(artifact_metadata)))
 
     def finish_attempt(self, attempt_id: str, *, finished_at: Any, cleanup_state: str,
                        receipt_hash: str | None, domain_status: str | None,
