@@ -54,11 +54,37 @@ Inspect `unresolved/snapshot.json` and the protected file copies, confirm the
 fence and reconcile both hosts before clearing the marker. Completed attempts
 retain their private snapshots for operator-controlled retention.
 
-The offline qualification uses a synthetic controller. A live controller,
-host filesystem transport, systemd enablement variants, TLS and application
-admission/drain probes require independent implementation and qualification
-before integration. The transaction does not assemble releases or run database
-migrations. Stage and verify those prerequisites before authorizing a cutover.
+## Real controller and scoped transport (`controller.py`, `transport.py`)
 
-Run the isolated tests from the repository root with
-`python3 -m unittest discover -s tests -p test_coordinated_cutover.py -v`.
+`controller.py` implements the coordinated controller protocol above using `transport.py` (`ScopedHostTransport`).
+Invoke it via `AUTONOMY_CUTOVER_CONTROLLER_CONFIG=/abs/path/controller-config.json` (or `--config PATH`) and pass `controller.py` as `--controller` to `vps-gateway.py`, `yoga-workers.sh`, or `yoga-executor.sh`.
+
+Key safety invariants enforced by `controller.py` and `transport.py`:
+- **No generic remote shell**: every local or SSH invocation is an allowlisted argv list (`BatchMode=yes`, `StrictHostKeyChecking=yes`, explicit `UserKnownHostsFile`, `IdentitiesOnly=yes`, `ForwardAgent=no`, `ForwardX11=no`, `PermitLocalCommand=no`, `-T -n`).
+- **Host identity verification**: both `vps` and `yoga` host identities are verified against `expected_host_id` before any readback or mutation.
+- **Stale manifest protection**: `manifest_path` SHA-256 is verified against `manifest_sha256` on every operation; stale or tampered manifests fail closed.
+- **Strict systemd state handling**: only `ActiveState` in `{active, inactive}` and `UnitFileState` in `{enabled, disabled}` are accepted; unstable (`activating`, `deactivating`, `failed`, `reloading`) or unsupported (`static`, `masked`, `indirect`, etc.) states fail closed. Enabling never passes `--now`. Stopping `broker_socket` waits until the filesystem socket is verified absent.
+- **TLS peer identity**: gateway `/health` and broker TLS probes require a pinned `ca_file` and verify the peer certificate against `expected_peer_hostname`.
+
+### Recorded product seam: gateway admission/drain API
+
+As of base commit `723be68e4a9ab51b977380569f2307eab65f7731`, `profile_os/autonomy_runtime.py` exposes only `/health`, `/mcp`, and `/mcp/autonomy`; it does **not** implement a global maintenance admission-fence or drain HTTP endpoint.
+`controller.py` does not invent an unsupported gateway API. Instead:
+- Durable admission fencing is persisted atomically (`0600`, `fsync` + directory `fsync`) in `admission_fence_file`, surviving gateway restarts and coordinator loss.
+- `drain` requires `admission_open == False` and runs every configured allowlisted `drain_probes` command (each must exit `0` and emit `{"idle": true}` — e.g., Host Lease Broker readiness and dispatch-idle checks).
+- A separate product-scope repair is required before live cutover to wire the gateway/worker ingress paths to honor the durable admission fence (or expose an authenticated gateway maintenance-fence/drain API) and to bind live drain probes to PostgreSQL/Hatchet dispatch state and Host Lease Broker leases.
+
+### Isolated operator rehearsal
+
+Run both the coordinator fault-injection suite and the real-controller qualification suite from the repository root:
+
+```bash
+python3 -m unittest discover -s tests -p test_coordinated_cutover.py -v
+python3 -m unittest discover -s tests -p test_cutover_controller_qualification.py -v
+```
+
+### Remaining live gates before any live cutover approval
+
+1. Product admission-fence/drain seam: wire gateway/worker ingress to enforce the durable fence and bind live drain probes to real PostgreSQL/Hatchet in-flight runs and Host Lease Broker leases.
+2. Live host qualification: verify actual SSH keys, `known_hosts`, `vps`/`yoga` host identities, real systemd unit files/drop-ins, and real TLS CA/peer certificates on the target hosts under an explicit maintenance window.
+3. Database migration/restore gate and verified release-manifest pin assembly (handled outside the cutover transaction).
