@@ -50,7 +50,8 @@ def transition(path, operation, generation):
             if not row[1] or not idle:
                 raise ValueError("Reopening HLB requires a closed idle generation")
             db.execute("UPDATE autonomy_lease_maintenance SET closed=0 WHERE id=1")
-        return {"generation": generation, "closed": bool(row[1]) and operation != "open", "idle": bool(idle)}
+            row = db.execute("SELECT generation,closed FROM autonomy_lease_maintenance WHERE id=1").fetchone()
+        return {"generation": row[0], "closed": bool(row[1]), "idle": bool(idle)}
 
 
 def main():
