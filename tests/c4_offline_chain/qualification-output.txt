@@ -1,0 +1,66 @@
+321036715857ec89655c603d44868df054e508ae /home/agent/work/autonomy-integrated-release-candidate/worker
+67a895f91b8e09a31be8457f5f079fe860613982 /home/agent/work/autonomy-integrated-release-candidate/trusted-executor
+7811bfb547d31107c18544e1ae66ffbf7e0b6191 /home/agent/work/autonomy-integrated-release-candidate/vps-executor-source
+ae197f766d544fb1fccbc0f91dc6292dd77b509f /home/agent/work/c4-qualification-fixture-prep
+waiting for server to start.... done
+server started
+postgres (PostgreSQL) 16.2
+Python 3.14.4
+============================= test session starts ==============================
+platform linux -- Python 3.14.4, pytest-9.2.0, pluggy-1.7.0 -- /home/agent/CompanionSystem/.venv/bin/python
+rootdir: /home/agent/work/c4-offline-chain-contract/gateway
+plugins: anyio-4.16.0
+collecting ... collected 6 items
+
+tests/test_c4_offline_chain_contract.py::test_c4_three_tier_signed_chain manager turn=0 run=6f54104a-18d7-433e-bd2f-75161c12b9e7 activity=activity-6f54104a-18d7-433e-bd2f-75161c12b9e7-0 attempt=cff604af-2dde-5eac-b005-092fd4e723c2 route=gpt-6-sol/medium receipt=c55f52f4fbd3b90afbc652dc5aeb7783c5964dfa510eb38daf078ba6f1db219a
+sol-low turn=0 run=d40e2b3a-130a-42bc-959f-a963f94206fd activity=activity-d40e2b3a-130a-42bc-959f-a963f94206fd-0 attempt=704d619c-acad-5288-bf28-53e303a8450c route=gpt-6-sol/low receipt=47677c3b2bc12b96fbef25bed59883235cfb9269cad985633f100609a6c49255
+luna turn=0 run=83a8ba79-7aa6-4659-8e71-a36cb92e0902 activity=activity-83a8ba79-7aa6-4659-8e71-a36cb92e0902-0 attempt=33a6db97-c43a-58c1-8535-67207c3a821f route=gpt-6-luna/low receipt=6e5d9dc5f655611a655ea7a633e7c1ca1278f082a0afc7149b2a8699df534126
+sol-low turn=1 run=d40e2b3a-130a-42bc-959f-a963f94206fd activity=activity-d40e2b3a-130a-42bc-959f-a963f94206fd-1 attempt=c89407c1-9527-56ed-a351-79f8e23455bc route=gpt-6-sol/low receipt=9fa3c9a0ff203e2d9a0eec5b055b5ea7a92e8d7d655aef3ede0f95401d6ed1c4
+manager turn=1 run=6f54104a-18d7-433e-bd2f-75161c12b9e7 activity=activity-6f54104a-18d7-433e-bd2f-75161c12b9e7-1 attempt=76bdfea6-3406-5d10-969d-9e341a790041 route=gpt-6-sol/medium receipt=c459dfdcedd253acdfc94c006d6e6d6e1b6c904a2f600c7f3a15b906b92100a4
+PASSED
+tests/test_c4_offline_chain_contract.py::test_c4_coordinator_workspace_mount_is_read_only[manager] manager trusted executor requested /workspace:ro (fake Podman)
+PASSED
+tests/test_c4_offline_chain_contract.py::test_c4_coordinator_workspace_mount_is_read_only[sol-low] sol-low trusted executor requested /workspace:ro (fake Podman)
+PASSED
+tests/test_c3_paired_real_gateway_offline.py::test_c3_signed_publication_and_revocation_across_real_gateway[authorized] Cloning into '/home/agent/work/c4-offline-chain-contract/c4.O5UQP3/t/test_c3_signed_publication_and0/upstream'...
+done.
+Cloning into bare repository '/home/agent/work/c4-offline-chain-contract/c4.O5UQP3/t/test_c3_signed_publication_and0/remote'...
+done.
+PASSED
+tests/test_c3_paired_real_gateway_offline.py::test_c3_signed_publication_and_revocation_across_real_gateway[revoked_before_admission] Cloning into '/home/agent/work/c4-offline-chain-contract/c4.O5UQP3/t/test_c3_signed_publication_and1/upstream'...
+done.
+Cloning into bare repository '/home/agent/work/c4-offline-chain-contract/c4.O5UQP3/t/test_c3_signed_publication_and1/remote'...
+done.
+PASSED
+tests/test_c3_paired_real_gateway_offline.py::test_c3_signed_publication_and_revocation_across_real_gateway[admitted_before_revocation] Cloning into '/home/agent/work/c4-offline-chain-contract/c4.O5UQP3/t/test_c3_signed_publication_and2/upstream'...
+done.
+Cloning into bare repository '/home/agent/work/c4-offline-chain-contract/c4.O5UQP3/t/test_c3_signed_publication_and2/remote'...
+done.
+PASSED
+
+=============================== warnings summary ===============================
+../../../CompanionSystem/.venv/lib/python3.14/site-packages/starlette/testclient.py:45
+  /home/agent/CompanionSystem/.venv/lib/python3.14/site-packages/starlette/testclient.py:45: DeprecationWarning: The anyio.abc.BlockingPortal alias is deprecated, use anyio.from_thread.BlockingPortal instead.
+    _PortalFactoryType = Callable[[], AbstractContextManager[anyio.abc.BlockingPortal]]
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=================== 6 passed, 1 warning in 105.80s (0:01:45) ===================
+test_normalizes_provider_model_and_effort (test_receipt_summary.TestNormalizeRouteLabel.test_normalizes_provider_model_and_effort) ... ok
+test_omits_effort_when_none_or_blank (test_receipt_summary.TestNormalizeRouteLabel.test_omits_effort_when_none_or_blank) ... ok
+test_rejects_empty_provider_or_model (test_receipt_summary.TestNormalizeRouteLabel.test_rejects_empty_provider_or_model) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.004s
+
+OK
+test_normalizes_provider_model_and_effort (test_receipt_summary.TestNormalizeRouteLabel.test_normalizes_provider_model_and_effort) ... ok
+test_omits_effort_when_none_or_blank (test_receipt_summary.TestNormalizeRouteLabel.test_omits_effort_when_none_or_blank) ... ok
+test_rejects_empty_provider_or_model (test_receipt_summary.TestNormalizeRouteLabel.test_rejects_empty_provider_or_model) ... ok
+test_detects_overlapping_calls_and_deduplicates (test_receipt_summary.TestSummarizeActiveWindow.test_detects_overlapping_calls_and_deduplicates) ... ERROR
+test_empty_spans (test_receipt_summary.TestSummarizeActiveWindow.test_empty_spans) ... ERROR
+test_rejects_inverted_interval (test_receipt_summary.TestSummarizeActiveWindow.test_rejects_inverted_interval) ... ERROR
+test_sequential_non_overlapping_chain_of_command (test_receipt_summary.TestSummarizeActiveWindow.test_sequential_non_overlapping_chain_of_command) ... ERROR
+Ran 7 tests in 0.009s
+FAILED (errors=4)
+waiting for server to shut down.... done
+server stopped
