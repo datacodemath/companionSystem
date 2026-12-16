@@ -1,0 +1,19 @@
+============================= test session starts ==============================
+platform linux -- Python 3.14.4, pytest-9.2.0, pluggy-1.7.0 -- /home/agent/CompanionSystem/.venv/bin/python
+rootdir: /home/agent/work/autonomy-integrated-release-candidate/build-test-split/executor
+plugins: anyio-4.16.0
+collecting ... collected 11 items
+
+test_autonomy_repo_publication.py::test_publishes_files_and_ignores_untrusted_metadata PASSED [  9%]
+test_autonomy_repo_publication.py::test_stale_pin_rejected_before_write_token PASSED [ 18%]
+test_autonomy_repo_publication.py::test_rejects_empty_candidate_without_write_token PASSED [ 27%]
+test_autonomy_repo_publication.py::test_rejects_invalid_target[https://example.com/x-engineering] PASSED [ 36%]
+test_autonomy_repo_publication.py::test_rejects_invalid_target[owner/repo--bad] PASSED [ 45%]
+test_autonomy_repo_publication.py::test_rejects_branch_update_between_fetch_and_push PASSED [ 54%]
+test_autonomy_repo_publication.py::test_verifies_publication_when_push_response_is_lost PASSED [ 63%]
+test_autonomy_repo_publication.py::test_gateway_denial_prevents_push_even_without_local_stop[None] PASSED [ 72%]
+test_autonomy_repo_publication.py::test_gateway_denial_prevents_push_even_without_local_stop[<lambda>] PASSED [ 81%]
+test_autonomy_repo_publication.py::test_unverified_push_keeps_exact_candidate_for_reconciliation PASSED [ 90%]
+test_autonomy_repo_publication.py::test_sync_requires_exact_branch_tip PASSED [100%]
+
+============================== 11 passed in 5.70s ==============================

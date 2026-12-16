@@ -38,3 +38,16 @@ bash tests/c5_s5/run.sh
 The runner reads the C4 and C5 recovery tests directly from their published commits. Its pytest plugin substitutes the exact patched worker and executor commits into the existing C3 fixture after verifying their source parents. The tests use ephemeral signing keys, synthetic provider responses, fake Podman, and a disposable local bare Git remote. S5 builds a Python bytecode artifact, executes the changed source, checks the retained patch and receipt bytes, and reads back the remote ref for all four publication outcomes.
 
 Independent review, runtime mount/egress and credential observation, approval of the integrated pins, and live C5 acceptance remain separate.
+
+## Observed results
+
+OpenAI Codex (GPT-6), Limo workbench. PostgreSQL 16.2 (UTC), Python 3.14.4, and pytest 9.2.0. The combined suite passed 50 cases in 272.48 seconds with one Starlette/AnyIO deprecation warning. The fixture sources and runner are recorded at `f004f52ba3b49d0b304216656199e9f5d150d5eb`.
+
+| S5 case | Candidate and receipt readable | Remote result | Write credentials |
+| --- | --- | --- | --- |
+| Signed role withholds publication | Yes | Base unchanged | Zero |
+| Task omits publication action | Yes | Base unchanged | Zero |
+| Signed role and task grant publication | Yes | One verified push to the matching target | One acquisition |
+| Root revoked before final admission | Yes | Base unchanged | Zero |
+
+The [combined log](qualification-output.txt) has SHA-256 `9ad74c41d77a73a022bf9eea135e866ab4b19093de398a7b206561feed5272df`. It includes the synthetic candidate commit IDs and durable patch and receipt digests. The [standalone executor log](executor-output.txt) has SHA-256 `fe527eee9850965a158f834527e2f101c6046c888c0695d6f561b620461f5df7` and records 11 passes from `pytest test_autonomy_repo_publication.py` in the patched executor checkout.

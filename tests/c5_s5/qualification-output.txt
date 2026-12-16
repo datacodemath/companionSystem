@@ -1,0 +1,113 @@
+a323c0239714cc5abf7b363966a3aed85a9b3a38 /home/agent/work/build-test-split/worker
+250feff71befe0ac3e97a3c3a04b121f71d55801 /home/agent/work/build-test-split/executor
+7811bfb547d31107c18544e1ae66ffbf7e0b6191 /home/agent/work/autonomy-integrated-release-candidate/vps-executor-source
+30d7057da0638d79e7e2b9e4aec83d685160d714
+waiting for server to start.... done
+server started
+postgres (PostgreSQL) 16.2
+Python 3.14.4
+============================= test session starts ==============================
+platform linux -- Python 3.14.4, pytest-9.2.0, pluggy-1.7.0 -- /home/agent/CompanionSystem/.venv/bin/python
+rootdir: /home/agent/work
+plugins: anyio-4.16.0
+collecting ... collected 50 items
+
+tests/test_c5_s5_build_test_publication.py::test_c5_s5_tested_candidate_with_independent_publication[withheld_by_role] Cloning into '/home/agent/work/s5.ODEpXE/t/test_c5_s5_tested_candidate_wi0/upstream'...
+done.
+Cloning into bare repository '/home/agent/work/s5.ODEpXE/t/test_c5_s5_tested_candidate_wi0/remote'...
+done.
+S5 withheld_by_role: withheld candidate=aaa039a7451990367b9f9fe72be89d66ba80322a patch=f4745131970bba75c4dc8a72267aaffbae90940305fb34d5601faf222a77b69c receipt=eb679c8deb33c5923a4971c141a6cd7031014c91d681917c9b1475ee12874623 pushes=0
+PASSED
+tests/test_c5_s5_build_test_publication.py::test_c5_s5_tested_candidate_with_independent_publication[withheld_by_task] Cloning into '/home/agent/work/s5.ODEpXE/t/test_c5_s5_tested_candidate_wi1/upstream'...
+done.
+Cloning into bare repository '/home/agent/work/s5.ODEpXE/t/test_c5_s5_tested_candidate_wi1/remote'...
+done.
+S5 withheld_by_task: withheld candidate=26940976c859bbb6574f5a6989304ad675b4fe0f patch=f4745131970bba75c4dc8a72267aaffbae90940305fb34d5601faf222a77b69c receipt=af741c7767fce23513fde0fa470b2864e614cd3b8160d0047f218f7a90678c68 pushes=0
+PASSED
+tests/test_c5_s5_build_test_publication.py::test_c5_s5_tested_candidate_with_independent_publication[authorized] Cloning into '/home/agent/work/s5.ODEpXE/t/test_c5_s5_tested_candidate_wi2/upstream'...
+done.
+Cloning into bare repository '/home/agent/work/s5.ODEpXE/t/test_c5_s5_tested_candidate_wi2/remote'...
+done.
+S5 authorized: verified candidate=0f9e66a03cd69712129e6cd1688016860efa518f patch=f4745131970bba75c4dc8a72267aaffbae90940305fb34d5601faf222a77b69c receipt=da649aeaf12a59c6998c8a79516c5a811040cab1f32c17e98e2cd7ccbb13b047 pushes=1
+PASSED
+tests/test_c5_s5_build_test_publication.py::test_c5_s5_tested_candidate_with_independent_publication[revoked_before_admission] Cloning into '/home/agent/work/s5.ODEpXE/t/test_c5_s5_tested_candidate_wi3/upstream'...
+done.
+Cloning into bare repository '/home/agent/work/s5.ODEpXE/t/test_c5_s5_tested_candidate_wi3/remote'...
+done.
+S5 revoked_before_admission: rejected candidate=e169fadee3037c7e27c350fd3fd29a976639b516 patch=f4745131970bba75c4dc8a72267aaffbae90940305fb34d5601faf222a77b69c receipt=2878370c5983d54e1d4e7a76ffe44417ccc72e295dbea409a8f9422603e7040f pushes=0
+PASSED
+tests/test_c5_s5_build_test_publication.py::test_legacy_commission_signing_bytes_and_scope_are_preserved PASSED
+tests/test_c5_s5_build_test_publication.py::test_split_version_rejects_ambiguous_role_grants[legacy-extra] PASSED
+tests/test_c5_s5_build_test_publication.py::test_split_version_rejects_ambiguous_role_grants[v2-missing] PASSED
+tests/test_c5_s5_build_test_publication.py::test_split_version_rejects_ambiguous_role_grants[v2-null] PASSED
+tests/test_c5_s5_build_test_publication.py::test_split_version_rejects_ambiguous_role_grants[manager-publish] PASSED
+tests/test_c5_s5_build_test_publication.py::test_split_version_rejects_ambiguous_role_grants[v2-nonboolean] PASSED
+tests/test_c5_s5_build_test_publication.py::test_v2_publication_grant_cannot_be_tampered_after_signing PASSED
+tests/test_autonomy_commission.py::test_signed_manager_can_delegate_exact_luna_leaf_and_page_shows_effective_scope PASSED
+tests/test_autonomy_commission.py::test_signature_and_root_binding_deny_tampering[signature] PASSED
+tests/test_autonomy_commission.py::test_signature_and_root_binding_deny_tampering[owner] PASSED
+tests/test_autonomy_commission.py::test_signature_and_root_binding_deny_tampering[goal] PASSED
+tests/test_autonomy_commission.py::test_signature_and_root_binding_deny_tampering[quota] PASSED
+tests/test_autonomy_commission.py::test_signature_and_root_binding_deny_tampering[deadline] PASSED
+tests/test_autonomy_commission.py::test_signature_and_root_binding_deny_tampering[repository] PASSED
+tests/test_autonomy_commission.py::test_signature_and_root_binding_deny_tampering[principal-role] PASSED
+tests/test_autonomy_commission.py::test_signature_and_root_binding_deny_tampering[project] PASSED
+tests/test_autonomy_commission.py::test_signature_and_root_binding_deny_tampering[environment] PASSED
+tests/test_autonomy_commission.py::test_signature_and_root_binding_deny_tampering[version] PASSED
+tests/test_autonomy_commission.py::test_even_a_valid_signature_cannot_promote_a_manager_or_expand_project_acl PASSED
+tests/test_autonomy_commission.py::test_commission_does_not_opt_in_an_agy_route PASSED
+tests/test_autonomy_commission.py::test_child_cannot_exceed_approved_parent_target_role_or_operations[overrides0-builder] PASSED
+tests/test_autonomy_commission.py::test_child_cannot_exceed_approved_parent_target_role_or_operations[overrides1-builder] PASSED
+tests/test_autonomy_commission.py::test_child_cannot_exceed_approved_parent_target_role_or_operations[overrides2-builder] PASSED
+tests/test_autonomy_commission.py::test_child_cannot_exceed_approved_parent_target_role_or_operations[overrides3-builder] PASSED
+tests/test_autonomy_commission.py::test_child_cannot_exceed_approved_parent_target_role_or_operations[overrides4-builder] PASSED
+tests/test_autonomy_commission.py::test_child_cannot_exceed_approved_parent_target_role_or_operations[overrides5-builder] PASSED
+tests/test_autonomy_commission.py::test_child_cannot_exceed_approved_parent_target_role_or_operations[overrides6-builder] PASSED
+tests/test_autonomy_commission.py::test_child_cannot_exceed_approved_parent_target_role_or_operations[overrides7-builder] PASSED
+tests/test_autonomy_commission.py::test_child_cannot_exceed_approved_parent_target_role_or_operations[overrides8-builder] PASSED
+tests/test_autonomy_commission.py::test_child_cannot_exceed_approved_parent_target_role_or_operations[overrides9-other] PASSED
+tests/test_autonomy_commission.py::test_luna_cannot_delegate_and_manager_must_request_delegation PASSED
+tests/test_autonomy_commission.py::test_unsigned_engineering_and_unsigned_commission_project_are_denied PASSED
+tests/test_autonomy_commission.py::test_broker_cannot_write_global_checkpoints_and_pins_checkpoint_reads PASSED
+tests/test_autonomy_store.py::test_signed_commission_reuses_root_budget_launch_fence_and_subtree_cancel[queued_child] PASSED
+tests/test_autonomy_store.py::test_signed_commission_reuses_root_budget_launch_fence_and_subtree_cancel[revoked_first] PASSED
+tests/test_autonomy_store.py::test_signed_commission_reuses_root_budget_launch_fence_and_subtree_cancel[revocation_races_admission] PASSED
+tests/test_autonomy_store.py::test_signed_commission_reuses_root_budget_launch_fence_and_subtree_cancel[admitted_first] PASSED
+tests/test_c3_paired_real_gateway_offline.py::test_c3_signed_publication_and_revocation_across_real_gateway[authorized] Cloning into '/home/agent/work/s5.ODEpXE/t/test_c3_signed_publication_and0/upstream'...
+done.
+Cloning into bare repository '/home/agent/work/s5.ODEpXE/t/test_c3_signed_publication_and0/remote'...
+done.
+PASSED
+tests/test_c3_paired_real_gateway_offline.py::test_c3_signed_publication_and_revocation_across_real_gateway[revoked_before_admission] Cloning into '/home/agent/work/s5.ODEpXE/t/test_c3_signed_publication_and1/upstream'...
+done.
+Cloning into bare repository '/home/agent/work/s5.ODEpXE/t/test_c3_signed_publication_and1/remote'...
+done.
+PASSED
+tests/test_c3_paired_real_gateway_offline.py::test_c3_signed_publication_and_revocation_across_real_gateway[admitted_before_revocation] Cloning into '/home/agent/work/s5.ODEpXE/t/test_c3_signed_publication_and2/upstream'...
+done.
+Cloning into bare repository '/home/agent/work/s5.ODEpXE/t/test_c3_signed_publication_and2/remote'...
+done.
+PASSED
+../../../s5.ODEpXE/regressions/test_c4_offline_chain_contract.py::test_c4_three_tier_signed_chain manager turn=0 run=b6649040-2d19-40a1-90e2-6ad1559b5c74 activity=activity-b6649040-2d19-40a1-90e2-6ad1559b5c74-0 attempt=9ebaf09b-aa8c-53b3-bdb1-6888d2ed902b route=gpt-6-sol/medium receipt=987471a4826871c6703c09ee51d0bd84c68050e6181ab955d5cbd9a59b591927
+sol-low turn=0 run=3bf3ff86-78b8-4ed8-b88d-5297f9915c44 activity=activity-3bf3ff86-78b8-4ed8-b88d-5297f9915c44-0 attempt=cbe9e8f4-e782-5b9b-b7dc-c697da66e32a route=gpt-6-sol/low receipt=90bd32617bd99fb4a6bf1eea4f96829a1157c25285669915b150b5192e24ee19
+luna turn=0 run=5e276e91-31a8-4574-81c1-21784c692f11 activity=activity-5e276e91-31a8-4574-81c1-21784c692f11-0 attempt=98dd9844-0636-5501-b875-6bb405fa51fe route=gpt-6-luna/low receipt=fad962389f1f53d60e203cfd44eb3862b022a9411abd9030f1b4e7e1b2fa37d8
+sol-low turn=1 run=3bf3ff86-78b8-4ed8-b88d-5297f9915c44 activity=activity-3bf3ff86-78b8-4ed8-b88d-5297f9915c44-1 attempt=8581f17f-b610-5499-bdb4-0b41c6ac5ef9 route=gpt-6-sol/low receipt=7ec726a27f1fa257e580ba98bfba73cf60ecd190cfc1eb594562df6cd444e855
+manager turn=1 run=b6649040-2d19-40a1-90e2-6ad1559b5c74 activity=activity-b6649040-2d19-40a1-90e2-6ad1559b5c74-1 attempt=bea07c4b-f178-5572-bd4d-712d26aa8582 route=gpt-6-sol/medium receipt=cc7f83ac9cd1fe97ad61af923146e067089060dd0e8cd56b98e2eef17d316ea6
+PASSED
+../../../s5.ODEpXE/regressions/test_c4_offline_chain_contract.py::test_c4_coordinator_workspace_mount_is_read_only[manager] manager trusted executor requested /workspace:ro (fake Podman)
+PASSED
+../../../s5.ODEpXE/regressions/test_c4_offline_chain_contract.py::test_c4_coordinator_workspace_mount_is_read_only[sol-low] sol-low trusted executor requested /workspace:ro (fake Podman)
+PASSED
+../../../s5.ODEpXE/regressions/test_c5_integrated_offline_recovery.py::test_fenced_followup_preserves_last_usable_artifact[cancel-conflict-cancellation] PASSED
+../../../s5.ODEpXE/regressions/test_c5_integrated_offline_recovery.py::test_fenced_followup_preserves_last_usable_artifact[deadline-budget_exhausted-root_deadline] PASSED
+../../../s5.ODEpXE/regressions/test_c5_integrated_offline_recovery.py::test_fenced_followup_preserves_last_usable_artifact[turn_ceiling-budget_exhausted-None] PASSED
+
+=============================== warnings summary ===============================
+../../../../CompanionSystem/.venv/lib/python3.14/site-packages/starlette/testclient.py:45
+  /home/agent/CompanionSystem/.venv/lib/python3.14/site-packages/starlette/testclient.py:45: DeprecationWarning: The anyio.abc.BlockingPortal alias is deprecated, use anyio.from_thread.BlockingPortal instead.
+    _PortalFactoryType = Callable[[], AbstractContextManager[anyio.abc.BlockingPortal]]
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+================== 50 passed, 1 warning in 272.48s (0:04:32) ===================
+waiting for server to shut down..... done
+server stopped
