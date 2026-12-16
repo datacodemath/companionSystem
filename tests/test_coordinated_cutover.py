@@ -40,9 +40,9 @@ sock = Path(manifest["broker_socket"]["path"])
 with (base / "trace").open("a") as out:
     print(key, file=out)
 
-fault = next((f for f in state["faults"] if f[0] == key), None)
-if fault:
-    state["faults"].remove(fault)
+fault = None
+if state["faults"] and state["faults"][0][0] == key:
+    fault = state["faults"].pop(0)
     state_file.write_text(json.dumps(state))
     if fault[1] == "before":
         sys.exit(1)
