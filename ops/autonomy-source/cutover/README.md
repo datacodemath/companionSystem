@@ -88,3 +88,18 @@ python3 -m unittest discover -s tests -p test_cutover_controller_qualification.p
 1. Product admission-fence/drain seam: wire gateway/worker ingress to enforce the durable fence and bind live drain probes to real PostgreSQL/Hatchet in-flight runs and Host Lease Broker leases.
 2. Live host qualification: verify actual SSH keys, `known_hosts`, `vps`/`yoga` host identities, real systemd unit files/drop-ins, and real TLS CA/peer certificates on the target hosts under an explicit maintenance window.
 3. Database migration/restore gate and verified release-manifest pin assembly (handled outside the cutover transaction).
+
+## Runtime maintenance adapter
+
+This controller requires a fixed absolute `maintenance_command` argv prefix in
+its protected configuration. Point it at the private gateway maintenance CLI
+from the paired product branch. It replaces `admission_fence_file` and
+`drain_probes`. The command returns a boolean admission state, integer
+generation and boolean seal read from PostgreSQL. Drain and service mutation
+also require fresh runtime idle evidence. A failed drain leaves the unresolved
+snapshot and admission closed until the operator reconciles the blockers.
+
+Reopening checks the verified release and requests the exact sealed generation.
+The private command rechecks durable, native and lease evidence before it opens.
+Keep the controller command and credentials under the controller owner's
+authority. The legacy file-led controller cannot operate this runtime fence.

@@ -120,15 +120,6 @@ import os, sys
 sys.stdout.write(os.environ["STUB_HOST_ID"] + "\n")
 '''
 
-DRAIN_PROBE_STUB = r'''#!/usr/bin/env python3
-import json, os, sys
-from pathlib import Path
-p = Path(os.environ["STUB_DRAIN_STATE"])
-data = json.loads(p.read_text())
-sys.stdout.write(json.dumps({"idle": bool(data.get("idle", False))}) + "\n")
-'''
-
-
 def _generate_test_tls_certs(cert_dir: Path, cn: str = "gateway.cutover.test"):
     """Generate a self-signed test CA and server certificate with SAN=DNS:<cn>,IP:127.0.0.1."""
     ca_key = cert_dir / "ca.key"
@@ -581,7 +572,8 @@ print(json.dumps(state))
         )
         self.assertFalse(json.loads(ctx["fence_file"].read_text())["admission_open"])
         self.assertTrue((ctx["state_dir"] / "unresolved").exists())
-        self.assertFalse(ctx["systemctl_log_path"].exists())
+        logged = [json.loads(line) for line in ctx["systemctl_log_path"].read_text().splitlines()]
+        self.assertTrue(all(next(arg for arg in argv if arg != "--user") == "show" for argv in logged))
 
     def test_fault_injection_before_after_ack_loss_and_wrong_socket_mode(self):
         """Failure before/after consequential steps, ACK loss, and wrong socket mode all roll back cleanly."""
