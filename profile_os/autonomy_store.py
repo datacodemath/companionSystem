@@ -3959,9 +3959,14 @@ class PostgresAutonomyService:
                     raise GatewayError("conflict","late terminal receipt replay conflicts with immutable evidence")
                 return receipt_hash
             if state in {"succeeded","partial","blocked","failed","cancelled"}:
-                old=conn.execute("SELECT receipt_hash FROM autonomy_results WHERE run_id=%s",(run_id,)).fetchone()
-                if old and (old["receipt_hash"] if isinstance(old,dict) else old[0]) == receipt_hash:
-                    return receipt_hash
+                old=conn.execute("SELECT receipt_hash,task_output FROM autonomy_results WHERE run_id=%s",(run_id,)).fetchone()
+                if old:
+                    old_hash=old["receipt_hash"] if isinstance(old,dict) else old[0]
+                    old_output=old["task_output"] if isinstance(old,dict) else old[1]
+                    if isinstance(old_output,str):
+                        old_output=json.loads(old_output)
+                    if old_hash == receipt_hash and old_output == task_output:
+                        return receipt_hash
                 raise GatewayError("conflict","terminal receipt is immutable")
             conn.execute("INSERT INTO autonomy_results(run_id,task_output,receipt_hash,receipt) VALUES(%s,%s,%s,%s)",
                          (run_id,json.dumps(task_output),receipt_hash,json.dumps(receipt_document)))
