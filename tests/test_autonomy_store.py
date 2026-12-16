@@ -2196,7 +2196,8 @@ def test_unverified_attempt_accepts_only_exact_unknown_usage_placeholder(service
     svc,connect,_=service
     now=datetime.now(timezone.utc).isoformat()
 
-    def prepare(task_id, *, model="unknown", tokens_reason="incomplete", known_count=False):
+    def prepare(task_id, *, model="unknown", tokens_reason="incomplete", known_count=False,
+                row_source="codex_rollout_increment", ev_source="codex_rollout"):
         run=admit(svc,"unknown-usage-"+task_id,task_id=task_id)
         aid=str(uuid.uuid4()); pid=5000+len(task_id)
         session=None if missing_session else "unknown-session-"+task_id
@@ -2208,15 +2209,15 @@ def test_unverified_attempt_accepts_only_exact_unknown_usage_placeholder(service
         svc.admit_provider_turn(run["run_id"],0,aid)
         svc.authorize_provider_launch(aid)
         svc.record_provider_pid(aid,pid,supervised=True)
-        evidence={"session_id":session,"source":"codex_rollout","usage":"incomplete"}
+        evidence={"session_id":session,"source":ev_source,"usage":"incomplete"}
         evidence_hash=hashlib.sha256(json.dumps(evidence,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()).hexdigest()
-        unavailable=lambda reason:{"value":None,"unavailable":True,"reason":reason,"source":"codex_rollout"}
+        unavailable=lambda reason:{"value":None,"unavailable":True,"reason":reason,"source":ev_source}
         call={"invocation_id":"unknown-call-"+task_id,"provider":"openai","model":model,
             "observed_at":now,"tokens_in":({"value":0,"unavailable":False,"source":"receipt"}
                 if known_count else unavailable(tokens_reason)),"tokens_out":unavailable("incomplete"),
             "cost_usd":unavailable("not_billable"),"quota":[{"quota_bucket":None,"unit":None,
                 "window_start":None,"window_end":None,"consumed":unavailable("shared_window")}],
-            "evidence_hash":evidence_hash,"source":"codex_rollout_increment","price_version":None}
+            "evidence_hash":evidence_hash,"source":row_source,"price_version":None}
         receipt={"contract_version":"1.0","execution_id":str(uuid.uuid4()),"input_sha256":"a"*64,
             "status":"completed","session_id":session,"result":"finished","structured_result":None,
             "task_outcome":"done","result_validation":{"status":"not_requested","schema_sha256":None,"errors":[]},
@@ -2260,6 +2261,25 @@ def test_unverified_attempt_accepts_only_exact_unknown_usage_placeholder(service
 
     with pytest.raises(GatewayError):
         svc.append_attempt_usage(attempt,[invocation],receipt_hash="f"*64,receipt_body_b64=body)
+
+    # AGY and Codex container explicit unknown-usage placeholders must be
+    # admitted idempotently while mismatched/forged sources stay rejected.
+    for suffix, row_src, ev_src, should_pass in (
+        ("agy-ok", "agy_executor_usage_unavailable", "agy_executor_usage_unavailable", True),
+        ("codex-container-ok", "codex_container_usage_unavailable", "codex_container_usage_unavailable", True),
+        ("agy-mismatch", "agy_executor_usage_unavailable", "codex_rollout", False),
+        ("forged-src", "forged_executor_usage", "forged_executor_usage", False),
+    ):
+        att, row_call, dig, b64 = prepare(suffix, row_source=row_src, ev_source=ev_src)
+        if should_pass:
+            svc.append_attempt_usage(att, [row_call], receipt_hash=dig, receipt_body_b64=b64)
+            svc.append_attempt_usage(att, [row_call], receipt_hash=dig, receipt_body_b64=b64)
+            with connect() as conn:
+                assert conn.execute("select count(*) n from autonomy_usage where invocation_id=%s",
+                                    (row_call["invocation_id"],)).fetchone()["n"] == 1
+        else:
+            with pytest.raises(GatewayError):
+                svc.append_attempt_usage(att, [row_call], receipt_hash=dig, receipt_body_b64=b64)
 
 
 def test_persisted_q3_known_replay_then_unknown_failed_attempt(service):

@@ -4062,9 +4062,15 @@ class PostgresAutonomyService:
                 and measure.get("unavailable") is True and measure.get("value") is None
                 and measure.get("reason")==reason)
             quota=row.get("quota")
+            allowed_placeholder_sources={
+                ("codex_rollout_increment","codex_rollout"),
+                ("codex_container_usage_unavailable","codex_container_usage_unavailable"),
+                ("agy_executor_usage_unavailable","agy_executor_usage_unavailable"),
+            }
             return (
                 row.get("provider")=="openai" and row.get("model")=="unknown"
-                and row.get("source")=="codex_rollout_increment" and row.get("price_version") is None
+                and (row.get("source"),evidence.get("source")) in allowed_placeholder_sources
+                and row.get("price_version") is None
                 and unavailable(row.get("tokens_in"),"incomplete")
                 and unavailable(row.get("tokens_out"),"incomplete")
                 and unavailable(row.get("cost_usd"),"not_billable")
@@ -4076,7 +4082,6 @@ class PostgresAutonomyService:
                 and unavailable(quota[0].get("consumed"),"shared_window")
                 and set(evidence)=={"session_id","source","usage"}
                 and evidence.get("usage")=="incomplete"
-                and evidence.get("source")=="codex_rollout"
                 and (evidence.get("session_id") is None
                      or isinstance(evidence.get("session_id"),str) and bool(evidence["session_id"]))
             )
