@@ -20,6 +20,7 @@ from datetime import datetime, timezone, timedelta
 from typing import Any, Callable
 
 from .autonomy_catalog import load_public_companion_catalog
+from .autonomy_maintenance import SCHEMA as MAINTENANCE_SCHEMA, read_fence, require_open
 from .autonomy_mcp import GatewayError, TaskInput
 from .autonomy_checkpoint import CommitTurnOutcome, proposal_hash
 from .autonomy_commission import (CODEX_PROVIDER_DESTINATIONS, DELEGATE, ENGINEERING, V2, may_publish,
@@ -453,7 +454,7 @@ class PostgresAutonomyService:
 
     def bootstrap(self) -> None:
         with self.connect() as conn:
-            for statement in SCHEMA.split(";"):
+            for statement in (SCHEMA + MAINTENANCE_SCHEMA).split(";"):
                 if statement.strip():
                     conn.execute(statement)
             from .autonomy_budgets import RootBudgetGuard
@@ -476,6 +477,7 @@ class PostgresAutonomyService:
             conn.execute("GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO autonomy_app")
             conn.execute("ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL PRIVILEGES ON TABLES TO autonomy_app")
             conn.execute("ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL PRIVILEGES ON SEQUENCES TO autonomy_app")
+            conn.execute("REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON autonomy_maintenance FROM autonomy_app")
 
     def seed_project(self, project_id: str, environment: str, objective: str,
                      initial_checkpoint: dict[str, Any], *, state: str = "active",
@@ -579,10 +581,12 @@ class PostgresAutonomyService:
             payload["approval"] = approval
         digest = canonical_hash(payload)
         with self.connect() as conn:
+            fence = read_fence(conn, lock="shared")
             self._lock_command(conn, principal_id, "submit_task", request_key)
             prior = self._command(conn, principal_id, "submit_task", request_key, digest)
             if prior is not None:
                 return prior
+            require_open(fence)
             environment, version, route_policy = self._active_project(conn, project_id)
             if expected_version is not None and expected_version != version:
                 raise GatewayError("conflict", f"expected project version {expected_version}; current version is {version}")
@@ -636,10 +640,12 @@ class PostgresAutonomyService:
         payload = {"parent_run_id": parent_run_id, "persona": persona, "task": task.model_dump(mode="json"), "depends_on": depends_on,"handoff_refs":handoff_refs}
         digest = canonical_hash(payload)
         with self.connect() as conn:
+            fence = read_fence(conn, lock="shared")
             self._lock_command(conn, principal_id, "spawn_subtask", request_key)
             prior = self._command(conn, principal_id, "spawn_subtask", request_key, digest)
             if prior is not None:
                 return prior
+            require_open(fence)
             from .autonomy_budgets import RootBudgetGuard
             RootBudgetGuard.check_child_admission(conn,parent_run_id,1)
             parent = conn.execute("SELECT r.project_id,r.root_run_id,r.task_id,r.state,r.project_version_read,t.task_id AS parent_task_id,r.admission_closed FROM autonomy_runs r JOIN autonomy_tasks t ON t.task_id=r.task_id WHERE r.run_id=%s FOR UPDATE OF r",
@@ -1605,6 +1611,7 @@ class PostgresAutonomyService:
         original_output_data=dict(output_data)
         original_output_hash=output_hash
         with self.connect() as conn:
+            fence = read_fence(conn, lock="shared")
             from .autonomy_budgets import RootBudgetGuard
             _root,budget,run_state=RootBudgetGuard.lock_root(conn,value.run_id)
             if (run_state["admission_closed"] or budget["root_admission_closed"]
@@ -1793,6 +1800,8 @@ class PostgresAutonomyService:
             # the next fresh ordinary turn must re-evaluate them against the
             # winning checkpoint.
             child_specs=[] if checkpoint_outcome and checkpoint_outcome.get("status")=="conflict" else list(getattr(output,"subtasks",[]) or [])
+            if not fence["admission_open"]:
+                child_specs = []
             if child_specs:
                 budget = conn.execute("SELECT commission FROM autonomy_root_budgets WHERE root_run_id=%s",
                                       (value.root_run_id,)).fetchone()
@@ -2615,6 +2624,7 @@ class PostgresAutonomyService:
                 raise GatewayError("not_found", "run not found") from exc
             raise
         with self.connect() as conn:
+            fence = read_fence(conn, lock="shared")
             RootBudgetGuard.lock_root(conn,run_id)
             row=conn.execute("SELECT project_id,state FROM autonomy_runs WHERE run_id=%s",(run_id,)).fetchone()
             if not row: raise GatewayError("not_found","run not found")
@@ -2626,6 +2636,8 @@ class PostgresAutonomyService:
             if prior is not None: return prior
             requested_at=datetime.now(timezone.utc).isoformat()
             if state not in {"succeeded","partial","blocked","failed","cancelled"}:
+                if fence["drained"]:
+                    raise GatewayError("unavailable", "maintenance drain is sealed")
                 conn.execute("WITH RECURSIVE tree(run_id) AS (SELECT %s::uuid UNION ALL SELECT c.run_id FROM autonomy_runs c JOIN tree p ON c.parent_run_id=p.run_id) UPDATE autonomy_runs SET admission_closed=true,state=CASE WHEN state IN ('succeeded','partial','blocked','failed','cancelled') THEN state ELSE 'cancelling' END WHERE run_id IN (SELECT run_id FROM tree)",(run_id,))
                 conn.execute("WITH RECURSIVE tree(run_id) AS (SELECT %s::uuid UNION ALL SELECT c.run_id FROM autonomy_runs c JOIN tree p ON c.parent_run_id=p.run_id) UPDATE autonomy_turn_capabilities SET committed_at=COALESCE(committed_at,now()) WHERE run_id IN (SELECT run_id FROM tree)",(run_id,))
                 # Claim and suppression compete on the same outbox row. A
@@ -2647,6 +2659,7 @@ class PostgresAutonomyService:
 
     def disable_schedule(self, principal_id: str, schedule_id: str, request_key: str) -> dict:
         with self.connect() as conn:
+            fence = read_fence(conn, lock="shared")
             row=conn.execute("SELECT project_id FROM autonomy_schedules WHERE schedule_id=%s FOR UPDATE",(schedule_id,)).fetchone()
             if not row: raise GatewayError("not_found","schedule not found")
             project_id=row["project_id"] if isinstance(row,dict) else row[0]
@@ -2655,6 +2668,10 @@ class PostgresAutonomyService:
             self._lock_command(conn,principal_id,"disable_schedule",request_key)
             prior=self._command(conn,principal_id,"disable_schedule",request_key,payload_hash)
             if prior is not None: return prior
+            if fence["drained"]:
+                raise GatewayError("unavailable", "maintenance drain is sealed")
+            conn.execute("""UPDATE autonomy_outbox SET state='suppressed',bound_at=now()
+                WHERE kind='schedule' AND entity_id=%s AND state='pending' AND attempts=0""",(schedule_id,))
             conn.execute("UPDATE autonomy_schedules SET enabled=false WHERE schedule_id=%s",(schedule_id,))
             conn.execute("INSERT INTO autonomy_outbox(kind,entity_id,payload) VALUES('disable_schedule',%s,%s) ON CONFLICT(kind,entity_id) DO NOTHING",(schedule_id,json.dumps({"schedule_id":schedule_id})))
             response={"schedule_id":schedule_id,"enabled":False}
@@ -2670,6 +2687,7 @@ class PostgresAutonomyService:
         schedule_id = uuid.uuid4()
         payload = {"project_id":project_id,"persona":persona,"task":task.model_dump(mode="json"),"when":when}
         with self.connect() as conn:
+            fence = read_fence(conn, lock="shared")
             self._lock_command(conn,principal_id,"schedule_task",request_key)
             _,version,route_policy=self._active_project(conn,project_id)
             task=self._resolve_route(task,route_policy)
@@ -2683,9 +2701,11 @@ class PostgresAutonomyService:
                     raise GatewayError("conflict","schedule request_key reused with changed arguments")
                 if trigger:
                     return {"schedule_id":str(sid),"native_trigger_id":trigger,"enabled":enabled,"next_fire_at":next_fire}
+                require_open(fence)
                 schedule_id=sid
                 conn.execute("INSERT INTO autonomy_tasks(task_id,project_id,parent_task_id,persona,canonical_input,canonical_input_hash) VALUES(%s,%s,NULL,%s,%s,%s) ON CONFLICT(task_id) DO NOTHING",
                              (task.task_id,project_id,persona,json.dumps(payload["task"]),canonical_hash(payload["task"])))
+            require_open(fence)
             if not existing:
                 conn.execute("INSERT INTO autonomy_schedules(schedule_id,project_id,project_version_read,principal_id,task_template,persona,when_spec,request_key) VALUES(%s,%s,%s,%s,%s,%s,%s,%s)", (schedule_id,project_id,version,principal_id,json.dumps(payload["task"]),persona,json.dumps(when),request_key))
                 conn.execute("INSERT INTO autonomy_outbox(kind,entity_id,payload) VALUES('schedule',%s,%s)", (str(schedule_id),json.dumps({"schedule_id":str(schedule_id),**payload})))
@@ -2710,9 +2730,11 @@ class PostgresAutonomyService:
             raise GatewayError("invalid_input","engine occurrence must be timezone aware")
         occurrence=scheduled_at.astimezone(timezone.utc)
         with self.connect() as conn:
+            fence = read_fence(conn, lock="shared")
             prior=conn.execute("SELECT run_id,task_id,state FROM autonomy_runs WHERE schedule_id=%s AND occurrence_at=%s",(schedule_id,occurrence)).fetchone()
             if prior:
                 row=self._row_dict(prior); return {"run_id":str(row["run_id"]),"task_id":row["task_id"],"state":row["state"],"replayed":True}
+            require_open(fence)
             sched=conn.execute("SELECT project_id,project_version_read,task_template,persona,enabled FROM autonomy_schedules WHERE schedule_id=%s FOR UPDATE",(schedule_id,)).fetchone()
             if not sched: raise GatewayError("not_found","schedule not found")
             s=self._row_dict(sched)
@@ -2859,6 +2881,7 @@ class PostgresAutonomyService:
 
         from .autonomy_budgets import RootBudgetGuard
         with self.connect() as conn:
+            fence = read_fence(conn, lock="shared")
             # This shared root lock serializes every allocation in a logical
             # run, including retries, across independent gateway processes.
             RootBudgetGuard._lock(conn, run_id)
@@ -2884,6 +2907,7 @@ class PostgresAutonomyService:
                     return {"attempt_no": registered[0]["attempt_no"]}
                 raise GatewayError("conflict", "native activity identity is already bound differently")
 
+            require_open(fence)
             existing_attempts = conn.execute("""SELECT attempt_id,run_id,turn,attempt_no,native_activity_id
                 FROM autonomy_attempts WHERE native_activity_id=%s OR attempt_id=%s""",
                 (native_activity_id, attempt_id)).fetchall()
@@ -2934,6 +2958,11 @@ class PostgresAutonomyService:
         requested_route = route_text(attempt.get("requested_route"))
         effective_route = route_text(attempt.get("effective_route"))
         with self.connect() as conn:
+            fence = read_fence(conn, lock="shared")
+            existing = conn.execute("SELECT 1 FROM autonomy_attempts WHERE attempt_id=%s",
+                                    (attempt["attempt_id"],)).fetchone()
+            if not existing:
+                require_open(fence)
             conn.execute("INSERT INTO autonomy_attempts(attempt_id,run_id,turn,attempt_no,native_activity_id,observed_profile,hydration_mode,canonical_hydration_mode,sandbox_id,provider_session_id,requested_route,effective_route,started_at,cleanup_state,provider_started,provider_kind,effective_route_verified,profile_mode,hydration_proof) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(run_id,turn,attempt_no) DO NOTHING",
                 (attempt["attempt_id"],attempt["run_id"],attempt["turn"],attempt["attempt_no"],attempt.get("native_activity_id"),attempt.get("observed_profile"),attempt.get("hydration_mode"),attempt.get("canonical_hydration_mode"),attempt.get("sandbox_id"),attempt.get("provider_session_id"),requested_route,effective_route,attempt.get("started_at"),attempt.get("cleanup_state","prepared"),attempt.get("provider_started",False),attempt.get("provider_kind"),attempt.get("effective_route_verified",False),attempt.get("profile_mode"),json.dumps(attempt.get("hydration_proof"))))
             old=conn.execute("SELECT attempt_id,native_activity_id FROM autonomy_attempts WHERE run_id=%s AND turn=%s AND attempt_no=%s",
@@ -3045,6 +3074,8 @@ class PostgresAutonomyService:
         """Atomically claim a root-budgeted turn before provider preparation."""
         from .autonomy_budgets import RootBudgetGuard
         with self.connect() as conn:
+            fence = read_fence(conn, lock="shared")
+            require_open(fence)
             row=conn.execute("SELECT run_id,turn FROM autonomy_attempts WHERE attempt_id=%s",(attempt_id,)).fetchone()
             if not row or str(row["run_id"])!=str(run_id) or row["turn"]!=turn:
                 raise GatewayError("forbidden","attempt is not registered for this logical turn")
@@ -3054,6 +3085,8 @@ class PostgresAutonomyService:
         """Consume the launch fence immediately before the provider start call."""
         from .autonomy_budgets import RootBudgetGuard
         with self.connect() as conn:
+            fence = read_fence(conn, lock="shared")
+            require_open(fence)
             row=conn.execute("SELECT run_id FROM autonomy_turn_admissions WHERE attempt_id=%s",(attempt_id,)).fetchone()
             if not row: raise GatewayError("forbidden","provider attempt has no root-budget admission")
             run_id=str(row["run_id"])
@@ -3683,7 +3716,12 @@ class PostgresAutonomyService:
         if self.native_adapter is None:
             raise GatewayError("unavailable", "native Hatchet adapter is not configured")
         with self.connect() as conn:
+            fence = read_fence(conn, lock="shared")
+            if fence["drained"]:
+                return False
             query="SELECT id,kind,entity_id,payload FROM autonomy_outbox WHERE state='pending'"
+            if not fence["admission_open"]:
+                query+=" AND kind IN ('cancel_run','disable_schedule')"
             params=()
             if outbox_id is not None:
                 query+=" AND id=%s"; params=(outbox_id,)
@@ -3724,7 +3762,6 @@ class PostgresAutonomyService:
                     existing=schedule["native_trigger_id"] if isinstance(schedule,dict) else schedule[1]
                     if not enabled:
                         suppress=True
-                        conn.execute("UPDATE autonomy_outbox SET state='suppressed',bound_at=now() WHERE id=%s",(data["id"],))
                     else:
                         if existing and existing!=str(binding["native_trigger_id"]):
                             raise GatewayError("conflict","schedule already has a different native trigger binding")
@@ -3734,6 +3771,8 @@ class PostgresAutonomyService:
                 if suppress:
                     self.native_adapter.disable_schedule(schedule_id=data["entity_id"],native_trigger_id=str(binding["native_trigger_id"]),
                         idempotency_key=f"autonomy-disable:{data['entity_id']}:{binding['native_trigger_id']}")
+                    with self.connect() as conn:
+                        conn.execute("UPDATE autonomy_outbox SET state='suppressed',bound_at=now() WHERE id=%s",(data["id"],))
                     return True
             elif data["kind"] == "cancel_run":
                 with self.connect() as conn:

@@ -49,6 +49,7 @@ def test_one_shot_owner_bootstrap_grants_app_role_without_runtime_owner_access(m
         "GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO autonomy_app",
         "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL PRIVILEGES ON TABLES TO autonomy_app",
         "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL PRIVILEGES ON SEQUENCES TO autonomy_app",
+        "REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON autonomy_maintenance FROM autonomy_app",
     ]
 
 
