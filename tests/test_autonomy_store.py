@@ -633,14 +633,17 @@ def test_native_failure_recheck_classifies_all_descendant_attempts_after_race(se
 
 def test_status_mcp_http_json_boundary_preserves_projection_and_utc(service):
     """The real MCP transport must serialize the status projection as JSON."""
-    from profile_os.mcp_server import MCPSettings, create_mcp_app
+    from profile_os.autonomy_runtime import _create_autonomy_mcp_app
+    from profile_os.mcp_server import MCPSettings
     from profile_os.autonomy_mcp import AutonomyMCPGateway
     svc, connect, _ = service
     run = admit(svc)
     svc.grant_project("anonymous", "garden", ["read"], [])
-    app = create_mcp_app(settings=MCPSettings(auth_required=False),
-        autonomy_gateway=AutonomyMCPGateway(service=svc, task_input_model=CanonicalTaskInput),
-        autonomy_only=True)
+    app = _create_autonomy_mcp_app(
+        gateway=AutonomyMCPGateway(service=svc, task_input_model=CanonicalTaskInput),
+        settings=MCPSettings(auth_required=False),
+        broker_only=False,
+    )
     with TestClient(app) as client:
         response = client.post("/mcp", json={"jsonrpc":"2.0", "id":1,
             "method":"tools/call", "params":{"name":"get_run_status",
@@ -744,6 +747,9 @@ def test_finish_provider_attempt_requires_pid_bound_supervisor_reap_proof(
     assert admission["state"]==expected_admission
     with connect() as conn:
         conn.execute("update autonomy_runs set state='cancelling',admission_closed=true where run_id=%s",(run["run_id"],))
+    assert svc.verify_subtree_cleanup(run["run_id"]) is False
+    with connect() as conn:
+        conn.execute("update autonomy_outbox set state='bound' where kind='root_run' and entity_id=%s",(run["run_id"],))
     assert svc.verify_subtree_cleanup(run["run_id"])==(expected_cleanup=="reaped")
     stored=svc.get_result("owner",run["run_id"],digest)
     assert base64.b64decode(stored["body_b64"])==raw and stored["attempt_id"]==aid
@@ -814,7 +820,8 @@ def test_worker_can_irreversibly_restrict_prepared_turn_to_own_status_only(servi
     from fastapi import FastAPI
     from types import SimpleNamespace
     from profile_os.autonomy_worker_http import WorkerGrant,install_worker_routes
-    from profile_os.mcp_server import MCPSettings,create_mcp_app
+    from profile_os.autonomy_runtime import _create_autonomy_mcp_app
+    from profile_os.mcp_server import MCPSettings
 
     svc,connect,_=service
     root=admit(svc,key="own-status-root",task_id="own-status-root")
@@ -888,8 +895,10 @@ def test_worker_can_irreversibly_restrict_prepared_turn_to_own_status_only(servi
     context=svc.broker_context("owner",session,root["run_id"],0,hashlib.sha256(token.encode()).hexdigest())
     assert context["broker_scope"]=="own_status"
 
-    broker_app=create_mcp_app(settings=MCPSettings(auth_required=True,oauth_signing_key="test-only-own-status-oauth-key"),
-        autonomy_gateway=build_turn_broker_gateway(svc,CanonicalTaskInput),autonomy_broker_only=True)
+    broker_app=_create_autonomy_mcp_app(
+        gateway=build_turn_broker_gateway(svc,CanonicalTaskInput),
+        settings=MCPSettings(auth_required=True,oauth_signing_key="test-only-own-status-oauth-key"),
+        broker_only=True)
     with TestClient(broker_app) as client:
         headers={"Authorization":"Bearer "+token,"Accept":"application/json"}
         def call(name,args,request_id):
@@ -990,7 +999,8 @@ def test_release_pin_reader_uses_fixed_manifest_and_fails_closed(service,monkeyp
 
 def test_real_turn_bearer_gets_no_companions_resource_surface(service,monkeypatch):
     pytest.importorskip("cryptography.hazmat.primitives.asymmetric.ed25519")
-    from profile_os.mcp_server import MCPSettings, create_mcp_app
+    from profile_os.autonomy_runtime import _create_autonomy_mcp_app
+    from profile_os.mcp_server import MCPSettings
     svc,connect,_=service
     root=admit(svc)
     with connect() as conn:
@@ -1003,8 +1013,10 @@ def test_real_turn_bearer_gets_no_companions_resource_surface(service,monkeypatc
         "cleanup_state":"active","provider_started":True,"effective_route_verified":True})
     monkeypatch.setenv("AUTONOMY_TURN_CAPABILITY_KEY","test-only-resource-signing-key")
     token=svc.open_turn_capability("owner",root["run_id"],0,"resource-test-session",attempt_id=attempt_id)
-    app=create_mcp_app(settings=MCPSettings(auth_required=True,oauth_signing_key="test-only-oauth-signing-key"),
-        autonomy_gateway=build_turn_broker_gateway(svc,CanonicalTaskInput),autonomy_broker_only=True)
+    app=_create_autonomy_mcp_app(
+        gateway=build_turn_broker_gateway(svc,CanonicalTaskInput),
+        settings=MCPSettings(auth_required=True,oauth_signing_key="test-only-oauth-signing-key"),
+        broker_only=True)
     with TestClient(app) as client:
         headers={"Authorization":"Bearer "+token,"Accept":"application/json"}
         for method,field in (("resources/list","resources"),("resources/templates/list","resourceTemplates")):
