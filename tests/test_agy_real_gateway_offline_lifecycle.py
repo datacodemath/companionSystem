@@ -63,7 +63,7 @@ from profile_os.autonomy_worker_http import (
     install_worker_routes,
 )
 
-PINNED_WORKER_COMMIT = "321036715857ec89655c603d44868df054e508ae"
+PINNED_WORKER_COMMIT = "573cfeab48d26ccb1207c018875f072e1e888f3f"
 PINNED_TRUSTED_EXECUTOR_COMMIT = "67a895f91b8e09a31be8457f5f079fe860613982"
 TRUSTED_EXECUTOR_FILES = (
     "autonomy_repo_publication.py",

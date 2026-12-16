@@ -20,7 +20,7 @@ verify_pin() {
 
 test "$(git -C "$gateway" merge-base HEAD 723be68e4a9ab51b977380569f2307eab65f7731)" = \
     723be68e4a9ab51b977380569f2307eab65f7731
-verify_pin "$C4_WORKER" 321036715857ec89655c603d44868df054e508ae
+verify_pin "$C4_WORKER" 573cfeab48d26ccb1207c018875f072e1e888f3f
 verify_pin "$C4_EXECUTOR" 67a895f91b8e09a31be8457f5f079fe860613982
 verify_pin "$C4_VPS_SOURCE" 7811bfb547d31107c18544e1ae66ffbf7e0b6191
 verify_pin "$C4_FIXTURE" ae197f766d544fb1fccbc0f91dc6292dd77b509f
