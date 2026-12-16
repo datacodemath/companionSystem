@@ -169,6 +169,7 @@ def install_compatibility_guards(conn):
         ("autonomy_native_attempt_registrations", "INSERT"),
         ("autonomy_attempts", "INSERT"),
         ("autonomy_turn_admissions", "INSERT OR UPDATE OF state"),
+        ("autonomy_turn_children", "INSERT"),
         ("autonomy_outbox", "INSERT OR UPDATE OF state"),
     ):
         condition = {

@@ -1881,7 +1881,10 @@ class PostgresAutonomyService:
                     (value.run_id,value.turn,child["run_id"],child["intent_id"],child["task_id"]))
             conn.execute("INSERT INTO autonomy_turns(run_id,turn,task_output,receipt_ref,output_hash,children) VALUES(%s,%s,%s,%s,%s,%s)",
                          (value.run_id,value.turn,json.dumps(output_data),receipt_ref,output_hash,json.dumps(children)))
-            conn.execute("UPDATE autonomy_runs SET intent_state='ready' WHERE parent_run_id=%s AND spawn_turn=%s AND intent_state='accepted' AND NOT admission_closed",(value.run_id,value.turn))
+            if children:
+                conn.execute("""UPDATE autonomy_runs SET intent_state='ready'
+                    WHERE run_id=ANY(%s::uuid[]) AND intent_state='accepted'""",
+                    ([child["run_id"] for child in children],))
             conn.execute("UPDATE autonomy_turn_capabilities SET committed_at=now() WHERE run_id=%s AND turn=%s AND committed_at IS NULL",(value.run_id,value.turn))
             if children:
                 # The committed partial turn has handed execution to native
