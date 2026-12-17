@@ -3,8 +3,8 @@
 Exercises the signed publication and revocation contract using:
 - Real PostgresAutonomyService + install_worker_routes + WorkerGatewayClient
   backed by an isolated PostgreSQL schema and ephemeral Ed25519 keys.
-- Pinned worker (321036715857ec89655c603d44868df054e508ae) and pinned trusted
-  executor (67a895f91b8e09a31be8457f5f079fe860613982) staged in an isolated
+- Pinned worker (a323c0239714cc5abf7b363966a3aed85a9b3a38) and pinned trusted
+  executor (250feff71befe0ac3e97a3c3a04b121f71d55801) staged in an isolated
   paired directory.
 - Fake Codex provider, fake Podman fixture, and local bare Git remote only.
 
@@ -48,8 +48,8 @@ from profile_os.autonomy_worker_http import (
     install_worker_routes,
 )
 
-PINNED_WORKER_COMMIT = "573cfeab48d26ccb1207c018875f072e1e888f3f"
-PINNED_TRUSTED_EXECUTOR_COMMIT = "67a895f91b8e09a31be8457f5f079fe860613982"
+PINNED_WORKER_COMMIT = "a323c0239714cc5abf7b363966a3aed85a9b3a38"
+PINNED_TRUSTED_EXECUTOR_COMMIT = "250feff71befe0ac3e97a3c3a04b121f71d55801"
 TRUSTED_EXECUTOR_FILES = (
     "autonomy_repo_publication.py",
     "codex_container_execution.py",
@@ -81,6 +81,8 @@ def _resolve_pinned_repos() -> tuple[Path, Path]:
     assert trusted_head == PINNED_TRUSTED_EXECUTOR_COMMIT, (
         f"Expected pinned trusted executor {PINNED_TRUSTED_EXECUTOR_COMMIT}, got {trusted_head}"
     )
+    for repo in (worker_repo, trusted_repo):
+        assert not _git(repo, "status", "--porcelain", "--untracked-files=no"), repo
     return worker_repo, trusted_repo
 
 
