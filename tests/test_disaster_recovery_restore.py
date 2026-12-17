@@ -482,9 +482,14 @@ def test_closed_restore(
     from psycopg.rows import dict_row
     from profile_os.autonomy_maintenance import MaintenanceController
 
+    # This migration fixture substitutes the native and HLB observations.
+    pin = {"host": "0" * 64, "path": str(tmp_path / "leases.sqlite3"), "device": 1, "inode": 1}
     ctl = MaintenanceController(
         lambda: psycopg.connect(owner_dsn, row_factory=dict_row), lambda: False,
-        lambda operation, generation: {"generation": generation, "closed": True, "idle": False},
+        lambda operation, generation: {
+            "generation": generation, "closed": True, "idle": False, "ledger_identity": pin,
+        },
+        expected_ledger_identity=pin,
     )
     closed = ctl.close()
     assert closed["admission_open"] is False

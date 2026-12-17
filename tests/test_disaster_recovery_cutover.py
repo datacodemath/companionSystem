@@ -12,7 +12,7 @@ import pytest
 
 from profile_os.autonomy_store import PostgresAutonomyService
 from test_disaster_recovery_restore import _load_backup_restore, _run_backup_restore
-from test_disaster_recovery_transitions import GATEWAY_ENTRY, isolated_pg_cluster, recovery_runtime
+from test_disaster_recovery_transitions import GATEWAY_ENTRY, isolated_pg_cluster, recovery_runtime, seal_alternate_ledger
 
 
 @pytest.fixture(scope="module")
@@ -51,7 +51,7 @@ def test_coordinated_cutover(host_fixture, recovery_runtime):
 def test_uncertain_rollback_restore_then_operator_reconcile(host_fixture, recovery_runtime, tmp_path, monkeypatch):
     from coordinated import Cutover, Controller, File, FILES, verify_roles
 
-    cluster, broker, _, env, _, cli = recovery_runtime
+    cluster, broker, wrong_broker, env, with_ledger, cli = recovery_runtime
     ctx = host_fixture._build_env(faults=[
         ["start autonomy-v1-executor.service", "before"],
         ["daemon-reload", "before"],
@@ -93,6 +93,13 @@ def test_uncertain_rollback_restore_then_operator_reconcile(host_fixture, recove
     with psycopg.connect(app_dsn) as conn:
         assert conn.execute("SELECT admission_open,generation FROM autonomy_maintenance").fetchone() == (False, 1)
     assert cli("observe") == sealed
+    wrong_pin = seal_alternate_ledger(wrong_broker, sealed["generation"])
+    wrong = {
+        "AUTONOMY_MAINTENANCE_HLB_COMMAND": with_ledger(wrong_broker.path),
+        "AUTONOMY_MAINTENANCE_HLB_IDENTITY": wrong_pin,
+    }
+    cli("close", expected=1, **wrong)
+    assert cli("drain", **wrong)["blockers"] == {"external_evidence": 1}
 
     # Reconstruct only the owner-approved rollback inputs from the preserved
     # fixture journal. The implementation has no resume entrypoint.
