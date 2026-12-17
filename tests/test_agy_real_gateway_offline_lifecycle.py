@@ -5,7 +5,7 @@ candidate gateway (PostgresAutonomyService + install_worker_routes +
 WorkerGatewayClient) backed by an isolated PostgreSQL schema and synthetic
 provider responses only:
 - Gateway base commit: 203eb5a22f99153ec50bd124f8cf207d44d17100
-- Pinned worker / AGY adapter: a323c0239714cc5abf7b363966a3aed85a9b3a38
+- Pinned worker / AGY adapter: d657ba97dadb4f4c45236abc8a984f6e8dcf6dd3
 - Pinned split trusted Codex executor: 250feff71befe0ac3e97a3c3a04b121f71d55801
 
 Verifies:
@@ -63,7 +63,7 @@ from profile_os.autonomy_worker_http import (
     install_worker_routes,
 )
 
-PINNED_WORKER_COMMIT = "a323c0239714cc5abf7b363966a3aed85a9b3a38"
+PINNED_WORKER_COMMIT = "d657ba97dadb4f4c45236abc8a984f6e8dcf6dd3"
 PINNED_TRUSTED_EXECUTOR_COMMIT = "250feff71befe0ac3e97a3c3a04b121f71d55801"
 TRUSTED_EXECUTOR_FILES = (
     "autonomy_repo_publication.py",
@@ -130,6 +130,8 @@ def paired_modules(tmp_path_factory):
         )
         wiring = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(wiring)
+        from paired_worker_preflight import bind_worker_preflight
+        bind_worker_preflight(wiring, worker_repo, trusted_repo)
         import agy_executor_adapter
         import codex_executor_remote
         import codex_executor_service

@@ -3,7 +3,7 @@
 Exercises the signed publication and revocation contract using:
 - Real PostgresAutonomyService + install_worker_routes + WorkerGatewayClient
   backed by an isolated PostgreSQL schema and ephemeral Ed25519 keys.
-- Pinned worker (a323c0239714cc5abf7b363966a3aed85a9b3a38) and pinned trusted
+- Pinned worker (d657ba97dadb4f4c45236abc8a984f6e8dcf6dd3) and pinned trusted
   executor (250feff71befe0ac3e97a3c3a04b121f71d55801) staged in an isolated
   paired directory.
 - Fake Codex provider, fake Podman fixture, and local bare Git remote only.
@@ -48,7 +48,7 @@ from profile_os.autonomy_worker_http import (
     install_worker_routes,
 )
 
-PINNED_WORKER_COMMIT = "a323c0239714cc5abf7b363966a3aed85a9b3a38"
+PINNED_WORKER_COMMIT = "d657ba97dadb4f4c45236abc8a984f6e8dcf6dd3"
 PINNED_TRUSTED_EXECUTOR_COMMIT = "250feff71befe0ac3e97a3c3a04b121f71d55801"
 TRUSTED_EXECUTOR_FILES = (
     "autonomy_repo_publication.py",
@@ -115,6 +115,8 @@ def paired_modules(tmp_path_factory):
         )
         wiring = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(wiring)
+        from paired_worker_preflight import bind_worker_preflight
+        bind_worker_preflight(wiring, worker_repo, trusted_repo)
         import autonomy_repo_publication
         import codex_container_execution
         import io_models
