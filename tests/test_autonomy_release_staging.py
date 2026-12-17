@@ -170,3 +170,26 @@ def test_candidate_rejects_archive_omissions_and_removes_partial_output(sources,
     assert result.returncode != 0
     assert "archive omitted pinned paths: io_models.py" in result.stderr
     assert not output.exists()
+
+
+def test_gateway_requires_paired_split_permission_revisions(sources, tmp_path):
+    original, pins = sources
+    repo = tmp_path / "source"
+    git(original, "clone", "-q", str(original), str(repo))
+    lock = repo / "ops/autonomy-source/paired-revisions.json"
+    lock.parent.mkdir(parents=True)
+    lock.write_text(json.dumps({role: pins[role] for role in ("worker", "trusted-executor")}))
+    git(repo, "add", ".")
+    git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "-qm", "Require paired worker and executor")
+    pins = dict(pins, gateway=git(repo, "rev-parse", "HEAD"))
+    good = tmp_path / "good"
+    digest = stage((repo, pins), good)
+    assert cli("--verify", good, digest).returncode == 0
+    for role in ("worker", "trusted-executor"):
+        output = tmp_path / role
+        # The alternate revision contains the required files for either role.
+        result = cli(*stage_args(repo, {**pins, role: pins["gateway"]}, output))
+        assert result.returncode != 0
+        assert f"{role}: incompatible with gateway paired revisions" in result.stderr
+        assert not output.exists()

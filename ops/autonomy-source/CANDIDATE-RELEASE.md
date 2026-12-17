@@ -23,3 +23,9 @@ bash "$stage" --verify ./candidate-release REVIEWED_MANIFEST_SHA256
 ```
 
 Verification checks the manifest against the supplied digest, then checks the complete staged inventory, file modes and SHA-256 digests. Source revision authenticity depends on obtaining the pins from the reviewed source record and fetching their Git objects from the owning repositories before staging. The tool performs offline assembly and verification. Host provisioning and activation remain separate.
+
+## Split publication permissions
+
+For gateway revisions shipping [paired-revisions.json](paired-revisions.json), the candidate builder and verifier require both recorded role commits. The older worker preflight rejects the split grant. With a legacy worker and executor, the executor can request write access before the gateway denies publication. Review and requalify both sides together before updating the pins. Historical releases remain reproducible and carry no new compatibility verdict.
+
+This check covers package composition only. Keep admission fenced throughout changes and rollback, verify the active processes use the exact packaged roles, and obtain independent release approval before reopening. Never combine a v2 gateway with the preceding pair during a rolling update.

@@ -126,6 +126,21 @@ def inventory(root):
     return entries
 
 
+def check_paired_revisions(root, manifest):
+    # The gateway pin owns the split-permission contract. Historical gateways
+    # without this file remain reconstructible with their original manifests.
+    path = root / "app/ops/autonomy-source/paired-revisions.json"
+    if not path.exists():
+        return
+    required = json.loads(path.read_bytes())
+    if not isinstance(required, dict) or set(required) != {"worker", "trusted-executor"}:
+        raise ValueError("invalid paired revisions")
+    for role, pin in required.items():
+        if (not isinstance(pin, str) or not re.fullmatch(r"[0-9a-f]{40}", pin)
+                or manifest["roles"][role]["commit"] != pin):
+            raise ValueError(f"{role}: incompatible with gateway paired revisions")
+
+
 def verify(root, expected_digest):
     if not re.fullmatch(r"[0-9a-f]{64}", expected_digest):
         raise ValueError("expected a full lowercase manifest SHA-256")
@@ -145,6 +160,7 @@ def verify(root, expected_digest):
     for path in sorted(actual_entries.keys() | expected_entries.keys()):
         if actual_entries.get(path) != expected_entries.get(path):
             raise ValueError(f"release integrity mismatch: {path}")
+    check_paired_revisions(root, expected)
 
 
 def stage(output, pins):
