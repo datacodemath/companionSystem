@@ -113,6 +113,19 @@ class TestCutover(unittest.TestCase):
                 cls.git(path, "update-ref", ref, pin)
                 cls.releases[generation][role] = dict(path=str(path), pin=pin, ref=ref)
 
+        candidate = cls.releases["candidate"]
+        gateway = candidate["gateway"]
+        root = Path(gateway["path"])
+        contract = root / "ops/autonomy-source/paired-revisions.json"
+        contract.parent.mkdir(parents=True)
+        contract.write_text(json.dumps({"worker": candidate["worker"]["pin"],
+                                        "trusted-executor": candidate["executor"]["pin"]}))
+        cls.git(root, "add", str(contract))
+        cls.git(root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "commit", "-qm", "Pin compatible worker and executor")
+        gateway["pin"] = cls.git(root, "rev-parse", "HEAD")
+        cls.git(root, "update-ref", gateway["ref"], gateway["pin"])
+
     @staticmethod
     def git(path, *args):
         return subprocess.check_output(["git", "-C", str(path), *args], text=True).strip()
@@ -251,6 +264,19 @@ class TestCutover(unittest.TestCase):
         self.assertNotEqual(run.returncode, 0)
         self.verify_previous()
         self.assertNotIn("active:", (self.base / "trace").read_text())
+
+    def test_incompatible_clean_roles_fail_before_controller(self):
+        for role in ("worker", "executor"):
+            with self.subTest(role=role):
+                self.manifest["candidate"] = {
+                    **self.releases["candidate"], role: self.releases["previous"][role],
+                }
+                self.configure()
+                result = self.invoke()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{role}: incompatible with gateway paired revisions", result.stderr)
+                self.assertFalse((self.base / "trace").exists())
+                self.verify_previous()
 
     def test_bad_pins_and_hashes_fail_before_controller(self):
         self.manifest["candidate"] = {

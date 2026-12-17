@@ -60,6 +60,19 @@ def verify_roles(roles):
                 not git(path, "status", "--porcelain", "--untracked-files=all", "--ignored"),
                 f"{role}: checkout, tracked ref or contents disagree with manifest")
         paths[role] = str(path)
+    # Historical gateways predate split publication. Read the contract from
+    # the pinned Git object, even if a sparse checkout hides it on disk.
+    contract = "ops/autonomy-source/paired-revisions.json"
+    gateway = paths["gateway"]
+    revision = roles["gateway"]["pin"]
+    entry = git(gateway, "--no-replace-objects", "ls-tree", revision, "--", contract)
+    if entry:
+        require(entry.startswith("100644 blob "), "Invalid paired revisions file")
+        pair = json.loads(git(gateway, "--no-replace-objects", "show", f"{revision}:{contract}"))
+        exact_keys(pair, ("worker", "trusted-executor"))
+        for role, key in (("worker", "worker"), ("executor", "trusted-executor")):
+            require(roles[role]["pin"] == pair[key],
+                    f"{role}: incompatible with gateway paired revisions")
     return paths
 
 
