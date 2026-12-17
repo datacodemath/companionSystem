@@ -1,5 +1,9 @@
 """Private maintenance state shared by all gateway admission transactions."""
 
+import json
+from pathlib import PurePosixPath
+import re
+
 from .autonomy_mcp import GatewayError
 
 # Dedicate one database-scoped advisory key to maintenance. Admission takes it
@@ -14,6 +18,21 @@ CREATE TABLE IF NOT EXISTS autonomy_maintenance (
  drained boolean NOT NULL CHECK (NOT drained OR NOT admission_open)
 );
 """
+
+
+def canonical_ledger_identity(identity):
+    """Validate the independently provisioned HLB filesystem identity."""
+    if (not isinstance(identity, dict) or set(identity) != {"path", "host", "device", "inode"}
+            or not isinstance(identity["path"], str)
+            or not isinstance(identity["host"], str) or not re.fullmatch(r"[a-f0-9]{64}", identity["host"])
+            or type(identity["device"]) is not int or identity["device"] < 0
+            or type(identity["inode"]) is not int or identity["inode"] <= 0):
+        raise ValueError("invalid HLB ledger identity")
+    path = PurePosixPath(identity["path"])
+    if (not path.is_absolute() or path.root != "/" or path.name != "leases.sqlite3"
+            or ".." in path.parts or "\x00" in identity["path"] or str(path) != identity["path"]):
+        raise ValueError("invalid HLB ledger path")
+    return json.dumps(identity, sort_keys=True, separators=(",", ":"))
 
 
 def read_fence(conn, *, lock=None):
@@ -62,10 +81,20 @@ def durable_blockers(conn):
 class MaintenanceController:
     """Controller-only operations. External probes run under the DB fence lock."""
 
-    def __init__(self, connect, native_idle, lease):
+    def __init__(self, connect, native_idle, lease, *, expected_ledger_identity):
         self.connect = connect
         self.native_idle = native_idle
         self.lease = lease
+        self.ledger_identity = canonical_ledger_identity(expected_ledger_identity)
+
+    def _bound_identity(self, conn):
+        return conn.execute(
+            "SELECT hlb_ledger_identity FROM autonomy_maintenance WHERE singleton"
+        ).fetchone()["hlb_ledger_identity"]
+
+    def _require_bound_identity(self, conn):
+        if self._bound_identity(conn) != self.ledger_identity:
+            raise GatewayError("unavailable", "HLB ledger identity is unbound or changed")
 
     def observe(self):
         with self.connect() as conn:
@@ -76,14 +105,24 @@ class MaintenanceController:
             fence = read_fence(conn, lock="exclusive")
             if fence["admission_open"]:
                 fence = conn.execute("""UPDATE autonomy_maintenance
-                    SET admission_open=false, generation=generation+1, drained=false
-                    WHERE singleton RETURNING admission_open,generation,drained""").fetchone()
+                    SET admission_open=false, generation=generation+1, drained=false, hlb_ledger_identity=%s
+                    WHERE singleton RETURNING admission_open,generation,drained""", (self.ledger_identity,)).fetchone()
+            else:
+                bound = self._bound_identity(conn)
+                if bound is None:
+                    # The prior schema could already be closed. Rebind only
+                    # from operator-provisioned authority and require a new drain.
+                    conn.execute("""UPDATE autonomy_maintenance SET drained=false, hlb_ledger_identity=%s
+                        WHERE singleton""", (self.ledger_identity,))
+                elif bound != self.ledger_identity:
+                    raise GatewayError("unavailable", "HLB ledger identity changed during maintenance")
         # Commit PostgreSQL first. A crash or HLB outage leaves admissions
         # closed and the next invocation retries closing the same HLB epoch.
         with self.connect() as conn:
             current = read_fence(conn, lock="exclusive")
             if current["admission_open"] or current["generation"] != fence["generation"]:
                 raise GatewayError("conflict", "maintenance generation changed during close")
+            self._require_bound_identity(conn)
             self._lease("close", current["generation"])
         return self.observe()
 
@@ -94,9 +133,16 @@ class MaintenanceController:
                 or evidence["generation"] != generation or evidence.get("closed") is not expected_closed
                 or type(evidence.get("idle")) is not bool):
             raise GatewayError("unavailable", "lease maintenance readback is inconsistent")
+        try:
+            observed = canonical_ledger_identity(evidence.get("ledger_identity"))
+        except ValueError:
+            raise GatewayError("unavailable", "HLB ledger readback identity invalid") from None
+        if observed != self.ledger_identity:
+            raise GatewayError("unavailable", "HLB ledger readback identity mismatch")
         return evidence["idle"]
 
     def _idle(self, conn, generation):
+        self._require_bound_identity(conn)
         blockers = durable_blockers(conn)
         lease_idle = self._lease("observe", generation)
         try:
@@ -137,7 +183,7 @@ class MaintenanceController:
             # If PostgreSQL fails afterward, close() repairs HLB at this epoch.
             if not self._lease("open", generation):
                 raise GatewayError("conflict", "lease state changed before reopening")
-            conn.execute("""UPDATE autonomy_maintenance SET admission_open=true,drained=false
+            conn.execute("""UPDATE autonomy_maintenance SET admission_open=true,drained=false,hlb_ledger_identity=NULL
                 WHERE singleton""")
         return self.observe()
 

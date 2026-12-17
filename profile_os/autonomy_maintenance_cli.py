@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from .autonomy_maintenance import MaintenanceController
+from .autonomy_maintenance import MaintenanceController, canonical_ledger_identity, read_fence
 
 
 def native_idle():
@@ -34,7 +34,7 @@ def native_idle():
     return result.rows == [] and result.pagination.num_pages == 0
 
 
-def lease(operation, generation):
+def lease(operation, generation, expected_identity):
     argv = json.loads(os.environ["AUTONOMY_MAINTENANCE_HLB_COMMAND"])
     if (not isinstance(argv, list) or not argv
             or any(not isinstance(value, str) or not value for value in argv)
@@ -42,7 +42,7 @@ def lease(operation, generation):
         raise ValueError("HLB command requires a fixed absolute executable")
     try:
         result = subprocess.run(
-            [*argv, operation, str(generation)], stdin=subprocess.DEVNULL,
+            [*argv, "--expected-identity", expected_identity, operation, str(generation)], stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=10, check=True,
         )
     except subprocess.SubprocessError:
@@ -73,9 +73,20 @@ def main(argv=None):
         return connection
 
     try:
-        controller = MaintenanceController(connect, native_idle, lease)
-        operation = getattr(controller, args.operation)
-        result = operation(args.generation) if args.operation == "open" else operation()
+        if args.operation == "observe":
+            # This operation reports PostgreSQL fence state only.
+            with connect() as connection:
+                result = read_fence(connection, lock="shared")
+        else:
+            identity = json.loads(os.environ["AUTONOMY_MAINTENANCE_HLB_IDENTITY"])
+            expected_identity = canonical_ledger_identity(identity)
+            controller = MaintenanceController(
+                connect, native_idle,
+                lambda operation, generation: lease(operation, generation, expected_identity),
+                expected_ledger_identity=identity,
+            )
+            operation = getattr(controller, args.operation)
+            result = operation(args.generation) if args.operation == "open" else operation()
     except Exception:
         # CLI output never includes credentials, native IDs or endpoint errors.
         print("Maintenance operation failed closed; verify runtime evidence.", file=sys.stderr)

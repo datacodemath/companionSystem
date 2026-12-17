@@ -2,9 +2,11 @@
 """Private local owner command for the pinned HLB SQLite ledger."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import stat
 
@@ -14,7 +16,7 @@ WHEN NOT EXISTS (SELECT 1 FROM autonomy_lease_maintenance WHERE id=1 AND closed=
 BEGIN SELECT RAISE(ABORT, 'lease admission is closed for maintenance'); END"""
 
 
-def transition(path, operation, generation):
+def ledger_identity(path):
     path = Path(path)
     info = path.lstat()
     parent = path.parent.stat()
@@ -23,9 +25,31 @@ def transition(path, operation, generation):
             or parent.st_uid != os.getuid() or parent.st_mode & 0o077
             or path.name != "leases.sqlite3"):
         raise ValueError("HLB ledger must be the existing private owned database")
+    machine_id = Path("/etc/machine-id").read_bytes().strip()
+    if not re.fullmatch(rb"[a-f0-9]{32}", machine_id) or machine_id == b"0" * 32:
+        raise ValueError("HLB host identity unavailable")
+    return {
+        "path": str(path),
+        "host": hashlib.sha256(b"hlb-maintenance-host-v1\0" + machine_id).hexdigest(),
+        "device": info.st_dev,
+        "inode": info.st_ino,
+    }
+
+
+def verify_identity(path, expected_identity):
+    observed = ledger_identity(path)
+    if json.dumps(observed, sort_keys=True, separators=(",", ":")) != expected_identity:
+        raise ValueError("HLB ledger identity mismatch")
+    return observed
+
+
+def transition(path, operation, generation, *, expected_identity):
+    path = Path(path)
+    verify_identity(path, expected_identity)
     with sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=5) as db:
         db.execute("PRAGMA synchronous=FULL")
         db.execute("BEGIN IMMEDIATE")
+        verify_identity(path, expected_identity)
         policy = db.execute("SELECT body FROM policy WHERE id=1").fetchone()
         if not policy or set(json.loads(policy[0])) != {"provider_stream", "build_test"}:
             raise ValueError("Unrecognized HLB policy")
@@ -51,16 +75,18 @@ def transition(path, operation, generation):
                 raise ValueError("Reopening HLB requires a closed idle generation")
             db.execute("UPDATE autonomy_lease_maintenance SET closed=0 WHERE id=1")
             row = db.execute("SELECT generation,closed FROM autonomy_lease_maintenance WHERE id=1").fetchone()
-        return {"generation": row[0], "closed": bool(row[1]), "idle": bool(idle)}
+        identity = verify_identity(path, expected_identity)
+        return {"generation": row[0], "closed": bool(row[1]), "idle": bool(idle), "ledger_identity": identity}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", required=True, type=Path)
+    parser.add_argument("--expected-identity", required=True)
     parser.add_argument("operation", choices=("close", "observe", "open"))
     parser.add_argument("generation", type=int)
     args = parser.parse_args()
-    print(json.dumps(transition(args.db, args.operation, args.generation)))
+    print(json.dumps(transition(args.db, args.operation, args.generation, expected_identity=args.expected_identity)))
 
 
 if __name__ == "__main__":

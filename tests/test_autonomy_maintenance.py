@@ -15,7 +15,7 @@ import uuid
 import pytest
 from psycopg.errors import ObjectNotInPrerequisiteState
 
-from profile_os.autonomy_maintenance import MaintenanceController, read_fence
+from profile_os.autonomy_maintenance import MaintenanceController, canonical_ledger_identity, read_fence
 from profile_os.autonomy_mcp import GatewayError
 from test_autonomy_store import CanonicalTaskInput, admit, service, task
 
@@ -35,15 +35,22 @@ def lease_control(tmp_path):
     path = Path(__file__).parents[1] / "ops/autonomy-source/cutover/lease-maintenance.py"
     control = load_module("maintenance_lease_control", path)
     broker = broker_module.Broker(tmp_path / "hlb")
-    return broker, lambda operation, generation: control.transition(broker.path, operation, generation)
+    identity = control.ledger_identity(broker.path)
+
+    def lease(operation, generation):
+        return control.transition(
+            broker.path, operation, generation, expected_identity=canonical_ledger_identity(identity),
+        )
+
+    return broker, lease, identity
 
 
 def test_close_serializes_against_inflight_admission_and_preserves_replay(
     service, lease_control, monkeypatch
 ):
     gateway, connect, _ = service
-    _, lease = lease_control
-    controller = MaintenanceController(connect, lambda: True, lease)
+    _, lease, identity = lease_control
+    controller = MaintenanceController(connect, lambda: True, lease, expected_ledger_identity=identity)
     entering, unblock, closing = Event(), Event(), Event()
     original_project = gateway._active_project
 
@@ -83,8 +90,8 @@ def test_close_serializes_against_inflight_admission_and_preserves_replay(
 
 def test_outbox_claim_before_close_remains_nonidle_after_lost_ack(service, lease_control):
     gateway, connect, _ = service
-    _, lease = lease_control
-    controller = MaintenanceController(connect, lambda: True, lease)
+    _, lease, identity = lease_control
+    controller = MaintenanceController(connect, lambda: True, lease, expected_ledger_identity=identity)
     dispatching, finish = Event(), Event()
     calls = []
 
@@ -116,8 +123,8 @@ def test_outbox_claim_before_close_remains_nonidle_after_lost_ack(service, lease
 
 def test_closed_gateway_allows_cleanup_but_rejects_new_provider_and_child_work(service, lease_control):
     gateway, connect, _ = service
-    _, lease = lease_control
-    controller = MaintenanceController(connect, lambda: True, lease)
+    _, lease, identity = lease_control
+    controller = MaintenanceController(connect, lambda: True, lease, expected_ledger_identity=identity)
     run = admit(gateway)
     run_id = run["run_id"]
     attempt_id = str(uuid.uuid4())
@@ -148,9 +155,9 @@ def test_closed_gateway_allows_cleanup_but_rejects_new_provider_and_child_work(s
 
 def test_lease_fence_survives_restart_and_unknown_native_state_blocks_reopen(service, lease_control):
     _, connect, _ = service
-    broker, lease = lease_control
+    broker, lease, identity = lease_control
     existing = broker.acquire("before-close", {"provider_stream": 1})
-    controller = MaintenanceController(connect, lambda: True, lease)
+    controller = MaintenanceController(connect, lambda: True, lease, expected_ledger_identity=identity)
     epoch = controller.close()["generation"]
     assert not controller.drain()["idle"]
     with pytest.raises(sqlite3.IntegrityError, match="closed for maintenance"):
@@ -163,7 +170,7 @@ def test_lease_fence_survives_restart_and_unknown_native_state_blocks_reopen(ser
     def unreachable():
         raise TimeoutError("synthetic native read failure")
 
-    restarted = MaintenanceController(connect, unreachable, lease)
+    restarted = MaintenanceController(connect, unreachable, lease, expected_ledger_identity=identity)
     assert not restarted.drain()["idle"]
     assert not restarted.observe()["drained"]
     with pytest.raises(GatewayError, match="current verified drain"):
@@ -177,15 +184,15 @@ def test_lease_fence_survives_restart_and_unknown_native_state_blocks_reopen(ser
 
 def test_failed_hlb_close_keeps_database_closed_and_missing_row_does_not_reseed(service, lease_control):
     gateway, connect, _ = service
-    _, lease = lease_control
+    _, lease, identity = lease_control
 
     def unavailable(*_):
         raise OSError("synthetic HLB outage")
 
-    incomplete = MaintenanceController(connect, lambda: True, unavailable)
+    incomplete = MaintenanceController(connect, lambda: True, unavailable, expected_ledger_identity=identity)
     with pytest.raises(OSError):
         incomplete.close()
-    controller = MaintenanceController(connect, lambda: True, lease)
+    controller = MaintenanceController(connect, lambda: True, lease, expected_ledger_identity=identity)
     assert controller.observe()["admission_open"] is False
     assert not controller.drain()["idle"]
     epoch = controller.close()["generation"]
@@ -198,10 +205,63 @@ def test_failed_hlb_close_keeps_database_closed_and_missing_row_does_not_reseed(
     assert epoch == 1
 
 
+def test_legacy_closed_generation_requires_identity_and_fresh_drain(service, lease_control):
+    gateway, connect, _ = service
+    _, lease, identity = lease_control
+    controller = MaintenanceController(connect, lambda: True, lease, expected_ledger_identity=identity)
+    with connect() as conn:
+        conn.execute("ALTER TABLE autonomy_maintenance DROP COLUMN hlb_ledger_identity")
+        conn.execute("UPDATE autonomy_maintenance SET admission_open=false, generation=4, drained=true")
+    lease("close", 4)
+    gateway.bootstrap()
+    with pytest.raises(GatewayError, match="identity is unbound"):
+        controller.assert_sealed()
+    with pytest.raises(GatewayError, match="identity is unbound"):
+        controller.open(4)
+    assert controller.close() == {"admission_open": False, "generation": 4, "drained": False}
+    assert controller.drain()["idle"]
+    assert controller.open(4)["admission_open"]
+
+
+def test_wrong_ledger_readback_cannot_authorize_drain_or_reopen(service, lease_control):
+    _, connect, _ = service
+    _, lease, identity = lease_control
+    controller = MaintenanceController(connect, lambda: True, lease, expected_ledger_identity=identity)
+    generation = controller.close()["generation"]
+
+    def wrong_readback(operation, generation):
+        assert operation == "observe"
+        return {**lease(operation, generation), "ledger_identity": {**identity, "inode": identity["inode"] + 1}}
+
+    wrong = MaintenanceController(connect, lambda: True, wrong_readback, expected_ledger_identity=identity)
+    assert wrong.drain()["blockers"] == {"external_evidence": 1}
+    assert controller.drain()["idle"]
+    with pytest.raises(GatewayError, match="readback identity mismatch"):
+        wrong.assert_sealed()
+    with pytest.raises(GatewayError, match="readback identity mismatch"):
+        wrong.open(generation)
+    assert controller.observe()["admission_open"] is False
+    assert controller.open(generation)["admission_open"]
+
+
+def test_hlb_rejects_replacement_at_pinned_path_before_mutating_ledger(lease_control):
+    broker, control, _ = lease_control
+    control("close", 1)
+    replaced = broker.path.with_name("original.sqlite3")
+    broker.path.rename(replaced)
+    with sqlite3.connect(replaced) as source, sqlite3.connect(broker.path) as replacement:
+        source.backup(replacement)
+    broker.path.chmod(0o600)
+    with pytest.raises(ValueError, match="ledger identity mismatch"):
+        control("open", 1)
+    with sqlite3.connect(broker.path) as replacement:
+        assert replacement.execute("SELECT generation, closed FROM autonomy_lease_maintenance").fetchone() == (1, 1)
+
+
 def test_scheduled_occurrences_are_denied_and_native_disable_can_drain(service, lease_control):
     gateway, connect, _ = service
-    _, lease = lease_control
-    controller = MaintenanceController(connect, lambda: True, lease)
+    _, lease, identity = lease_control
+    controller = MaintenanceController(connect, lambda: True, lease, expected_ledger_identity=identity)
     deletions = []
 
     class Native:
@@ -236,7 +296,7 @@ def test_cutover_adapter_uses_private_runtime_readback_and_refuses_unsealed_muta
     service, lease_control, tmp_path, monkeypatch
 ):
     _, _, schema = service
-    broker, control = lease_control
+    broker, control, identity = lease_control
     adapter_root = Path(os.environ["AUTONOMY_MAINTENANCE_CONTROLLER_REPO"])
     adapter = load_module("maintenance_cutover_adapter", adapter_root / "ops/autonomy-source/cutover/controller.py")
     cli = tmp_path / "synthetic_hatchet.py"
@@ -250,6 +310,7 @@ def test_cutover_adapter_uses_private_runtime_readback_and_refuses_unsealed_muta
     monkeypatch.setenv("AUTONOMY_MAINTENANCE_HLB_COMMAND", json.dumps(
         [sys.executable, str(lease_cli), "--db", str(broker.path)]
     ))
+    monkeypatch.setenv("AUTONOMY_MAINTENANCE_HLB_IDENTITY", json.dumps(identity))
     monkeypatch.setenv("AUTONOMY_MAINTENANCE_DB_URL", os.environ["AUTONOMY_TEST_DATABASE_URL"])
     monkeypatch.setenv("PGOPTIONS", f"-c search_path={schema}")
     effects = []
@@ -296,8 +357,8 @@ def test_cutover_adapter_uses_private_runtime_readback_and_refuses_unsealed_muta
 
 def test_turn_completion_keeps_receipt_and_does_not_dispatch_staged_children(service, lease_control):
     gateway, connect, _ = service
-    _, lease = lease_control
-    controller = MaintenanceController(connect, lambda: True, lease)
+    _, lease, identity = lease_control
+    controller = MaintenanceController(connect, lambda: True, lease, expected_ledger_identity=identity)
     root = admit(gateway)
     run_id = root["run_id"]
     with connect() as conn:
@@ -327,7 +388,7 @@ def test_turn_completion_keeps_receipt_and_does_not_dispatch_staged_children(ser
 
 
 def test_hlb_acquisition_serializes_before_durable_close(lease_control, monkeypatch):
-    broker, control = lease_control
+    broker, control, identity = lease_control
     locked, release, closing = Event(), Event(), Event()
     used = broker.used
 
@@ -351,7 +412,9 @@ def test_hlb_acquisition_serializes_before_durable_close(lease_control, monkeypa
         finally:
             release.set()
         assert acquired.result(timeout=5)["state"] == "active"
-        assert closed.result(timeout=5) == {"generation": 1, "closed": True, "idle": False}
+        assert closed.result(timeout=5) == {
+            "generation": 1, "closed": True, "idle": False, "ledger_identity": identity,
+        }
     with pytest.raises(sqlite3.IntegrityError, match="closed for maintenance"):
         broker.acquire("later", {"build_test": 1})
 
