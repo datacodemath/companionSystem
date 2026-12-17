@@ -1029,7 +1029,8 @@ def test_real_turn_bearer_gets_no_companions_resource_surface(service,monkeypatc
 
 @pytest.mark.parametrize("mode,persona",[("actor","actor"),("editor","editor"),("conversation","trace")])
 def test_real_turn_broker_role_gates_project_reads_checkpoint_and_child_spawn(service,monkeypatch,mode,persona):
-    from profile_os.mcp_server import MCPSettings, create_mcp_app
+    from profile_os.mcp_server import MCPSettings
+    from profile_os.autonomy_runtime import _create_autonomy_mcp_app
     svc,connect,_=service
     root=svc.submit_task("owner","garden",persona,
         CanonicalTaskInput.model_validate(task("root")),"role-gate-"+mode,1)
@@ -1045,8 +1046,10 @@ def test_real_turn_broker_role_gates_project_reads_checkpoint_and_child_spawn(se
     if mode=="conversation":
         svc.verify_turn_capability=svc._verify_turn_capability
     token=svc.open_turn_capability("owner",root["run_id"],0,session,attempt_id=attempt_id)
-    app=create_mcp_app(settings=MCPSettings(auth_required=True,oauth_signing_key="test-only-role-gate-oauth-key"),
-        autonomy_gateway=build_turn_broker_gateway(svc,CanonicalTaskInput),autonomy_broker_only=True)
+    app = _create_autonomy_mcp_app(
+        settings=MCPSettings(auth_required=True, oauth_signing_key="test-only-role-gate-oauth-key"),
+        gateway=build_turn_broker_gateway(svc, CanonicalTaskInput), broker_only=True,
+    )
     with TestClient(app) as client:
         headers={"Authorization":"Bearer "+token,"Accept":"application/json"}
         def call(name,arguments,request_id):
