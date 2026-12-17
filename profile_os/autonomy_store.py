@@ -463,6 +463,7 @@ class PostgresAutonomyService:
             if not next(iter(existing_fence.values() if isinstance(existing_fence, dict) else existing_fence)):
                 conn.execute(MAINTENANCE_SCHEMA)
                 conn.execute("INSERT INTO autonomy_maintenance VALUES (true, true, 0, false)")
+            conn.execute("ALTER TABLE autonomy_maintenance ADD COLUMN IF NOT EXISTS hlb_ledger_identity text")
             from .autonomy_budgets import RootBudgetGuard
             RootBudgetGuard.bootstrap(conn)
             install_compatibility_guards(conn)
