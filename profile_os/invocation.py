@@ -141,8 +141,7 @@ def _trim_workbench_prompt(section: str, text: str) -> str:
         line for line in text.splitlines()
         if not any(term in line.lower() for term in _WORKBENCH_TRIM_TERMS)
     ]
-    trimmed = '\n'.join(kept).strip()
-    return trimmed if trimmed else text.strip()
+    return '\n'.join(kept).strip()
 
 
 def _trim_workbench_session_log(entries: list[dict], compact_state: str) -> list[dict]:
@@ -151,12 +150,24 @@ def _trim_workbench_session_log(entries: list[dict], compact_state: str) -> list
     pointers = []
     for entry in entries:
         summary = str(entry.get('summary') or '').strip()
-        if state_norm and summary and (summary == state_norm or summary in state_norm or state_norm in summary):
-            continue
-        pointer = dict(entry)
-        if len(summary) > _WORKBENCH_MAX_LOG_SUMMARY:
-            pointer['summary'] = summary[:_WORKBENCH_MAX_LOG_SUMMARY - 3].rstrip() + '...'
-        pointers.append(pointer)
+        notes = str(entry.get('notes') or '').strip()
+        dup_summary = bool(state_norm and summary and (summary == state_norm or summary in state_norm or state_norm in summary))
+        if dup_summary:
+            has_distinct_notes = bool(notes and notes != state_norm and notes not in state_norm)
+            if not has_distinct_notes:
+                continue
+            pointer = dict(entry)
+            pointer['summary'] = ''
+            if len(notes) > _WORKBENCH_MAX_LOG_SUMMARY:
+                pointer['notes'] = notes[:_WORKBENCH_MAX_LOG_SUMMARY - 3].rstrip() + '...'
+            pointers.append(pointer)
+        else:
+            pointer = dict(entry)
+            if len(summary) > _WORKBENCH_MAX_LOG_SUMMARY:
+                pointer['summary'] = summary[:_WORKBENCH_MAX_LOG_SUMMARY - 3].rstrip() + '...'
+            if len(notes) > _WORKBENCH_MAX_LOG_SUMMARY:
+                pointer['notes'] = notes[:_WORKBENCH_MAX_LOG_SUMMARY - 3].rstrip() + '...'
+            pointers.append(pointer)
         if len(pointers) >= _WORKBENCH_MAX_LOG_ENTRIES:
             break
     return pointers

@@ -217,3 +217,33 @@ def test_workbench_hydration_trim_43_to_46(env):
         assert 'INNER_GARDEN_SOUL_CANARY' in str(other.get('soul', ''))
         assert any(m['content'] == 'CONV_MEM_CANARY' for m in other.get('memories', []))
         assert 'SOUL.md' in other['who_you_are']
+
+
+def test_workbench_trim_preserves_distinct_notes_and_no_untrimmed_fallback():
+    """Audit remediation: distinct notes survive dedup; all-matching prompts don't leak back."""
+    from profile_os.invocation import (
+        _WORKBENCH_DEFAULT_CONTEXT,
+        _WORKBENCH_MAX_LOG_SUMMARY,
+        _trim_workbench_prompt,
+        _trim_workbench_session_log,
+    )
+
+    state = 'Objective: ship feature X\nOutcome: completed'
+    long_note = 'Distinct follow-up note: ' + ('verify migration ' * 20)
+    entries = [
+        {'id': 'c1', 'summary': state, 'notes': long_note},
+        {'id': 'c2', 'summary': state, 'notes': ''},
+        {'id': 'c3', 'summary': 'Earlier closeout summary', 'notes': 'older note'},
+    ]
+    pointers = _trim_workbench_session_log(entries, state)
+    assert [p['id'] for p in pointers] == ['c1', 'c3']
+    assert pointers[0]['summary'] == ''
+    assert pointers[0]['notes'].startswith('Distinct follow-up note:')
+    assert len(pointers[0]['notes']) <= _WORKBENCH_MAX_LOG_SUMMARY
+    assert pointers[1]['summary'] == 'Earlier closeout summary'
+    assert pointers[1]['notes'] == 'older note'
+
+    all_filtered = 'Maintain inner garden in SOUL.md\nUse chat-only macro rituals.'
+    assert _trim_workbench_prompt('who_you_are', all_filtered) == ''
+    assert _trim_workbench_prompt('voice', all_filtered) == ''
+    assert _trim_workbench_prompt('how_you_keep_context', all_filtered) == _WORKBENCH_DEFAULT_CONTEXT
