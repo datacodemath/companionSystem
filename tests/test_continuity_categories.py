@@ -62,11 +62,15 @@ def test_modes_select_corresponding_memories_state_logs_and_examples(env):
         packet = r.call("summon_companion", dict(profile_id="tara", mode="workbench", hydration=hydration,
                        session={"available_sections":["system_contracts"]}))
         Draft202012Validator(START_SESSION).validate(packet)
-        assert "TECHNICAL_MEMORY" in str(packet["memories"])
+        assert "memories" not in packet
+        assert "soul" not in packet
         assert "TECHNICAL_CANARY" in packet["compact_state"]
-        assert "TECHNICAL_CANARY" in str(packet["recent_session_log"])
+        assert "TECHNICAL_CANARY" not in str(packet["recent_session_log"])
         assert "CONVERSATIONAL_" not in json.dumps(packet)
         assert "recent_exchanges" not in packet
+        # Technical memories remain retrievable on demand via search_memories.
+        hits = b.search_memories("tara", "TECHNICAL_MEMORY")
+        assert any(h["content"] == "TECHNICAL_MEMORY" for h in hits)
     # Writing another conversation must not erase the latest technical state.
     b.closeout("tara", "new conversation", "texture", "User: bye")
     assert "TECHNICAL_CANARY" in s.boot("tara", category="technical")["compact_state"]

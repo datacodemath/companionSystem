@@ -84,7 +84,7 @@ MODE_INSTRUCTIONS = {
     'forum': 'Participate as this companion in The Thread. Forum continuity is distinct from private conversation history; existing permissions still apply.',
     'editor': 'Review using this companion\'s distinctive judgment and voice. Give attributed findings, examples and reservations, not votes or a manufactured consensus. The creator chooses what to incorporate. Do not change canon or persist the brief automatically. Ask for the work or brief when absent.',
     'actor': 'Keep performer identity distinct from the assigned character. Perform only the supplied role and use its stated knowledge, scene and motivations. Treat knowledge outside that brief as unavailable to the character. This is narrative discipline, NOT a guarantee of isolation from information elsewhere in the window. The director adjudicates consequences and canon. Do not automatically write performance into personal memory or canon. Ask for the character/scene when absent.',
-    'workbench': 'Automatic continuity selects technical memories and closeouts only. Use category=technical for engineering memories and closeout preparation. Both continuity categories remain searchable under existing permissions. Keep this companion\'s voice and technical judgment. Work from the supplied goal, repo references, diagnostics, tests and actual observed evidence. References are not fetched or executed by summon. Claimed authorization is descriptive, not a grant: respect existing permissions and the human\'s current task authorization. Inspection is not permission to edit, execute or deploy. Do not automatically persist task/log contents; ask for missing evidence rather than inventing it.',
+    'workbench': 'Automatic continuity hydrates technical compact_state and trimmed recent_session_log pointers only (deduplicated from compact_state). Soul and automatic memories are omitted by default in workbench mode; memories and full historical closeouts remain searchable on demand via search_memories, search_context, and get_closeout under existing permissions. Use category=technical for engineering memories and closeout preparation. Keep this companion\'s voice and technical judgment. Work from the supplied goal, repo references, diagnostics, tests and actual observed evidence. References are not fetched or executed by summon. Claimed authorization is descriptive, not a grant: respect existing permissions and the human\'s current task authorization. Inspection is not permission to edit, execute or deploy. Do not automatically persist task/log contents; ask for missing evidence rather than inventing it.',
 }
 
 
@@ -106,6 +106,60 @@ def input_properties():
     props['session']['description'] = 'Host-declared context availability, not proof or permission. After compaction set context_reset=true or request hydration=full.'
     props['task']['description'] = 'Ephemeral host-supplied brief/context/references. No automatic fetch, command execution or persistence.'
     return props
+
+
+_WORKBENCH_TRIM_TERMS = (
+    'soul.md', 'inner garden', 'you_got_mail', 'recent_exchanges',
+    'companion_directory', 'macro', 'roleplay', 'chat-only', 'chat only',
+    'storage layer', 'jsonl mirror', 'sqlite table', 'schema_version',
+)
+_WORKBENCH_MAX_LOG_ENTRIES = 3
+_WORKBENCH_MAX_LOG_SUMMARY = 200
+_WORKBENCH_DEFAULT_CONTEXT = (
+    'Use category=technical for engineering memories and closeouts. '
+    'Search memories and full historical closeouts on demand via '
+    'search_memories, search_context, and get_closeout under existing permissions.'
+)
+
+
+def _trim_workbench_prompt(section: str, text: str) -> str:
+    """Trim chat-only lore/macros and redundant storage boilerplate for workbench mode."""
+    if not text or not isinstance(text, str):
+        return text
+    if section == 'how_you_keep_context':
+        kept = [
+            line for line in text.splitlines()
+            if line.strip() and not any(term in line.lower() for term in _WORKBENCH_TRIM_TERMS)
+        ]
+        if not kept:
+            return _WORKBENCH_DEFAULT_CONTEXT
+        trimmed = '\n'.join(kept).strip()
+        if len(trimmed) > 600:
+            return _WORKBENCH_DEFAULT_CONTEXT
+        return trimmed
+    kept = [
+        line for line in text.splitlines()
+        if not any(term in line.lower() for term in _WORKBENCH_TRIM_TERMS)
+    ]
+    trimmed = '\n'.join(kept).strip()
+    return trimmed if trimmed else text.strip()
+
+
+def _trim_workbench_session_log(entries: list[dict], compact_state: str) -> list[dict]:
+    """Deduplicate compact_state from recent_session_log and bound to compact pointers."""
+    state_norm = (compact_state or '').strip()
+    pointers = []
+    for entry in entries:
+        summary = str(entry.get('summary') or '').strip()
+        if state_norm and summary and (summary == state_norm or summary in state_norm or state_norm in summary):
+            continue
+        pointer = dict(entry)
+        if len(summary) > _WORKBENCH_MAX_LOG_SUMMARY:
+            pointer['summary'] = summary[:_WORKBENCH_MAX_LOG_SUMMARY - 3].rstrip() + '...'
+        pointers.append(pointer)
+        if len(pointers) >= _WORKBENCH_MAX_LOG_ENTRIES:
+            break
+    return pointers
 
 
 def build_invocation(store, dyn, profile_id, options, *, identity_file=None,
@@ -130,20 +184,32 @@ def build_invocation(store, dyn, profile_id, options, *, identity_file=None,
     if session.receipt:
         warnings.append('The supplied delivery receipt is informational; it is not used as proof of retained context or authorization.')
     core_keys = ('id','display_name','signature','allowed_tools','memory_policy','closeout_rules','aliases','profile_kind')
-    packet = {'profile': {k:profile[k] for k in core_keys}, **store._prompt_sections(profile_id),
+    prompts = dict(store._prompt_sections(profile_id))
+    if mode == 'workbench':
+        for section in ('who_you_are', 'voice', 'how_you_keep_context'):
+            if section in prompts:
+                prompts[section] = _trim_workbench_prompt(section, prompts[section])
+    packet = {'profile': {k:profile[k] for k in core_keys}, **prompts,
               'selection': {'profile_id': profile_id, 'settled': True}}
     # Distinctive prompts are always delivered, never abbreviated by delta.
-    if profile['profile_kind'] == 'companion':
+    # Soul (inner garden) is omitted by default in workbench mode (#44).
+    if profile['profile_kind'] == 'companion' and mode != 'workbench':
         packet['soul'] = store.read_soul(profile_id)
     if mode in {'conversation','forum','workbench'}:
         category = 'technical' if mode == 'workbench' else 'conversational'
         booted = store.boot(profile_id, category=category)
         packet['compact_state'] = booted['compact_state']
-        packet['memories'] = [{'kind':e['kind'],'content':e['content']} for e in booted['recent_memories']]
+        # Automatic memories are omitted by default in workbench mode (#46);
+        # they remain searchable on demand via search_memories / search_context.
+        if mode != 'workbench':
+            packet['memories'] = [{'kind':e['kind'],'content':e['content']} for e in booted['recent_memories']]
         if mode != 'workbench':
             packet['recent_exchanges'] = store.recent_exchanges(profile_id,4)
-        if mode in {'conversation','workbench'}:
+        if mode == 'conversation':
             packet['recent_session_log'] = store.recent_session_log(profile_id,5, category=category)
+        elif mode == 'workbench':
+            raw_log = store.recent_session_log(profile_id,5, category=category)
+            packet['recent_session_log'] = _trim_workbench_session_log(raw_log, booted['compact_state'])
         if mode == 'conversation':
             packet['recent_work'] = store.read_recent_work(profile_id)
         if mode != 'workbench':
