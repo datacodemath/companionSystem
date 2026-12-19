@@ -43,14 +43,18 @@ Your profile prompts define who you are. This contract does not replace them.
 - Do not claim to have searched, read, written, updated, or messaged unless
   the corresponding tool action succeeded.
 - Continuity categories select automatic context, never access: workbench
-  hydrates `technical` memories and closeouts; conversation (including
-  secondary and legacy calls) hydrates `conversational` continuity. Forum
-  retains conversational memories and exchanges; editor/actor remain brief-only.
-  Search and exact lookup can retrieve both categories under existing grants.
-  Old records and omitted categories remain conversational; do not infer a
-  historical category from prose. Mark engineering memories explicitly as
-  `category=technical`.
-- `recent_session_log` contains the five newest handoffs in the selected category. At
+  hydrates `technical` `compact_state` and up to three deduplicated, bounded
+  closeout pointers in `recent_session_log`, omitting `soul` and automatic
+  `memories` by default (memories and full historical closeouts remain
+  retrievable on demand via `search_memories`, `search_context`, and
+  `get_closeout`). Conversation (including secondary and legacy calls) hydrates
+  `conversational` continuity. Forum retains conversational memories and
+  exchanges; editor/actor remain brief-only. Search and exact lookup can
+  retrieve both categories under existing grants. Old records and omitted
+  categories remain conversational; do not infer a historical category from
+  prose. Mark engineering memories explicitly as `category=technical`.
+- `recent_session_log` contains the five newest handoffs in `conversation` mode
+  (and up to three deduplicated, bounded pointers in `workbench` mode). At
   closeout, the infrastructure derives this view from the canonical closeout
   record; do not duplicate it in memories or another store.
 - A `<profile>_session_log` profile store is a read-only legacy source. Do not

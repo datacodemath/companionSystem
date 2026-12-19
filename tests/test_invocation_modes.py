@@ -152,3 +152,98 @@ def test_catalog_and_five_distinct_companions(env):
     assert len({p['selection']['profile_id'] for p in packets})==5
     assert len({p['who_you_are'] for p in packets})==5
     assert sum(len(json.dumps(p)) for p in packets) < sum(len(json.dumps(b.start_session(name))) for name in names)
+
+
+def test_workbench_hydration_trim_43_to_46(env):
+    """Issues #43-#46: workbench trims duplicate log, soul, boilerplate, and auto-memories."""
+    app, c, b, r = env
+    store = app.state.store
+    # Seed soul, prompts with chat-only lore/storage boilerplate, memories, and closeouts.
+    (store._files_dir('tara') / store.SOUL_FILENAME).write_text('INNER_GARDEN_SOUL_CANARY', encoding='utf-8')
+    store.update_prompts(
+        'tara',
+        who_you_are='Sharp builder.\nMaintain inner garden in SOUL.md daily.\nShips small PRs.',
+        voice='Crisp and direct.\nUse chat-only macro rituals.\nNo fluff.',
+        how_you_keep_context='Keep engineering discipline.\nJSONL mirror lives in sqlite table schema_version.\nUse category=technical.',
+    )
+    store.remember('tara', {'kind': 'note', 'content': 'CONV_MEM_CANARY', 'tags': []})
+    store.remember('tara', {'kind': 'decision', 'content': 'TECH_MEM_CANARY', 'category': 'technical', 'tags': []})
+
+    for i in range(5):
+        tech = dict(
+            objective=f'TECH_CLOSEOUT_{i} ' + ('detail ' * 40),
+            outcome='completed',
+            changes=f'change {i}',
+            validation='pytest passed',
+            deployment_status='Not deployed',
+            remaining_work='none',
+            risks='none',
+            references='ref',
+        )
+        b.closeout('tara', category='technical', technical=tech)
+
+    # Workbench mode assertions (#43-#46)
+    wb = r.call('summon_companion', {'profile_id': 'tara', 'mode': 'workbench'})
+    check(wb)
+    # #43: compact_state deduplicated from recent_session_log and bounded to <= 3 compact pointers
+    assert 'TECH_CLOSEOUT_4' in wb['compact_state']
+    log = wb['recent_session_log']
+    assert len(log) <= 3
+    assert all('TECH_CLOSEOUT_4' not in str(entry.get('summary', '')) for entry in log)
+    assert all(len(str(entry.get('summary', ''))) <= 200 for entry in log)
+    # Full historical closeout still retrievable via search_context / get_closeout
+    hits = b.search_context('tara', 'TECH_CLOSEOUT_0')
+    assert hits
+    # #44: soul omitted in workbench
+    assert 'soul' not in wb
+    assert 'INNER_GARDEN_SOUL_CANARY' not in json.dumps(wb)
+    # #45: chat-only lore/macros and storage boilerplate trimmed while core voice/discipline preserved
+    assert 'Sharp builder.' in wb['who_you_are']
+    assert 'Ships small PRs.' in wb['who_you_are']
+    assert 'SOUL.md' not in wb['who_you_are']
+    assert 'Crisp and direct.' in wb['voice']
+    assert 'chat-only macro' not in wb['voice'].lower()
+    assert 'sqlite table' not in wb['how_you_keep_context'].lower()
+    assert 'Keep engineering discipline.' in wb['how_you_keep_context']
+    # #46: automatic memories omitted in workbench, still searchable on demand
+    assert 'memories' not in wb
+    assert 'TECH_MEM_CANARY' not in json.dumps(wb)
+    assert any(h['content'] == 'TECH_MEM_CANARY' for h in b.search_memories('tara', 'TECH_MEM_CANARY'))
+
+    # Preservation in conversation and forum modes
+    for mode in ('conversation', 'forum'):
+        other = r.call('summon_companion', {'profile_id': 'tara', 'mode': mode})
+        check(other)
+        assert 'INNER_GARDEN_SOUL_CANARY' in str(other.get('soul', ''))
+        assert any(m['content'] == 'CONV_MEM_CANARY' for m in other.get('memories', []))
+        assert 'SOUL.md' in other['who_you_are']
+
+
+def test_workbench_trim_preserves_distinct_notes_and_no_untrimmed_fallback():
+    """Audit remediation: distinct notes survive dedup; all-matching prompts don't leak back."""
+    from profile_os.invocation import (
+        _WORKBENCH_DEFAULT_CONTEXT,
+        _WORKBENCH_MAX_LOG_SUMMARY,
+        _trim_workbench_prompt,
+        _trim_workbench_session_log,
+    )
+
+    state = 'Objective: ship feature X\nOutcome: completed'
+    long_note = 'Distinct follow-up note: ' + ('verify migration ' * 20)
+    entries = [
+        {'id': 'c1', 'summary': state, 'notes': long_note},
+        {'id': 'c2', 'summary': state, 'notes': ''},
+        {'id': 'c3', 'summary': 'Earlier closeout summary', 'notes': 'older note'},
+    ]
+    pointers = _trim_workbench_session_log(entries, state)
+    assert [p['id'] for p in pointers] == ['c1', 'c3']
+    assert pointers[0]['summary'] == ''
+    assert pointers[0]['notes'].startswith('Distinct follow-up note:')
+    assert len(pointers[0]['notes']) <= _WORKBENCH_MAX_LOG_SUMMARY
+    assert pointers[1]['summary'] == 'Earlier closeout summary'
+    assert pointers[1]['notes'] == 'older note'
+
+    all_filtered = 'Maintain inner garden in SOUL.md\nUse chat-only macro rituals.'
+    assert _trim_workbench_prompt('who_you_are', all_filtered) == ''
+    assert _trim_workbench_prompt('voice', all_filtered) == ''
+    assert _trim_workbench_prompt('how_you_keep_context', all_filtered) == _WORKBENCH_DEFAULT_CONTEXT
