@@ -2188,23 +2188,64 @@ class PostgresAutonomyService:
                 raise GatewayError("conflict","native failure binding does not match logical run")
             conn.execute("UPDATE autonomy_turn_capabilities SET committed_at=COALESCE(committed_at,now()) WHERE run_id=%s AND committed_at IS NULL",(run_id,))
 
+    def list_projects(self, principal_id: str) -> dict:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT p.project_id, p.environment, p.active, g.operations, g.personas "
+                "FROM autonomy_projects p JOIN autonomy_project_grants g USING(project_id) "
+                "WHERE p.active AND g.principal_id=%s ORDER BY p.project_id",
+                (principal_id,),
+            ).fetchall()
+        items = []
+        for row in rows:
+            d = self._row_dict(row)
+            ops = d.get("operations") or []
+            if "read" not in ops:
+                continue
+            items.append({
+                "project_id": d["project_id"],
+                "environment": d.get("environment"),
+                "operations": list(ops),
+                "personas": list(d.get("personas") or []),
+            })
+        return {"items": items, "as_of": datetime.now(timezone.utc).isoformat()}
+
     def list_runs(self, principal_id: str, **filters: Any) -> dict:
-        project_id = filters["project_id"]
-        self.authorize(principal_id, project_id, "read")
-        # Signed cursor is bound to the exact project and filter set.
+        project_id = filters.get("project_id")
+        if project_id is not None:
+            self.authorize(principal_id, project_id, "read")
+            authorized_projects = None
+        else:
+            authorized_projects = [item["project_id"] for item in self.list_projects(principal_id)["items"]]
+            if not authorized_projects:
+                now_iso = datetime.now(timezone.utc).isoformat()
+                return {
+                    "items": [],
+                    "next_cursor": None,
+                    "as_of": now_iso,
+                    "admission_snapshot_at": now_iso,
+                    "queue": {"eligible": [], "waiting": []},
+                }
+        cursor_scope = project_id or "*"
+        # Signed cursor is bound to the exact project (or wildcard) and filter set.
         limit = filters.get("limit", 50)
         if type(limit) is not int or not 1 <= limit <= 100:
             raise GatewayError("invalid_input", "limit must be an integer between 1 and 100")
         cursor = filters.get("cursor")
-        after = self._decode_cursor(cursor, principal_id, project_id, filters) if cursor else None
+        after = self._decode_cursor(cursor, principal_id, cursor_scope, filters) if cursor else None
         # A materialized one-row CTE captures both the clock cutoff and MVCC
         # snapshot inside the same SQL statement that reads page one. That
         # avoids a commit slipping between a separate snapshot query and scan.
         # Later pages bind those exact values into the same short-lived query.
         cursor_snapshot_at, cursor_membership_snapshot = (after[2], after[3]) if after else (None, None)
-        where = ["r.project_id=%s", "r.accepted_at<=admission_snapshot.snapshot_at",
-                 "pg_visible_in_snapshot(r.admission_xid,admission_snapshot.membership_snapshot)"]
-        values: list[Any] = [cursor_snapshot_at, cursor_membership_snapshot, project_id]
+        if project_id is not None:
+            where = ["r.project_id=%s", "r.accepted_at<=admission_snapshot.snapshot_at",
+                     "pg_visible_in_snapshot(r.admission_xid,admission_snapshot.membership_snapshot)"]
+            values: list[Any] = [cursor_snapshot_at, cursor_membership_snapshot, project_id]
+        else:
+            where = ["r.project_id=ANY(%s)", "r.accepted_at<=admission_snapshot.snapshot_at",
+                     "pg_visible_in_snapshot(r.admission_xid,admission_snapshot.membership_snapshot)"]
+            values = [cursor_snapshot_at, cursor_membership_snapshot, authorized_projects]
         for key, col in (("root_run_id", "root_run_id"), ("parent_run_id", "parent_run_id"), ("state", "state")):
             if filters.get(key) is not None:
                 where.append(f"r.{col}=%s"); values.append(filters[key])
@@ -2240,7 +2281,7 @@ class PostgresAutonomyService:
                         snapshot_at, membership_snapshot = meta
             # Queue rank/counts are always reconciled against the complete,
             # authorized project snapshot, not merely this page/filter.
-        queue_data = self._queue_snapshot(project_id)
+        queue_data = self._queue_snapshot(project_id) if project_id is not None else {"eligible": [], "waiting": []}
         ranks = {str(item["run_id"]): item["queue_rank"] for item in queue_data["eligible"]}
         waiting = {str(item["run_id"]): item["waiting_reason"] for item in queue_data["waiting"]}
         items = []
@@ -2252,7 +2293,7 @@ class PostgresAutonomyService:
             item["queue_rank"] = ranks.get(str(item["run_id"]))
             item["waiting_reason"] = waiting.get(str(item["run_id"]))
             items.append(item)
-        nxt = self._encode_cursor(principal_id, project_id, filters, rows[limit-1], snapshot_at,
+        nxt = self._encode_cursor(principal_id, cursor_scope, filters, rows[limit-1], snapshot_at,
                                   membership_snapshot) if len(rows)>limit else None
         # Admission membership is stable across pages. States and project
         # queue counts are current observations, not an MVCC history snapshot.

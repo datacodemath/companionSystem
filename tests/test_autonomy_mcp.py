@@ -146,3 +146,20 @@ def test_conversation_and_workbench_turn_can_read_checkpoint_and_delegate(mode):
     assert gateway.call(*common[:1],"spawn_subtask",child,*common[1:])=={"run_id":"child"}
     assert [call[0] for call in service.calls]==["authorize","get_project","authorize","checkpoint_project","spawn"]
 
+
+def test_list_projects_and_unscoped_list_runs():
+    class ListService(Service):
+        def list_projects(self, principal):
+            self.calls.append(("list_projects", principal))
+            return {"items": [{"project_id": "jobops"}]}
+        def list_runs(self, principal, **filters):
+            self.calls.append(("list_runs", principal, filters))
+            return {"items": [], "next_cursor": None}
+    service = ListService()
+    gateway = AutonomyMCPGateway(service, task_input_model=models.TaskInput)
+    assert "list_projects" in AUTONOMY_TOOL_NAMES
+    assert gateway.call("principal", "list_projects", {}) == {"items": [{"project_id": "jobops"}]}
+    assert gateway.call("principal", "list_runs", {}) == {"items": [], "next_cursor": None}
+    assert service.calls == [("list_projects", "principal"), ("list_runs", "principal", {})]
+
+
