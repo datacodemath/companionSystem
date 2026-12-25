@@ -89,7 +89,8 @@ AUTONOMY_TOOLS = [
     _tool("list_runs", {"project_id": ID, "root_run_id": ID, "parent_run_id": ID,
                         "state": STATE, "cursor": {"type": "string", "minLength": 1},
                         "limit": {"type": "integer", "minimum": 1, "maximum": 100}},
-          ["project_id"], "List scoped runs with a snapshot cursor."),
+          [], "List runs with a snapshot cursor. Omit project_id to list across all authorized projects; pass project_id to include queue rank/waiting counts."),
+    _tool("list_projects", {}, [], "List active Autonomy projects the caller is authorized to read (returns project_id, environment, operations, and allowed personas). Call this first if you do not have a project_id."),
     _tool("get_result", {"run_id": ID, "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}},
           ["run_id"], "Read an authorized terminal result or immutable artifact."),
     _tool("schedule_task", {"project_id": ID, "persona": ID, "task": TASK_SCHEMA,
@@ -110,7 +111,7 @@ AUTONOMY_TOOLS = [
     _tool("disable_schedule", {"schedule_id": ID, "request_key": KEY}, ["schedule_id", "request_key"],
           "Disable a native schedule and prevent future admissions."),
     _tool("get_project", {"project_id": ID, "version": {"type": "integer", "minimum": 1}},
-          ["project_id"], "Read an authorized project checkpoint version."),
+          ["project_id"], "Read an authorized project checkpoint version (call list_projects first if you do not have a project_id)."),
     _tool("checkpoint_project", {"project_id": ID, "expected_version": {"type": "integer", "minimum": 1},
                                  "checkpoint": {"type": "object"}, "open_questions": {"type": "array", "items": {"type": "string"}},
                                  "next_action": {"type": "string"}, "state": {"enum": ["active", "complete", "blocked"]},
@@ -208,6 +209,7 @@ class AutonomyService(Protocol):
                       turn_capability: str | None, caller_session_id: str | None) -> dict: ...
     def get_run_status(self, principal_id: str, run_id: str) -> dict: ...
     def list_runs(self, principal_id: str, **filters: Any) -> dict: ...
+    def list_projects(self, principal_id: str) -> dict: ...
     def get_result(self, principal_id: str, run_id: str, digest: str | None,
                    session_id:str|None=None,broker_run_id:str|None=None,
                    broker_turn_id:int|None=None,capability_id:str|None=None) -> dict: ...
@@ -338,8 +340,11 @@ class AutonomyMCPGateway:
             if self.broker_only: self.service.assert_broker_run(principal_id,caller_session_id,args["run_id"],broker_run_id=caller_run_id,broker_turn_id=caller_turn_id,capability_id=caller_capability_id)
             return self.service.get_run_status(principal_id, args["run_id"])
         if name == "list_runs":
-            self.service.authorize(principal_id, args["project_id"], "read")
+            if args.get("project_id"):
+                self.service.authorize(principal_id, args["project_id"], "read")
             return self.service.list_runs(principal_id, **args)
+        if name == "list_projects":
+            return self.service.list_projects(principal_id)
         if name == "get_result":
             if self.broker_only: self.service.assert_broker_run(principal_id,caller_session_id,args["run_id"],result=True,digest=args.get("digest"),broker_run_id=caller_run_id,broker_turn_id=caller_turn_id,capability_id=caller_capability_id)
             if self.broker_only:
