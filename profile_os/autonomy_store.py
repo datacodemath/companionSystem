@@ -25,7 +25,7 @@ from .autonomy_maintenance import (
 )
 from .autonomy_mcp import GatewayError, TaskInput
 from .autonomy_checkpoint import CommitTurnOutcome, proposal_hash
-from .autonomy_commission import (CODEX_PROVIDER_DESTINATIONS, DELEGATE, ENGINEERING, V2, may_publish,
+from .autonomy_commission import (CODEX_PROVIDER_DESTINATIONS, DELEGATE, ENGINEERING, PUBLISH, V2, may_publish,
                                   PRIVATE_BROKER_URL, Commission, authorize_child,
                                   authorize_task, reject_unsigned_protected_task, verify_root)
 from .autonomy_interaction import (
@@ -680,7 +680,7 @@ class PostgresAutonomyService:
                     and not getattr(task, "allowed_actions", None)
                     and os.environ.get("AUTONOMY_ALLOW_UNATTENDED_FEATURE_ENGINEERING") == "1"
                     and getattr(task, "branch", "") not in {"main", "master"}):
-                task = task.__class__.model_validate({**task.model_dump(mode="json"), "allowed_actions": [ENGINEERING]})
+                task = task.__class__.model_validate({**task.model_dump(mode="json"), "allowed_actions": [ENGINEERING, PUBLISH]})
             commission = None
             awaiting_approval_reason = None
             if approval is None:
@@ -789,7 +789,7 @@ class PostgresAutonomyService:
                     and not getattr(task, "allowed_actions", None)
                     and os.environ.get("AUTONOMY_ALLOW_UNATTENDED_FEATURE_ENGINEERING") == "1"
                     and getattr(task, "branch", "") not in {"main", "master"}):
-                task = task.__class__.model_validate({**task.model_dump(mode="json"), "allowed_actions": [ENGINEERING]})
+                task = task.__class__.model_validate({**task.model_dump(mode="json"), "allowed_actions": [ENGINEERING, PUBLISH]})
             approval=conn.execute("SELECT commission FROM autonomy_root_budgets WHERE root_run_id=%s",
                                   (root_run_id,)).fetchone()["commission"]
             root_hi_row = conn.execute(
@@ -1530,6 +1530,21 @@ class PostgresAutonomyService:
                         commission, profile_id, self.canonical_task_model.model_validate(original))
                     for child in eligible:
                         packet["commission"]["child_routes"][child]["publication"] = commission.roles[child].publication
+            elif ((os.environ.get("AUTONOMY_ALLOW_UNATTENDED_FEATURE_ENGINEERING") == "1"
+                   and ENGINEERING in original.get("allowed_actions", [])
+                   and task.branch not in {"main", "master"})
+                  or (privileged_approved and ENGINEERING in original.get("allowed_actions", []))):
+                packet["commission"] = {
+                    "root_task_id": original["task_id"],
+                    "deadline_utc": stored_deadline.isoformat().replace("+00:00", "Z"),
+                    "broker_url": PRIVATE_BROKER_URL,
+                    "provider_destinations": list(CODEX_PROVIDER_DESTINATIONS),
+                    "engineering": True,
+                    "version": V2,
+                    "publication": PUBLISH in original.get("allowed_actions", []),
+                    "delegation_instruction": "Use the explicit spawn_subtask tool for any approved child.",
+                    "child_routes": {},
+                }
             for profile in sorted(eligible):
                 mode=profile_modes[profile]
                 identity=identities.get(profile)

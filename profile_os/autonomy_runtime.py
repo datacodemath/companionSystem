@@ -347,6 +347,7 @@ def create_isolated_gateway_app(*, service: PostgresAutonomyService,
     distinct from the operator's Companions OAuth policy. Worker RPC remains
     on the private app and uses the existing Companions worker matcher.
     """
+    from .autonomy_approvals_ui import install_approvals_ui_routes
     from .autonomy_worker_http import install_worker_routes
 
     operator_gateway=build_autonomy_gateway(service,canonical_task_model)
@@ -359,6 +360,8 @@ def create_isolated_gateway_app(*, service: PostgresAutonomyService,
     install_worker_routes(operator,service=service,settings=settings,grants=worker_grants,
         canonical_task_model=canonical_task_model,canonical_output_model=canonical_output_model,
         binding_matcher=worker_binding_matcher)
+    owner_principal=(os.environ.get("AUTONOMY_PILOT_ADMIN_PRINCIPAL") or "autonomy-v1-commissioner").strip() or "autonomy-v1-commissioner"
+    install_approvals_ui_routes(operator,service=service,owner_principal=owner_principal)
     operator.state.autonomy_service=service
     operator.state.autonomy_broker_app=broker
 
