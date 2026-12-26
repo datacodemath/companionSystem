@@ -3758,8 +3758,10 @@ class PostgresAutonomyService:
         try:
             if (not commission or commission.version != V2 or not role or not role.engineering
                     or ENGINEERING not in canonical.allowed_actions
-                    or any(publication.get(key) != getattr(canonical, key)
-                           for key in ("repository", "branch", "base_commit"))
+                    or publication.get("repository") != canonical.repository
+                    or publication.get("branch") != canonical.branch
+                    or not re.fullmatch(r"[0-9a-f]{40}", publication.get("base_commit") or "")
+                    or (canonical.base_commit is not None and publication.get("base_commit") != canonical.base_commit)
                     or not re.fullmatch(r"[0-9a-f]{40}", publication.get("candidate_commit", ""))
                     or not isinstance(artifact, dict) or set(artifact) != {"digest", "body_b64"}):
                 raise ValueError("unbound candidate")
@@ -3770,7 +3772,7 @@ class PostgresAutonomyService:
         except (ValueError, TypeError) as exc:
             raise GatewayError("invalid_input", "invalid engineering candidate receipt evidence") from exc
         artifact_metadata = {"role": "engineering_candidate_patch", "attempt_id": str(attempt_id),
-                             "receipt_hash": receipt_hash, "base_commit": canonical.base_commit,
+                             "receipt_hash": receipt_hash, "base_commit": publication.get("base_commit"),
                              "candidate_commit": publication["candidate_commit"]}
         conn.execute("""INSERT INTO autonomy_artifacts(project_id,digest,run_id,media_type,body,metadata)
             VALUES(%s,%s,%s,'text/x-diff',%s,%s) ON CONFLICT(project_id,digest,run_id) DO NOTHING""",
