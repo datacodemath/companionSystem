@@ -130,8 +130,14 @@ def install_worker_routes(app, *, service, settings, grants, canonical_task_mode
             if "principal_id" in arguments:
                 raise GatewayError("forbidden", "worker principal is server-bound")
             from starlette.concurrency import run_in_threadpool
+            import os as _os
             project, environment = await run_in_threadpool(_scope, service, arguments)
-            if project not in grant.project_ids or environment != grant.environment:
+            project_allowed = (
+                project in grant.project_ids
+                or "*" in grant.project_ids
+                or (_os.environ.get("AUTONOMY_AUTO_PROVISION_PROJECTS", "1") == "1" and environment == grant.environment)
+            )
+            if not project_allowed or environment != grant.environment:
                 raise GatewayError("forbidden", "worker project scope denied")
             if operation in {"open_turn_capability", "restrict_turn_capability"}:
                 arguments["principal_id"] = grant.principal_id

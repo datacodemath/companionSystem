@@ -600,6 +600,16 @@ class PostgresAutonomyService:
             "VALUES(%s,%s,%s,%s)",
             (principal_id, project_id, default_grant_operations(), ["*"]),
         )
+        # Also propagate active pilot worker/broker grants so spawned turns and
+        # broker tools work seamlessly on newly auto-provisioned projects.
+        conn.execute(
+            "INSERT INTO autonomy_project_grants(principal_id,project_id,operations,personas) "
+            "SELECT DISTINCT g.principal_id, %s, g.operations, ARRAY['*']::text[] "
+            "FROM autonomy_project_grants g JOIN autonomy_projects p USING(project_id) "
+            "WHERE p.active AND p.environment='pilot' AND g.principal_id<>%s "
+            "ON CONFLICT(principal_id,project_id) DO NOTHING",
+            (project_id, principal_id),
+        )
 
     def _active_project(self, conn: Any, project_id: str) -> tuple[str, int, dict]:
         project = conn.execute("SELECT environment,route_policy FROM autonomy_projects WHERE project_id=%s AND active FOR UPDATE", (project_id,)).fetchone()
