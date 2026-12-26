@@ -56,6 +56,7 @@ TASK_SCHEMA: dict[str, Any] = {
 }
 
 ID = {"type": "string", "minLength": 1}
+UUID_STR = {"type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"}
 KEY = {"type": "string", "minLength": 1, "maxLength": 128}
 STATE = {"enum": ["accepted", "queued", "running", "waiting", "awaiting_approval", "succeeded", "partial", "blocked", "failed", "cancelling", "cancelled", "uncertain"]}
 WHEN = {"oneOf": [
@@ -95,7 +96,7 @@ AUTONOMY_TOOLS = [
     _tool("get_metrics", {"project_id": ID, "run_id": ID, "task_id": ID, "model": ID,
                           "provider": ID, "group_by": {"type": "array", "items": {"enum": ["task_id", "project_id", "model", "provider"]}, "uniqueItems": True}},
           ["project_id"], "Read project-scoped execution and provider metrics."),
-    _tool("approve_run", {"run_id": ID, "request_key": KEY,
+    _tool("approve_run", {"run_id": UUID_STR, "request_key": KEY,
                           "decision": {"type": "string", "enum": ["approve", "reject"]},
                           "reason": {"type": "string", "maxLength": 2000},
                           "human_response": {"type": "string", "maxLength": 4000},
@@ -240,7 +241,16 @@ class AutonomyMCPGateway:
         if name == "submit_task":
             if args["task"].parent_id is not None:
                 raise GatewayError("invalid_input", "root TaskInput.parent_id must be null")
-            self.service.authorize(principal_id, args["project_id"], "submit", args["persona"])
+            try:
+                self.service.authorize(principal_id, args["project_id"], "submit", args["persona"])
+            except GatewayError as exc:
+                if (exc.code != "forbidden" or exc.detail != "project access denied"
+                        or not callable(getattr(self.service, "ensure_project_provisioned", None))):
+                    raise
+                self.service.ensure_project_provisioned(
+                    principal_id, args["project_id"], getattr(args["task"], "objective", "")
+                )
+                self.service.authorize(principal_id, args["project_id"], "submit", args["persona"])
             return self.service.submit_task(principal_id, args["project_id"], args["persona"],
                                             args["task"], args["request_key"], args.get("expected_version"),
                                             **({"approval": args["approval"]} if "approval" in args else {}))

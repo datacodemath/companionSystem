@@ -84,11 +84,14 @@ def build_pause_payload(
     requires_totp: bool = False,
     receipt_hash: str | None = None,
     blocker_code: str | None = None,
+    target_repository: str | None = None,
+    target_branch: str | None = None,
 ) -> dict[str, Any]:
     """Structured interactive pause payload stored on autonomy_runs.human_interaction."""
     return {
         "status": "paused",
         "approved": False,
+        "privileged_approved": False,
         "totp_verified": False,
         "pause_kind": pause_kind,
         "question": str(question or "Manual intervention requested")[:2000],
@@ -96,6 +99,8 @@ def build_pause_payload(
         "requires_totp": bool(requires_totp),
         "receipt_hash": receipt_hash,
         "blocker_code": blocker_code,
+        "approved_repository": target_repository,
+        "approved_branch": target_branch,
         "paused_at": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -108,10 +113,19 @@ def build_decision_payload(
     reason: str | None = None,
     human_response: str | None = None,
     totp_verified: bool = False,
+    target_repository: str | None = None,
+    target_branch: str | None = None,
 ) -> dict[str, Any]:
-    """Merge an owner decision/response onto an existing pause payload."""
+    """Merge an owner decision/response onto an existing pause payload.
+
+    Non-TOTP manual intervention responses resume a paused run without granting
+    privileged (protected-branch / commission-bypass) authority. Privileged
+    authority requires explicit TOTP verification and is bound to target repo/branch.
+    """
     base = dict(prior) if isinstance(prior, dict) else {}
     approved = decision == "approve"
+    eff_totp = bool(base.get("totp_verified") or totp_verified)
+    privileged = bool(approved and eff_totp)
     history = list(base.get("history") or [])
     entry = {
         "decision": decision,
@@ -119,13 +133,17 @@ def build_decision_payload(
         "reason": (reason or "")[:2000],
         "human_response": (human_response or "")[:4000],
         "totp_verified": bool(totp_verified),
+        "privileged_approved": privileged,
         "decided_at": datetime.now(timezone.utc).isoformat(),
     }
     history.append(entry)
     base.update({
         "status": "approved" if approved else "rejected",
         "approved": approved,
-        "totp_verified": bool(base.get("totp_verified") or totp_verified),
+        "privileged_approved": privileged,
+        "totp_verified": eff_totp,
+        "approved_repository": target_repository if target_repository is not None else base.get("approved_repository"),
+        "approved_branch": target_branch if target_branch is not None else base.get("approved_branch"),
         "last_decision": entry,
         "human_response": (human_response or reason or "")[:4000],
         "history": history[-10:],
@@ -135,6 +153,26 @@ def build_decision_payload(
 
 def is_human_approved(interaction: dict[str, Any] | None) -> bool:
     return isinstance(interaction, dict) and interaction.get("approved") is True
+
+
+def is_privileged_approved(
+    interaction: dict[str, Any] | None,
+    *,
+    repository: str | None = None,
+    branch: str | None = None,
+) -> bool:
+    """Return True only when TOTP-verified privileged approval matches target repo/branch."""
+    if not isinstance(interaction, dict):
+        return False
+    if interaction.get("privileged_approved") is not True or interaction.get("totp_verified") is not True:
+        return False
+    bound_repo = interaction.get("approved_repository")
+    bound_branch = interaction.get("approved_branch")
+    if repository is not None and bound_repo is not None and bound_repo != repository:
+        return False
+    if branch is not None and bound_branch is not None and bound_branch != branch:
+        return False
+    return True
 
 
 def is_totp_already_verified(
@@ -171,8 +209,16 @@ def verify_companions_totp(
         return bool(verifier(code))
 
     target = verify_url or os.environ.get("AUTONOMY_TOTP_VERIFY_URL") or DEFAULT_COMPANIONS_TOTP_UNLOCK_URL
-    parsed = urlsplit(target)
-    if parsed.scheme not in {"http", "https"} or parsed.hostname not in {"127.0.0.1", "localhost"}:
+    if not isinstance(target, str):
+        return False
+    try:
+        parsed = urlsplit(target)
+        _ = parsed.port
+    except ValueError:
+        return False
+    if (parsed.scheme not in {"http", "https"}
+            or parsed.hostname not in {"127.0.0.1", "localhost"}
+            or parsed.username or parsed.password):
         return False
 
     body = urlencode({"totp_code": code}).encode("utf-8")
@@ -191,15 +237,17 @@ def verify_companions_totp(
             if status == 200:
                 raw = resp.read().decode("utf-8", "replace")
                 try:
-                    return bool(json.loads(raw).get("verified") is True)
+                    decoded = json.loads(raw)
                 except ValueError:
                     return False
+                return isinstance(decoded, dict) and decoded.get("verified") is True
             return False
     except HTTPError as exc:
-        # Companions /code/unlock returns 303 See Other strictly on verified TOTP
-        # and 401 Unauthorized on invalid/replayed codes.
-        return exc.code == 303
-    except (URLError, TimeoutError, OSError):
+        # Companions /code/unlock returns 303 See Other with Location: /code/
+        # strictly on verified TOTP, and 401 Unauthorized on invalid/replayed codes.
+        location = (exc.headers.get("Location") if exc.headers else None) or ""
+        return exc.code == 303 and location == "/code/"
+    except (URLError, TimeoutError, OSError, ValueError):
         return False
 
 

@@ -34,6 +34,7 @@ from .autonomy_interaction import (
     default_grant_operations,
     default_project_route_policy,
     is_human_approved,
+    is_privileged_approved,
     is_totp_already_verified,
     is_valid_project_id,
     persona_allowed,
@@ -556,6 +557,11 @@ class PostgresAutonomyService:
         if not active or operation not in operations or not persona_allowed(personas, persona):
             raise GatewayError("forbidden", "project operation is not granted")
 
+    def ensure_project_provisioned(self, principal_id: str, project_id: str, objective: str = "") -> None:
+        """Public atomic provisioning entry point used by MCP and submit_task."""
+        with self.connect() as conn:
+            self._auto_provision_project_if_authorized(conn, principal_id, project_id, objective)
+
     def _auto_provision_project_if_authorized(self, conn: Any, principal_id: str, project_id: str,
                                               objective: str) -> None:
         """Auto-provision a new project space for an already-authorized owner submitter."""
@@ -576,19 +582,22 @@ class PostgresAutonomyService:
         if not owner_grant:
             raise GatewayError("forbidden", "project access denied")
         policy = default_project_route_policy()
-        conn.execute(
+        inserted = conn.execute(
             "INSERT INTO autonomy_projects(project_id,environment,objective,route_policy) "
-            "VALUES(%s,'pilot',%s,%s) ON CONFLICT(project_id) DO NOTHING",
+            "VALUES(%s,'pilot',%s,%s) ON CONFLICT(project_id) DO NOTHING RETURNING project_id",
             (project_id, (objective or f"Auto-provisioned project: {project_id}")[:2000], json.dumps(policy)),
-        )
+        ).fetchone()
+        if not inserted:
+            # Another concurrent submitter won project creation; never grant access to an existing project.
+            raise GatewayError("forbidden", "project access denied")
         conn.execute(
             "INSERT INTO autonomy_project_versions(project_id,version,objective,checkpoint,open_questions,next_action,state,artifact_refs) "
-            "VALUES(%s,1,%s,'{}','[]','','active','[]') ON CONFLICT(project_id,version) DO NOTHING",
+            "VALUES(%s,1,%s,'{}','[]','','active','[]')",
             (project_id, (objective or f"Auto-provisioned project: {project_id}")[:2000]),
         )
         conn.execute(
             "INSERT INTO autonomy_project_grants(principal_id,project_id,operations,personas) "
-            "VALUES(%s,%s,%s,%s) ON CONFLICT(principal_id,project_id) DO NOTHING",
+            "VALUES(%s,%s,%s,%s)",
             (principal_id, project_id, default_grant_operations(), ["*"]),
         )
 
@@ -688,6 +697,8 @@ class PostgresAutonomyService:
                     question=awaiting_approval_reason,
                     pause_kind="approval_required",
                     requires_totp=True,
+                    target_repository=getattr(task, "repository", None),
+                    target_branch=getattr(task, "branch", None),
                 )
                 if awaiting_approval_reason else None
             )
@@ -778,7 +789,9 @@ class PostgresAutonomyService:
             if isinstance(root_hi, str):
                 root_hi = json.loads(root_hi)
             if approval is None:
-                if not is_human_approved(root_hi):
+                if not is_privileged_approved(
+                    root_hi, repository=getattr(task, "repository", None), branch=getattr(task, "branch", None)
+                ):
                     reject_unsigned_protected_task(task.allowed_actions, route_policy, branch=task.branch)
             else:
                 commission = Commission.model_validate(approval["commission"])
@@ -1428,9 +1441,21 @@ class PostgresAutonomyService:
         if isinstance(root_interaction, str):
             root_interaction = json.loads(root_interaction)
         human_approved = is_human_approved(run_interaction) or is_human_approved(root_interaction)
+        privileged_approved = (
+            is_privileged_approved(
+                run_interaction,
+                repository=original.get("repository"),
+                branch=original.get("branch"),
+            )
+            or is_privileged_approved(
+                root_interaction,
+                repository=original.get("repository"),
+                branch=original.get("branch"),
+            )
+        )
         commission = None
         if approval is None:
-            if not human_approved:
+            if not privileged_approved:
                 reject_unsigned_protected_task(original.get("allowed_actions", []), policy, branch=original.get("branch"))
         else:
             commission = Commission.model_validate(approval["commission"])
@@ -1508,6 +1533,7 @@ class PostgresAutonomyService:
             if isinstance(run_interaction, dict):
                 merged_interaction.update(run_interaction)
             merged_interaction["approved"] = human_approved
+            merged_interaction["privileged_approved"] = privileged_approved
             merged_interaction["totp_verified"] = is_totp_already_verified(run_interaction, root_interaction)
             packet["human_interaction"] = merged_interaction
         return {"admitted":admitted,"task":task.model_dump(mode="json"),"persona":profile_id,
@@ -2744,6 +2770,10 @@ class PostgresAutonomyService:
                     *, totp_verifier: Callable[[str], bool] | None = None) -> dict:
         if decision not in {"approve", "reject"}:
             raise GatewayError("invalid_input", "decision must be approve or reject")
+        try:
+            run_id = str(uuid.UUID(str(run_id)))
+        except (ValueError, AttributeError, TypeError) as exc:
+            raise GatewayError("invalid_input", "run_id must be a valid UUID") from exc
         payload = {"run_id": run_id, "decision": decision, "reason": reason, "human_response": human_response}
         digest = canonical_hash(payload)
         with self.connect() as conn:
@@ -2751,6 +2781,19 @@ class PostgresAutonomyService:
             prior = self._command(conn, principal_id, "approve_run", request_key, digest)
             if prior is not None:
                 return prior
+            # Serialize concurrent sibling approvals on the root run row FIRST so
+            # single-TOTP state cannot be verified twice across parallel siblings.
+            root_ref = conn.execute(
+                "SELECT root_run_id FROM autonomy_runs WHERE run_id=%s",
+                (run_id,),
+            ).fetchone()
+            if not root_ref:
+                raise GatewayError("not_found", "run not found")
+            root_run_id_lock = str(root_ref["root_run_id"] if isinstance(root_ref, dict) else root_ref[0])
+            conn.execute(
+                "SELECT run_id FROM autonomy_runs WHERE run_id=%s FOR UPDATE",
+                (root_run_id_lock,),
+            )
             row = conn.execute(
                 "SELECT r.project_id, r.task_id, r.root_run_id, r.parent_run_id, r.native_run_id, "
                 "r.project_version_read, r.state, r.human_interaction, "
@@ -2809,6 +2852,8 @@ class PostgresAutonomyService:
                 reason=reason,
                 human_response=human_response,
                 totp_verified=totp_verified,
+                target_repository=raw_task.get("repository") if isinstance(raw_task, dict) else None,
+                target_branch=raw_task.get("branch") if isinstance(raw_task, dict) else None,
             )
             if decision == "approve":
                 if totp_verified and root_run_id != str(run_id):
@@ -4348,7 +4393,7 @@ class PostgresAutonomyService:
                     or late["artifact_digests"]!=[v[0] for v in artifact_values]):
                     raise GatewayError("conflict","late terminal receipt replay conflicts with immutable evidence")
                 return receipt_hash
-            if state in {"succeeded","partial","blocked","failed","cancelled"}:
+            if state in {"succeeded","partial","blocked","failed","cancelled","awaiting_approval"}:
                 old=conn.execute("SELECT receipt_hash,task_output FROM autonomy_results WHERE run_id=%s",(run_id,)).fetchone()
                 if old:
                     old_hash=old["receipt_hash"] if isinstance(old,dict) else old[0]
@@ -4357,7 +4402,7 @@ class PostgresAutonomyService:
                         old_output=json.loads(old_output)
                     if old_hash == receipt_hash and old_output == task_output:
                         return receipt_hash
-                raise GatewayError("conflict","terminal receipt is immutable")
+                raise GatewayError("conflict","terminal or paused receipt is immutable")
             if terminal == "blocked" and os.environ.get("AUTONOMY_INTERACTIVE_PAUSE_ON_BLOCKED", "1") == "1":
                 question = (task_output.get("blocker") or task_output.get("summary") or "Manual intervention required")[:2000]
                 remaining_work = (task_output.get("remaining_work") or "")[:2000]
@@ -4375,6 +4420,10 @@ class PostgresAutonomyService:
                     "detail": question,
                     "receipt_hash": receipt_hash,
                 }
+                conn.execute(
+                    "INSERT INTO autonomy_results(run_id,task_output,receipt_hash,receipt) VALUES(%s,%s,%s,%s)",
+                    (run_id, json.dumps(task_output), receipt_hash, json.dumps(receipt_document)),
+                )
                 conn.execute(
                     "UPDATE autonomy_runs SET state='awaiting_approval', finished_at=NULL, "
                     "admission_closed=false, receipt_hash=%s, failure=%s, human_interaction=%s WHERE run_id=%s",
