@@ -57,7 +57,7 @@ TASK_SCHEMA: dict[str, Any] = {
 
 ID = {"type": "string", "minLength": 1}
 KEY = {"type": "string", "minLength": 1, "maxLength": 128}
-STATE = {"enum": ["accepted", "queued", "running", "waiting", "succeeded", "partial", "blocked", "failed", "cancelling", "cancelled", "uncertain"]}
+STATE = {"enum": ["accepted", "queued", "running", "waiting", "awaiting_approval", "succeeded", "partial", "blocked", "failed", "cancelling", "cancelled", "uncertain"]}
 WHEN = {"oneOf": [
     {"type": "object", "properties": {"at": {"type": "string", "format": "date-time", "pattern": "Z$"}}, "required": ["at"], "additionalProperties": False},
     {"type": "object", "properties": {"cron": {"type": "string", "minLength": 1}, "timezone": {"const": "UTC"}}, "required": ["cron", "timezone"], "additionalProperties": False},
@@ -95,6 +95,13 @@ AUTONOMY_TOOLS = [
     _tool("get_metrics", {"project_id": ID, "run_id": ID, "task_id": ID, "model": ID,
                           "provider": ID, "group_by": {"type": "array", "items": {"enum": ["task_id", "project_id", "model", "provider"]}, "uniqueItems": True}},
           ["project_id"], "Read project-scoped execution and provider metrics."),
+    _tool("approve_run", {"run_id": ID, "request_key": KEY,
+                          "decision": {"type": "string", "enum": ["approve", "reject"]},
+                          "reason": {"type": "string", "maxLength": 2000},
+                          "human_response": {"type": "string", "maxLength": 4000},
+                          "totp_code": {"type": "string", "pattern": "^[0-9]{6}$"}},
+          ["run_id", "request_key"],
+          "Approve, respond to, or reject a run paused in awaiting_approval (with optional single Companions TOTP)."),
     _tool("cancel_run", {"run_id": ID, "request_key": KEY}, ["run_id", "request_key"],
           "Request cancellation of a run subtree and report cleanup once confirmed."),
     _tool("disable_schedule", {"schedule_id": ID, "request_key": KEY}, ["schedule_id", "request_key"],
@@ -174,6 +181,9 @@ class AutonomyService(Protocol):
     def schedule_task(self, principal_id: str, project_id: str, persona: str,
                       task: TaskInput, when: dict, request_key: str) -> dict: ...
     def get_metrics(self, principal_id: str, **filters: Any) -> dict: ...
+    def approve_run(self, principal_id: str, run_id: str, request_key: str,
+                    decision: str = "approve", reason: str | None = None,
+                    human_response: str | None = None, totp_code: str | None = None) -> dict: ...
     def cancel_run(self, principal_id: str, run_id: str, request_key: str) -> dict: ...
     def disable_schedule(self, principal_id: str, schedule_id: str, request_key: str) -> dict: ...
     def get_project(self, principal_id: str, project_id: str, version: int | None = None) -> dict: ...
@@ -287,6 +297,16 @@ class AutonomyMCPGateway:
         if name == "closeout":
             closeout={k:v for k,v in args.items() if k not in {"run_id","profile_id","category"}}
             return self.service.closeout(principal_id,args["run_id"],args["profile_id"],args["category"],closeout,caller_session_id,caller_run_id,caller_turn_id,caller_capability_id)
+        if name == "approve_run":
+            return self.service.approve_run(
+                principal_id,
+                args["run_id"],
+                args["request_key"],
+                args.get("decision", "approve"),
+                args.get("reason"),
+                human_response=args.get("human_response"),
+                totp_code=args.get("totp_code"),
+            )
         if name == "cancel_run":
             return self.service.cancel_run(principal_id,args["run_id"],args["request_key"])
         if name == "disable_schedule":
