@@ -3490,24 +3490,51 @@ class PostgresAutonomyService:
                 raise GatewayError("forbidden", "publication requires an admitted provider attempt")
             run_id = binding["run_id"]
             _, budget = RootBudgetGuard._lock(conn, run_id)
-            row = conn.execute("""SELECT t.canonical_input, t.persona, p.route_policy
+            row = conn.execute("""SELECT t.canonical_input, t.persona, p.route_policy,
+                    r.human_interaction, root.human_interaction AS root_human_interaction
                 FROM autonomy_turn_admissions d
                 JOIN autonomy_attempts a USING (attempt_id, run_id, turn)
                 JOIN autonomy_runs r USING (run_id)
+                JOIN autonomy_runs root ON root.run_id=r.root_run_id
                 JOIN autonomy_tasks t ON t.project_id=r.project_id AND t.task_id=r.task_id
                 JOIN autonomy_projects p ON p.project_id=r.project_id
                 WHERE a.attempt_id=%s AND r.state='running' AND p.active
                   AND d.state='launched' AND d.provider_observed
                   AND a.provider_started AND a.effective_route_verified AND a.cleanup_state='active'
                 FOR UPDATE OF d, a""", (attempt_id,)).fetchone()
-            if not row or budget["commission"] is None:
+            if not row:
                 raise GatewayError("forbidden", "publication requires an active signed engineering attempt")
+            if not isinstance(base_commit, str) or re.fullmatch(r"[0-9a-f]{40}", base_commit) is None:
+                raise GatewayError("invalid_input", "publication requires a 40-character base_commit SHA")
             task = self.canonical_task_model.model_validate(row["canonical_input"])
-            commission = Commission.model_validate(budget["commission"]["commission"])
-            authorize_task(commission, row["route_policy"], row["persona"], task)
-            if (not may_publish(commission, row["persona"], task)
-                    or (repository, branch, base_commit) != (task.repository, task.branch, task.base_commit)):
-                raise GatewayError("forbidden", "publication target exceeds the engineering grant")
+            run_hi = row.get("human_interaction")
+            root_hi = row.get("root_human_interaction")
+            if isinstance(run_hi, str):
+                run_hi = json.loads(run_hi)
+            if isinstance(root_hi, str):
+                root_hi = json.loads(root_hi)
+            privileged_ok = (
+                is_privileged_approved(run_hi, repository=repository, branch=branch)
+                or is_privileged_approved(root_hi, repository=repository, branch=branch)
+            )
+            base_matches = (task.base_commit is None or base_commit == task.base_commit)
+            if budget["commission"] is None:
+                unattended_feature_ok = (
+                    os.environ.get("AUTONOMY_ALLOW_UNATTENDED_FEATURE_ENGINEERING") == "1"
+                    and branch not in {"main", "master"}
+                )
+                if (not (unattended_feature_ok or privileged_ok)
+                        or ENGINEERING not in task.allowed_actions
+                        or (repository, branch) != (task.repository, task.branch)
+                        or not base_matches):
+                    raise GatewayError("forbidden", "publication requires an active signed engineering attempt")
+            else:
+                commission = Commission.model_validate(budget["commission"]["commission"])
+                authorize_task(commission, row["route_policy"], row["persona"], task)
+                if (not may_publish(commission, row["persona"], task)
+                        or (repository, branch) != (task.repository, task.branch)
+                        or not base_matches):
+                    raise GatewayError("forbidden", "publication target exceeds the engineering grant")
             admitted = conn.execute("""INSERT INTO autonomy_engineering_publication_admissions
                 (attempt_id, repository, branch, base_commit, candidate_commit)
                 SELECT %s, %s, %s, %s, %s WHERE clock_timestamp() < %s
