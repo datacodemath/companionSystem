@@ -706,6 +706,22 @@ class PostgresAutonomyService:
                     project_version=version, persona=persona, task=task)
                 if conn.execute("SELECT 1 FROM autonomy_tasks WHERE task_id=%s", (task.task_id,)).fetchone():
                     raise GatewayError("conflict", "this commission task ID has already been used")
+            existing_task = conn.execute(
+                "SELECT t.task_id, r.run_id::text AS run_id, r.state "
+                "FROM autonomy_tasks t LEFT JOIN autonomy_runs r ON r.task_id=t.task_id AND r.project_id=t.project_id "
+                "WHERE t.task_id=%s ORDER BY r.accepted_at DESC LIMIT 1",
+                (task.task_id,),
+            ).fetchone()
+            if existing_task:
+                if approval is not None:
+                    raise GatewayError("conflict", "this commission task ID has already been used")
+                ex_run = existing_task["run_id"] if isinstance(existing_task, dict) else existing_task[1]
+                ex_state = existing_task["state"] if isinstance(existing_task, dict) else existing_task[2]
+                raise GatewayError(
+                    "conflict",
+                    f"task_id {task.task_id!r} already exists (run_id={ex_run}, state={ex_state}); "
+                    "reuse the original request_key for idempotent retry or choose a new task_id",
+                )
             # Persist the resolved route, while keeping idempotency bound to
             # the caller's exact canonical request above.
             task_json = task.model_dump(mode="json")
@@ -861,6 +877,19 @@ class PostgresAutonomyService:
                             raise GatewayError("forbidden","handoff must cite an artifact published by this active parent attempt")
                         verified_data=self._row_dict(verified)
                         approved_handoffs.append((str(verified_data["attempt_id"]),verified_data["turn"],ref))
+            existing_child_task = conn.execute(
+                "SELECT t.task_id, r.run_id::text AS run_id, r.state "
+                "FROM autonomy_tasks t LEFT JOIN autonomy_runs r ON r.task_id=t.task_id AND r.project_id=t.project_id "
+                "WHERE t.task_id=%s ORDER BY r.accepted_at DESC LIMIT 1",
+                (task.task_id,),
+            ).fetchone()
+            if existing_child_task:
+                ex_run = existing_child_task["run_id"] if isinstance(existing_child_task, dict) else existing_child_task[1]
+                ex_state = existing_child_task["state"] if isinstance(existing_child_task, dict) else existing_child_task[2]
+                raise GatewayError(
+                    "conflict",
+                    f"task_id {task.task_id!r} already exists (run_id={ex_run}, state={ex_state}); choose a unique task_id",
+                )
             task_json = task.model_dump(mode="json")
             child_run_id = uuid.uuid4()
             conn.execute("INSERT INTO autonomy_tasks(task_id,project_id,parent_task_id,persona,canonical_input,canonical_input_hash) VALUES(%s,%s,%s,%s,%s,%s)",
