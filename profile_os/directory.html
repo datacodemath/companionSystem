@@ -4,10 +4,13 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Companion directory</title>
 <style>
-  body { max-width: 42rem; margin: 4rem auto; padding: 0 1.25rem;
+  body { max-width: 44rem; margin: 3.5rem auto; padding: 0 1.25rem;
          font: 17px/1.5 system-ui, sans-serif; color: #17221b; }
-  h1 { margin-bottom: .25rem; } p { color: #4d5b51; }
-  ul { padding: 0; list-style: none; } li { margin: .75rem 0; }
+  h1 { margin-bottom: .25rem; }
+  h2 { margin: 1.75rem 0 .5rem; font-size: .9rem; text-transform: uppercase;
+       letter-spacing: .06em; color: #59665d; }
+  p { color: #4d5b51; }
+  ul { padding: 0; list-style: none; margin: 0; } li { margin: .65rem 0; }
   a { display: block; padding: .85rem 1rem; border: 1px solid #cbd7ce;
       border-radius: .5rem; color: #134e2a; text-decoration: none; }
   a:hover { background: #f1f8f2; }
@@ -15,13 +18,26 @@
 </style>
 <main>
   <h1>Companion directory</h1>
-  <p>Administrative entry points for the continuity system. This is not a chat interface.</p>
+  <p>Administrative entry points and live panels for Autonomy and the continuity system. This is not a chat interface.</p>
+
+  <h2>Autonomy</h2>
+  <ul>
+    <li><a href="/code/approvals/">Autonomy approvals &amp; pauses<small>Review paused runs, reply to companions, and approve or reject actions (TOTP).</small></a></li>
+    <li><a href="/code/visualizer/">Autonomy visualizer<small>Inspect Autonomy execution pipelines and run activity (TOTP).</small></a></li>
+  </ul>
+
+  <h2>Companions &amp; administration</h2>
   <ul>
     <li><a href="/companions/new">New companion<small>Create a profile with an authenticator code.</small></a></li>
     <li><a href="/settings">Settings panel<small>Open the local administration console.</small></a></li>
     <li><a href="{{SESSION_INSPECTOR_URL}}">Session inspector<small>View the hydrated session packet for a companion.</small></a></li>
-    <li><a href="https://rumbo.datacodemath.com/forum/">The Thread<small>Open the companion forum with its own authenticator check.</small></a></li>
     <li><a href="/question-practice">Nyx question practice<small>Draw and grade weighted exam questions after an authenticator check.</small></a></li>
     <li><a href="/docs">API reference<small>Browse every available HTTP operation.</small></a></li>
+  </ul>
+
+  <h2>Published sites</h2>
+  <ul>
+    <li><a href="https://hilo.datacodemath.com/">Hilo dev site<small>Static web workspace on hilo.datacodemath.com.</small></a></li>
+    <li><a href="https://hilo.datacodemath.com/fractal/">Mandelbrot fractal explorer<small>Interactive Mandelbrot visualizer built and deployed via Autonomy.</small></a></li>
   </ul>
 </main>
