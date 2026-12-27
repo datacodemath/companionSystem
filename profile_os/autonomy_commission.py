@@ -29,15 +29,40 @@ DEFAULT_PROTECTED_BRANCHES = frozenset({"main", "master"})
 
 
 def normalize_branch_name(branch: object) -> str:
-    """Normalize a git branch reference (strip leading slashes and refs/heads/, lowercase)."""
-    if not isinstance(branch, str):
+    """Normalize a valid git branch name or refs/heads/<branch>; return '' on malformed refs (fail-closed)."""
+    if not isinstance(branch, str) or not branch:
         return ""
-    value = branch.strip()
-    while value.startswith("/"):
-        value = value[1:]
-    if value.lower().startswith("refs/heads/"):
-        value = value[len("refs/heads/"):]
-    return value.strip().lower()
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f for ch in branch):
+        return ""
+    if (
+        branch.startswith("/")
+        or branch.endswith("/")
+        or "//" in branch
+        or ".." in branch
+        or "\\" in branch
+        or "@{" in branch
+        or any(ch in branch for ch in ("~", "^", ":", "?", "*", "["))
+    ):
+        return ""
+    lowered = branch.lower()
+    if lowered.startswith("refs/"):
+        if not lowered.startswith("refs/heads/"):
+            return ""
+        value = lowered[len("refs/heads/"):]
+    else:
+        value = lowered
+    if (
+        not value
+        or value.startswith("/")
+        or value.endswith("/")
+        or "//" in value
+        or value.startswith(".")
+        or value.endswith(".")
+        or value.endswith(".lock")
+        or any(part in {"", ".", ".."} or part.startswith(".") or part.endswith(".lock") for part in value.split("/"))
+    ):
+        return ""
+    return value
 
 
 def is_protected_branch(branch: object, policy: dict | None = None) -> bool:

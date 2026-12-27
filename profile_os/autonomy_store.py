@@ -1568,31 +1568,49 @@ class PostgresAutonomyService:
                     try: content=body.decode("utf-8")
                     except UnicodeDecodeError: content={"encoding":"base64","body":base64.b64encode(body).decode()}
                     evidence.append({"digest":ref_digest,"media_type":artifact["media_type"],"content":content})
-                # Also authorize any retained engineering candidate patches on
-                # the explicitly declared producer run so broker get_result can
-                # read them even when not echoed in output.evidence.
-                patch_rows = conn.execute(
-                    "SELECT digest, body, media_type FROM autonomy_artifacts "
-                    "WHERE project_id=%s AND run_id=%s AND metadata->>'role'='engineering_candidate_patch' "
+                # Also authorize any retained engineering candidate patches bound
+                # to THIS exact authorized producer receipt_hash (never patches
+                # from other/failed attempts). Check byte length before
+                # materializing full body against the 256 KB continuity budget,
+                # and record authorization only in autonomy_turn_result_refs so
+                # artifact digests are never replayed as turn receipt refs on
+                # interactive resume.
+                patch_meta_rows = conn.execute(
+                    "SELECT digest, media_type, octet_length(body) AS body_bytes "
+                    "FROM autonomy_artifacts "
+                    "WHERE project_id=%s AND run_id=%s "
+                    "  AND metadata->>'role'='engineering_candidate_patch' "
+                    "  AND metadata->>'receipt_hash'=%s "
                     "ORDER BY digest",
-                    (value.project_id, producer),
+                    (value.project_id, producer, digest),
                 ).fetchall()
-                for patch_row in patch_rows:
-                    p_digest = patch_row["digest"] if isinstance(patch_row, dict) else patch_row[0]
+                for patch_meta in patch_meta_rows:
+                    p_digest = patch_meta["digest"] if isinstance(patch_meta, dict) else patch_meta[0]
+                    p_media = patch_meta["media_type"] if isinstance(patch_meta, dict) else patch_meta[1]
+                    p_bytes = patch_meta["body_bytes"] if isinstance(patch_meta, dict) else patch_meta[2]
                     if not re.fullmatch(r"[0-9a-f]{64}", p_digest or "") or p_digest in seen_artifact_digests:
+                        continue
+                    if not isinstance(p_bytes, int) or p_bytes < 0 or total_artifact_bytes + p_bytes > 256_000:
+                        continue
+                    body_row = conn.execute(
+                        "SELECT body FROM autonomy_artifacts "
+                        "WHERE project_id=%s AND run_id=%s AND digest=%s "
+                        "  AND metadata->>'role'='engineering_candidate_patch' "
+                        "  AND metadata->>'receipt_hash'=%s",
+                        (value.project_id, producer, p_digest, digest),
+                    ).fetchone()
+                    if not body_row:
+                        continue
+                    p_body = bytes(body_row["body"] if isinstance(body_row, dict) else body_row[0])
+                    if total_artifact_bytes + len(p_body) > 256_000:
                         continue
                     seen_artifact_digests.add(p_digest)
                     conn.execute("INSERT INTO autonomy_turn_result_refs(run_id,turn,producer_run_id,digest,output_hash) VALUES(%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
                         (value.run_id,value.turn,producer,p_digest,result["output_hash"]))
-                    conn.execute("INSERT INTO autonomy_dependencies(consumer_run_id,producer_run_id,result_hash,consumed_turn) VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING",
-                        (value.run_id,producer,p_digest,value.turn))
-                    p_body = bytes(patch_row["body"] if isinstance(patch_row, dict) else patch_row[1])
-                    p_media = patch_row["media_type"] if isinstance(patch_row, dict) else patch_row[2]
-                    if total_artifact_bytes + len(p_body) <= 256_000:
-                        total_artifact_bytes += len(p_body)
-                        try: p_content = p_body.decode("utf-8")
-                        except UnicodeDecodeError: p_content = {"encoding": "base64", "body": base64.b64encode(p_body).decode()}
-                        evidence.append({"digest": p_digest, "media_type": p_media, "content": p_content})
+                    total_artifact_bytes += len(p_body)
+                    try: p_content = p_body.decode("utf-8")
+                    except UnicodeDecodeError: p_content = {"encoding": "base64", "body": base64.b64encode(p_body).decode()}
+                    evidence.append({"digest": p_digest, "media_type": p_media, "content": p_content})
                 if evidence: refs[-1]["artifacts"]=evidence
         checkpoint=None
         with self.connect() as conn:
@@ -2889,6 +2907,25 @@ class PostgresAutonomyService:
                 return {"state": state, "failure": run_failure, "last_partial_task_output": output,
                         "receipt_hash": value["receipt_ref"], "turn": value["turn"],
                         "artifacts": self._artifacts(run_id), "evidence": self._artifact_evidence(run_id)}
+            if state in {"failed", "uncertain"}:
+                failure = run_failure if isinstance(run_failure, dict) or run_failure is None else json.loads(run_failure)
+                if state == "failed" and not failure:
+                    failure = self._default_failed_payload(
+                        run_id,
+                        phase="native_execution",
+                        code="native_failure_unrecorded",
+                        detail="Run is in terminal failed state without a persisted failure payload.",
+                    )
+                return {
+                    "state": state,
+                    "failure": failure,
+                    "last_partial_task_output": output,
+                    "task_output": output,
+                    "receipt_hash": str(run_receipt_hash) if run_receipt_hash else value["receipt_ref"],
+                    "turn": value["turn"],
+                    "artifacts": self._artifacts(run_id),
+                    "evidence": self._artifact_evidence(run_id),
+                }
             return {"task_output":output,"artifacts":self._artifacts(run_id),"evidence":self._artifact_evidence(run_id),"receipt_hash":value["receipt_ref"],"turn":value["turn"]}
         if state in {"failed","blocked","uncertain"}:
             failure=run_failure if isinstance(run_failure,dict) or run_failure is None else json.loads(run_failure)
@@ -3192,8 +3229,11 @@ class PostgresAutonomyService:
                         (root_run_id,),
                     ).fetchone()["deadline_at"].isoformat()
                     dep_rows = conn.execute(
-                        "SELECT producer_run_id, result_hash FROM autonomy_dependencies "
-                        "WHERE consumer_run_id=%s ORDER BY producer_run_id, result_hash",
+                        "SELECT DISTINCT d.producer_run_id, d.result_hash "
+                        "FROM autonomy_dependencies d "
+                        "JOIN autonomy_runs p ON p.run_id=d.producer_run_id "
+                        "WHERE d.consumer_run_id=%s AND p.state='succeeded' AND p.receipt_hash=d.result_hash "
+                        "ORDER BY d.producer_run_id, d.result_hash",
                         (run_id,),
                     ).fetchall()
                     approved_result_refs = [
@@ -3251,8 +3291,11 @@ class PostgresAutonomyService:
                     )
                     RootBudgetGuard.register_root(conn, str(resumed_run_id))
                     prior_deps = conn.execute(
-                        "SELECT producer_run_id, result_hash FROM autonomy_dependencies "
-                        "WHERE consumer_run_id=%s ORDER BY producer_run_id, result_hash",
+                        "SELECT DISTINCT d.producer_run_id, d.result_hash "
+                        "FROM autonomy_dependencies d "
+                        "JOIN autonomy_runs p ON p.run_id=d.producer_run_id "
+                        "WHERE d.consumer_run_id=%s AND p.state='succeeded' AND p.receipt_hash=d.result_hash "
+                        "ORDER BY d.producer_run_id, d.result_hash",
                         (run_id,),
                     ).fetchall()
                     resumed_result_refs = []
@@ -4680,10 +4723,10 @@ class PostgresAutonomyService:
                     run_id, conn=conn, phase="native_execution", code="native_status_failed",
                     detail="Run transitioned to failed without a structured turn failure receipt.",
                 )
-            if state == "failed" and finished_at is None:
-                finished_at = datetime.now(timezone.utc)
-            cur = conn.execute("UPDATE autonomy_runs SET state=%s,started_at=COALESCE(started_at,%s),finished_at=COALESCE(%s,finished_at),dispatch_seq=COALESCE(dispatch_seq,%s),failure=COALESCE(%s,failure) WHERE run_id=%s AND native_run_id=%s",
-                               (state,started_at,finished_at,dispatch_seq,json.dumps(failure) if failure else None,run_id,native_run_id))
+            explicit_finished = finished_at
+            fallback_finished = datetime.now(timezone.utc) if (state == "failed" and finished_at is None) else None
+            cur = conn.execute("UPDATE autonomy_runs SET state=%s,started_at=COALESCE(started_at,%s),finished_at=COALESCE(%s,finished_at,%s),dispatch_seq=COALESCE(dispatch_seq,%s),failure=COALESCE(%s,failure) WHERE run_id=%s AND native_run_id=%s",
+                               (state,started_at,explicit_finished,fallback_finished,dispatch_seq,json.dumps(failure) if failure else None,run_id,native_run_id))
             if getattr(cur,"rowcount",1) != 1:
                 raise GatewayError("conflict","native binding does not match logical run")
 
