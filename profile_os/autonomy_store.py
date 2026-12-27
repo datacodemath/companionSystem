@@ -12,6 +12,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import uuid
@@ -27,7 +28,10 @@ from .autonomy_mcp import GatewayError, TaskInput
 from .autonomy_checkpoint import CommitTurnOutcome, proposal_hash
 from .autonomy_commission import (CODEX_PROVIDER_DESTINATIONS, DELEGATE, ENGINEERING, PUBLISH, V2, may_publish,
                                   PRIVATE_BROKER_URL, Commission, authorize_child,
-                                  authorize_task, reject_unsigned_protected_task, verify_root)
+                                  authorize_task, is_unattended_feature_branch,
+                                  reject_unsigned_protected_task, verify_root)
+
+_LOGGER = logging.getLogger(__name__)
 from .autonomy_interaction import (
     build_decision_payload,
     build_pause_payload,
@@ -661,8 +665,141 @@ class PostgresAutonomyService:
         lock_key = hashlib.sha256(f"{principal}\0{operation}\0{key}".encode()).digest()[:8]
         conn.execute("SELECT pg_advisory_xact_lock(%s)", (int.from_bytes(lock_key, "big", signed=True),))
 
+    @staticmethod
+    def _is_unique_violation(exc: BaseException) -> bool:
+        return getattr(exc, "sqlstate", None) == "23505" or type(exc).__name__ == "UniqueViolation"
+
+    def _raise_duplicate_task_conflict(self, conn: Any, *, task_id: str, project_id: str,
+                                       is_commission: bool = False, for_subtask: bool = False) -> None:
+        if is_commission:
+            raise GatewayError("conflict", "this commission task ID has already been used")
+        existing = conn.execute(
+            "SELECT t.project_id, r.run_id::text AS run_id, r.state "
+            "FROM autonomy_tasks t LEFT JOIN autonomy_runs r ON r.task_id=t.task_id AND r.project_id=t.project_id "
+            "WHERE t.task_id=%s AND t.project_id=%s ORDER BY r.accepted_at DESC LIMIT 1",
+            (task_id, project_id),
+        ).fetchone()
+        if existing:
+            ex_run = existing["run_id"] if isinstance(existing, dict) else existing[1]
+            ex_state = existing["state"] if isinstance(existing, dict) else existing[2]
+            suffix = "choose a unique task_id" if for_subtask else "reuse the original request_key for idempotent retry or choose a new task_id"
+            raise GatewayError(
+                "conflict",
+                f"task_id {task_id!r} already exists (run_id={ex_run}, state={ex_state}); {suffix}",
+            )
+        # Task ID exists in another project (global PK on autonomy_tasks.task_id);
+        # never leak cross-project run_id, state, or project_id.
+        raise GatewayError(
+            "conflict",
+            f"task_id {task_id!r} is already in use; choose a unique task_id",
+        )
+
+    def _insert_task_or_conflict(self, conn: Any, *, task_id: str, project_id: str,
+                                 parent_task_id: str | None, persona: str, task_json: dict[str, Any],
+                                 is_commission: bool = False, for_subtask: bool = False) -> None:
+        existing_any = conn.execute(
+            "SELECT t.project_id, r.run_id::text AS run_id, r.state "
+            "FROM autonomy_tasks t LEFT JOIN autonomy_runs r ON r.task_id=t.task_id AND r.project_id=t.project_id "
+            "WHERE t.task_id=%s ORDER BY r.accepted_at DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        if existing_any:
+            if is_commission:
+                raise GatewayError("conflict", "this commission task ID has already been used")
+            ex_proj = existing_any["project_id"] if isinstance(existing_any, dict) else existing_any[0]
+            if ex_proj == project_id:
+                ex_run = existing_any["run_id"] if isinstance(existing_any, dict) else existing_any[1]
+                ex_state = existing_any["state"] if isinstance(existing_any, dict) else existing_any[2]
+                suffix = "choose a unique task_id" if for_subtask else "reuse the original request_key for idempotent retry or choose a new task_id"
+                raise GatewayError(
+                    "conflict",
+                    f"task_id {task_id!r} already exists (run_id={ex_run}, state={ex_state}); {suffix}",
+                )
+            raise GatewayError("conflict", f"task_id {task_id!r} is already in use; choose a unique task_id")
+        try:
+            cur = conn.execute(
+                "INSERT INTO autonomy_tasks(task_id,project_id,parent_task_id,persona,canonical_input,canonical_input_hash) "
+                "VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT(task_id) DO NOTHING RETURNING task_id",
+                (task_id, project_id, parent_task_id, persona, json.dumps(task_json), canonical_hash(task_json)),
+            )
+            inserted = cur.fetchone() if cur is not None and hasattr(cur, "fetchone") else True
+        except Exception as exc:
+            if self._is_unique_violation(exc):
+                if is_commission:
+                    raise GatewayError("conflict", "this commission task ID has already been used") from exc
+                raise GatewayError("conflict", f"task_id {task_id!r} is already in use; choose a unique task_id") from exc
+            raise
+        if inserted is None:
+            self._raise_duplicate_task_conflict(
+                conn, task_id=task_id, project_id=project_id,
+                is_commission=is_commission, for_subtask=for_subtask,
+            )
+
+    def _default_failed_payload(self, run_id: str, *, conn: Any | None = None,
+                                phase: str = "native_execution",
+                                code: str = "native_status_failed",
+                                detail: str | None = None) -> dict[str, Any]:
+        """Build an honest structured failure payload, enriching from persisted attempt rows when present."""
+        attempt = None
+        query = (
+            "SELECT attempt_id, provider_started, cleanup_state, receipt_hash, failure_code, failure_detail "
+            "FROM autonomy_attempts WHERE run_id=%s ORDER BY turn DESC, attempt_no DESC LIMIT 1"
+        )
+        try:
+            if conn is not None:
+                attempt = conn.execute(query, (run_id,)).fetchone()
+            else:
+                with self.connect() as read_conn:
+                    attempt = read_conn.execute(query, (run_id,)).fetchone()
+        except Exception:
+            attempt = None
+        if attempt:
+            att = self._row_dict(attempt) if isinstance(attempt, dict) else {
+                "attempt_id": attempt[0], "provider_started": attempt[1],
+                "cleanup_state": attempt[2], "receipt_hash": attempt[3],
+                "failure_code": attempt[4], "failure_detail": attempt[5],
+            }
+            att_code = att.get("failure_code")
+            att_detail = att.get("failure_detail")
+            att_receipt = att.get("receipt_hash")
+            att_phase = "provider_execution" if att.get("provider_started") else "prestart"
+            if att_code or att_detail or att_receipt:
+                resolved: dict[str, Any] = {
+                    "phase": att_phase if (att_code or att_detail) else phase,
+                    "code": str(att_code) if att_code else code,
+                    "detail": str(
+                        att_detail
+                        or detail
+                        or f"Run failed with attempt cleanup_state={att.get('cleanup_state') or 'unknown'} without a committed terminal turn."
+                    )[:2000],
+                }
+                if att.get("attempt_id"):
+                    resolved["attempt_id"] = str(att["attempt_id"])
+                if att_receipt:
+                    resolved["receipt_hash"] = str(att_receipt)
+                return resolved
+        return {
+            "phase": phase,
+            "code": code,
+            "detail": (detail or "Run transitioned to failed without a structured turn failure receipt.")[:2000],
+        }
+
     def submit_task(self, principal_id: str, project_id: str, persona: str, task: TaskInput,
-                    request_key: str, expected_version: int | None, *, approval: dict | None = None) -> dict:
+                    request_key: str, expected_version: int | None, *, approval: dict | None = None,
+                    depends_on: list[str] | None = None) -> dict:
+        dep_list = list(depends_on or [])
+        if dep_list:
+            if len(dep_list) > 16 or len(dep_list) != len(set(dep_list)):
+                raise GatewayError("invalid_input", "depends_on must contain up to sixteen unique run UUIDs")
+            for dep in dep_list:
+                try:
+                    if not isinstance(dep, str):
+                        raise ValueError("dep must be str")
+                    uuid.UUID(dep)
+                except ValueError as exc:
+                    raise GatewayError("invalid_input", "depends_on entries must be valid run UUIDs") from exc
+            if approval is not None:
+                raise GatewayError("forbidden", "signed commissions cannot add unsigned submit_task dependencies")
         try:
             self.authorize(principal_id, project_id, "submit", persona)
         except GatewayError as exc:
@@ -675,6 +812,8 @@ class PostgresAutonomyService:
                    "expected_version": expected_version}
         if approval is not None:
             payload["approval"] = approval
+        if dep_list:
+            payload["depends_on"] = dep_list
         digest = canonical_hash(payload)
         with self.connect() as conn:
             fence = read_fence(conn, lock="shared")
@@ -689,8 +828,7 @@ class PostgresAutonomyService:
             task=self._resolve_route(task,route_policy)
             if (getattr(task, "hydration_mode", None) == "workbench"
                     and not getattr(task, "allowed_actions", None)
-                    and os.environ.get("AUTONOMY_ALLOW_UNATTENDED_FEATURE_ENGINEERING") == "1"
-                    and getattr(task, "branch", "") not in {"main", "master"}):
+                    and is_unattended_feature_branch(getattr(task, "branch", None), route_policy)):
                 task = task.__class__.model_validate({**task.model_dump(mode="json"), "allowed_actions": [ENGINEERING, PUBLISH]})
             commission = None
             awaiting_approval_reason = None
@@ -704,30 +842,25 @@ class PostgresAutonomyService:
             else:
                 commission = verify_root(approval, policy=route_policy, project_id=project_id, environment=environment,
                     project_version=version, persona=persona, task=task)
-                if conn.execute("SELECT 1 FROM autonomy_tasks WHERE task_id=%s", (task.task_id,)).fetchone():
-                    raise GatewayError("conflict", "this commission task ID has already been used")
-            existing_task = conn.execute(
-                "SELECT t.task_id, r.run_id::text AS run_id, r.state "
-                "FROM autonomy_tasks t LEFT JOIN autonomy_runs r ON r.task_id=t.task_id AND r.project_id=t.project_id "
-                "WHERE t.task_id=%s ORDER BY r.accepted_at DESC LIMIT 1",
-                (task.task_id,),
-            ).fetchone()
-            if existing_task:
-                if approval is not None:
-                    raise GatewayError("conflict", "this commission task ID has already been used")
-                ex_run = existing_task["run_id"] if isinstance(existing_task, dict) else existing_task[1]
-                ex_state = existing_task["state"] if isinstance(existing_task, dict) else existing_task[2]
-                raise GatewayError(
-                    "conflict",
-                    f"task_id {task.task_id!r} already exists (run_id={ex_run}, state={ex_state}); "
-                    "reuse the original request_key for idempotent retry or choose a new task_id",
-                )
+            resolved_deps: list[tuple[str, str]] = []
+            for dep in dep_list:
+                dep_row = conn.execute("SELECT project_id,state,receipt_hash FROM autonomy_runs WHERE run_id=%s", (dep,)).fetchone()
+                if not dep_row:
+                    raise GatewayError("not_found", "dependency not found")
+                dproj, dstate, receipt = (dep_row["project_id"], dep_row["state"], dep_row["receipt_hash"]) if isinstance(dep_row, dict) else dep_row
+                if dproj != project_id:
+                    raise GatewayError("not_found", "dependency not found")
+                if dstate != "succeeded" or not receipt:
+                    raise GatewayError("dependency_failed", "dependency must be a successful result in this project")
+                resolved_deps.append((dep, str(receipt)))
             # Persist the resolved route, while keeping idempotency bound to
             # the caller's exact canonical request above.
             task_json = task.model_dump(mode="json")
             task_id, run_id = task.task_id, uuid.uuid4()
-            conn.execute("INSERT INTO autonomy_tasks(task_id,project_id,parent_task_id,persona,canonical_input,canonical_input_hash) VALUES(%s,%s,NULL,%s,%s,%s)",
-                         (task_id, project_id, persona, json.dumps(task_json), canonical_hash(task_json)))
+            self._insert_task_or_conflict(
+                conn, task_id=task_id, project_id=project_id, parent_task_id=None,
+                persona=persona, task_json=task_json, is_commission=(approval is not None), for_subtask=False,
+            )
             initial_state = "awaiting_approval" if awaiting_approval_reason else "accepted"
             interaction = (
                 build_pause_payload(
@@ -741,6 +874,13 @@ class PostgresAutonomyService:
             )
             conn.execute("INSERT INTO autonomy_runs(run_id,task_id,project_id,root_run_id,project_version_read,state,origin,human_interaction) VALUES(%s,%s,%s,%s,%s,%s,'root_submit',%s)",
                          (run_id, task_id, project_id, run_id, version, initial_state, json.dumps(interaction) if interaction else None))
+            root_result_refs: list[dict[str, str]] = []
+            for dep, receipt in resolved_deps:
+                conn.execute(
+                    "INSERT INTO autonomy_dependencies(consumer_run_id,producer_run_id,result_hash,consumed_turn) VALUES(%s,%s,%s,0) ON CONFLICT DO NOTHING",
+                    (run_id, dep, receipt),
+                )
+                root_result_refs.append({"run_id": dep, "digest": receipt})
             from .autonomy_budgets import RootBudgetGuard
             RootBudgetGuard.register_root(conn,str(run_id))
             if commission is not None:
@@ -760,7 +900,7 @@ class PostgresAutonomyService:
                 conn.execute("INSERT INTO autonomy_outbox(kind,entity_id,payload) VALUES('root_run',%s,%s)",
                              (str(run_id), json.dumps({"project_id":project_id,"task_id":task_id,"run_id":str(run_id),
                                                       "root_run_id":str(run_id),"parent_run_id":None,"deadline_at":deadline,
-                                                      "depth":0,"turn":0,"result_refs":[]})))
+                                                      "depth":0,"turn":0,"result_refs":root_result_refs})))
         return response
 
     def spawn_subtask(self, principal_id: str, parent_run_id: str, persona: str, task: TaskInput,
@@ -839,8 +979,7 @@ class PostgresAutonomyService:
             task=self._resolve_route(task,route_policy)
             if (getattr(task, "hydration_mode", None) == "workbench"
                     and not getattr(task, "allowed_actions", None)
-                    and os.environ.get("AUTONOMY_ALLOW_UNATTENDED_FEATURE_ENGINEERING") == "1"
-                    and getattr(task, "branch", "") not in {"main", "master"}):
+                    and is_unattended_feature_branch(getattr(task, "branch", None), route_policy)):
                 task = task.__class__.model_validate({**task.model_dump(mode="json"), "allowed_actions": [ENGINEERING, PUBLISH]})
             approval=conn.execute("SELECT commission FROM autonomy_root_budgets WHERE root_run_id=%s",
                                   (root_run_id,)).fetchone()["commission"]
@@ -877,23 +1016,12 @@ class PostgresAutonomyService:
                             raise GatewayError("forbidden","handoff must cite an artifact published by this active parent attempt")
                         verified_data=self._row_dict(verified)
                         approved_handoffs.append((str(verified_data["attempt_id"]),verified_data["turn"],ref))
-            existing_child_task = conn.execute(
-                "SELECT t.task_id, r.run_id::text AS run_id, r.state "
-                "FROM autonomy_tasks t LEFT JOIN autonomy_runs r ON r.task_id=t.task_id AND r.project_id=t.project_id "
-                "WHERE t.task_id=%s ORDER BY r.accepted_at DESC LIMIT 1",
-                (task.task_id,),
-            ).fetchone()
-            if existing_child_task:
-                ex_run = existing_child_task["run_id"] if isinstance(existing_child_task, dict) else existing_child_task[1]
-                ex_state = existing_child_task["state"] if isinstance(existing_child_task, dict) else existing_child_task[2]
-                raise GatewayError(
-                    "conflict",
-                    f"task_id {task.task_id!r} already exists (run_id={ex_run}, state={ex_state}); choose a unique task_id",
-                )
             task_json = task.model_dump(mode="json")
             child_run_id = uuid.uuid4()
-            conn.execute("INSERT INTO autonomy_tasks(task_id,project_id,parent_task_id,persona,canonical_input,canonical_input_hash) VALUES(%s,%s,%s,%s,%s,%s)",
-                         (task.task_id, project_id, parent_task_id, persona, json.dumps(task_json), canonical_hash(task_json)))
+            self._insert_task_or_conflict(
+                conn, task_id=task.task_id, project_id=project_id, parent_task_id=parent_task_id,
+                persona=persona, task_json=task_json, is_commission=False, for_subtask=True,
+            )
             conn.execute("INSERT INTO autonomy_runs(run_id,task_id,project_id,root_run_id,parent_run_id,project_version_read,state,origin,caller_run_id,turn_capability_id,spawn_turn) VALUES(%s,%s,%s,%s,%s,%s,'accepted','agent_spawn',%s,%s,%s)",
                          (child_run_id, task.task_id, project_id, root_run_id, parent_run_id, version, parent_run_id, capability.get("capability_id"),capability.get("turn_id")))
             for attempt_id,handoff_turn,ref in approved_handoffs:
@@ -1423,12 +1551,14 @@ class PostgresAutonomyService:
                     (value.run_id,producer,digest,value.turn))
                 refs.append({"run_id":producer,"digest":digest,"task_id":result["task_id"],"persona":result["persona"],"output":typed_data})
                 evidence=[]
+                seen_artifact_digests: set[str] = set()
                 for entry in typed_data.get("evidence",[]):
                     ref_digest=entry.get("reference")
-                    if not re.fullmatch(r"[0-9a-f]{64}",ref_digest or ""): continue
+                    if not re.fullmatch(r"[0-9a-f]{64}",ref_digest or "") or ref_digest in seen_artifact_digests: continue
                     artifact=conn.execute("SELECT body,media_type FROM autonomy_artifacts WHERE project_id=%s AND run_id=%s AND digest=%s",
                         (value.project_id,producer,ref_digest)).fetchone()
                     if not artifact: continue
+                    seen_artifact_digests.add(ref_digest)
                     conn.execute("INSERT INTO autonomy_turn_result_refs(run_id,turn,producer_run_id,digest,output_hash) VALUES(%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
                         (value.run_id,value.turn,producer,ref_digest,result["output_hash"]))
                     conn.execute("INSERT INTO autonomy_dependencies(consumer_run_id,producer_run_id,result_hash,consumed_turn) VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING",
@@ -1438,6 +1568,31 @@ class PostgresAutonomyService:
                     try: content=body.decode("utf-8")
                     except UnicodeDecodeError: content={"encoding":"base64","body":base64.b64encode(body).decode()}
                     evidence.append({"digest":ref_digest,"media_type":artifact["media_type"],"content":content})
+                # Also authorize any retained engineering candidate patches on
+                # the explicitly declared producer run so broker get_result can
+                # read them even when not echoed in output.evidence.
+                patch_rows = conn.execute(
+                    "SELECT digest, body, media_type FROM autonomy_artifacts "
+                    "WHERE project_id=%s AND run_id=%s AND metadata->>'role'='engineering_candidate_patch' "
+                    "ORDER BY digest",
+                    (value.project_id, producer),
+                ).fetchall()
+                for patch_row in patch_rows:
+                    p_digest = patch_row["digest"] if isinstance(patch_row, dict) else patch_row[0]
+                    if not re.fullmatch(r"[0-9a-f]{64}", p_digest or "") or p_digest in seen_artifact_digests:
+                        continue
+                    seen_artifact_digests.add(p_digest)
+                    conn.execute("INSERT INTO autonomy_turn_result_refs(run_id,turn,producer_run_id,digest,output_hash) VALUES(%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
+                        (value.run_id,value.turn,producer,p_digest,result["output_hash"]))
+                    conn.execute("INSERT INTO autonomy_dependencies(consumer_run_id,producer_run_id,result_hash,consumed_turn) VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING",
+                        (value.run_id,producer,p_digest,value.turn))
+                    p_body = bytes(patch_row["body"] if isinstance(patch_row, dict) else patch_row[1])
+                    p_media = patch_row["media_type"] if isinstance(patch_row, dict) else patch_row[2]
+                    if total_artifact_bytes + len(p_body) <= 256_000:
+                        total_artifact_bytes += len(p_body)
+                        try: p_content = p_body.decode("utf-8")
+                        except UnicodeDecodeError: p_content = {"encoding": "base64", "body": base64.b64encode(p_body).decode()}
+                        evidence.append({"digest": p_digest, "media_type": p_media, "content": p_content})
                 if evidence: refs[-1]["artifacts"]=evidence
         checkpoint=None
         with self.connect() as conn:
@@ -1592,9 +1747,8 @@ class PostgresAutonomyService:
                         commission, profile_id, self.canonical_task_model.model_validate(original))
                     for child in eligible:
                         packet["commission"]["child_routes"][child]["publication"] = commission.roles[child].publication
-            elif ((os.environ.get("AUTONOMY_ALLOW_UNATTENDED_FEATURE_ENGINEERING") == "1"
-                   and ENGINEERING in original.get("allowed_actions", [])
-                   and task.branch not in {"main", "master"})
+            elif ((is_unattended_feature_branch(task.branch, policy)
+                   and ENGINEERING in original.get("allowed_actions", []))
                   or (privileged_approved and ENGINEERING in original.get("allowed_actions", []))):
                 packet["commission"] = {
                     "root_task_id": original["task_id"],
@@ -1625,8 +1779,7 @@ class PostgresAutonomyService:
                 or (
                     commission is None
                     and (
-                        (os.environ.get("AUTONOMY_ALLOW_UNATTENDED_FEATURE_ENGINEERING") == "1"
-                         and original.get("branch") not in {"main", "master"})
+                        is_unattended_feature_branch(original.get("branch"), policy)
                         or privileged_approved
                     )
                     and ENGINEERING in original.get("allowed_actions", [])
@@ -1953,6 +2106,18 @@ class PostgresAutonomyService:
                     and output.status.value in {"blocked","failed"}
                     and not output.evidence and not (output.subtasks or []))
                 if not (started_clean or prestart_blocked):
+                    _LOGGER.warning(
+                        "commit_turn_rejected_unverified_attempt run_id=%s turn=%s attempt_id=%s "
+                        "provider_started=%s cleanup_state=%s cleanup_verified=%s admission_state=%s receipt_matched=%s",
+                        value.run_id,
+                        value.turn,
+                        str(attempt["attempt_id"]) if attempt else None,
+                        attempt["provider_started"] if attempt else None,
+                        attempt["cleanup_state"] if attempt else None,
+                        attempt["cleanup_verified"] if attempt else None,
+                        attempt["admission_state"] if attempt else None,
+                        (attempt["receipt_hash"] == receipt_ref) if attempt else False,
+                    )
                     raise GatewayError("indeterminate","turn commit requires this attempt's verified terminal receipt and process cleanup")
             # A broker checkpoint is only a staged proposal.  Resolve it while
             # holding the same transaction used for the turn receipt/output;
@@ -2447,11 +2612,16 @@ class PostgresAutonomyService:
                 and attempt["admission_state"] in {None,"admitted"}
                 for attempt in attempts)
             state="failed" if prestart else "uncertain"
+            if not isinstance(failure, dict) or not failure:
+                failure = self._default_failed_payload(
+                    run_id, conn=conn, phase="native_execution", code="native_workflow_failed",
+                    detail="The native workflow failed before a verified logical result was stored.",
+                )
             if state=="uncertain":
                 failure={**failure,"code":"native_failure_cleanup_unknown",
                     "detail":"The native workflow failed while provider start/cleanup disposition was not proven; no retry is permitted."}
             cur=conn.execute("""UPDATE autonomy_runs
-                SET state=%s,admission_closed=true,finished_at=COALESCE(%s,finished_at),failure=%s
+                SET state=%s,admission_closed=true,finished_at=COALESCE(%s,finished_at,now()),failure=%s
                 WHERE run_id=%s AND native_run_id=%s
                   AND state IN ('accepted','queued','running','waiting','uncertain')""",
                 (state,finished_at,json.dumps(failure),run_id,native_run_id))
@@ -2551,6 +2721,13 @@ class PostgresAutonomyService:
         heartbeat = selected_worker.get("last_heartbeat_at")
         health = selected_worker.get("health", "unknown")
         result = dict(value)
+        if result.get("state") == "failed" and not result.get("failure"):
+            result["failure"] = self._default_failed_payload(
+                str(value["run_id"]),
+                phase="native_execution",
+                code="native_failure_unrecorded",
+                detail="Run is in terminal failed state without a persisted failure payload.",
+            )
         result.update({
             "domain_state": value.get("state"),
             "engine_state": engine_state,
@@ -2715,6 +2892,13 @@ class PostgresAutonomyService:
             return {"task_output":output,"artifacts":self._artifacts(run_id),"evidence":self._artifact_evidence(run_id),"receipt_hash":value["receipt_ref"],"turn":value["turn"]}
         if state in {"failed","blocked","uncertain"}:
             failure=run_failure if isinstance(run_failure,dict) or run_failure is None else json.loads(run_failure)
+            if state == "failed" and not failure:
+                failure = self._default_failed_payload(
+                    run_id,
+                    phase="native_execution",
+                    code="native_failure_unrecorded",
+                    detail="Run is in terminal failed state without a persisted failure payload.",
+                )
             receipt_hash=str(run_receipt_hash) if run_receipt_hash else None
             if (receipt_hash is None and isinstance(failure,dict)
                     and isinstance(failure.get("attempt_id"),str)
@@ -3007,12 +3191,22 @@ class PostgresAutonomyService:
                         "WHERE root_run_id=%s RETURNING deadline_at",
                         (root_run_id,),
                     ).fetchone()["deadline_at"].isoformat()
+                    dep_rows = conn.execute(
+                        "SELECT producer_run_id, result_hash FROM autonomy_dependencies "
+                        "WHERE consumer_run_id=%s ORDER BY producer_run_id, result_hash",
+                        (run_id,),
+                    ).fetchall()
+                    approved_result_refs = [
+                        {"run_id": str(r["producer_run_id"] if isinstance(r, dict) else r[0]),
+                         "digest": str(r["result_hash"] if isinstance(r, dict) else r[1])}
+                        for r in dep_rows
+                    ]
                     conn.execute(
                         "INSERT INTO autonomy_outbox(kind,entity_id,payload) VALUES('root_run',%s,%s)",
                         (str(run_id), json.dumps({
                             "project_id": project_id, "task_id": task_id, "run_id": str(run_id),
                             "root_run_id": root_run_id, "parent_run_id": None,
-                            "deadline_at": deadline, "depth": 0, "turn": 0, "result_refs": [],
+                            "deadline_at": deadline, "depth": 0, "turn": 0, "result_refs": approved_result_refs,
                         })),
                     )
                     response = {
@@ -3056,6 +3250,21 @@ class PostgresAutonomyService:
                         (resumed_run_id, resumed_task_id, project_id, resumed_run_id, version_read, json.dumps(resumed_interaction)),
                     )
                     RootBudgetGuard.register_root(conn, str(resumed_run_id))
+                    prior_deps = conn.execute(
+                        "SELECT producer_run_id, result_hash FROM autonomy_dependencies "
+                        "WHERE consumer_run_id=%s ORDER BY producer_run_id, result_hash",
+                        (run_id,),
+                    ).fetchall()
+                    resumed_result_refs = []
+                    for dep_row in prior_deps:
+                        p_id = str(dep_row["producer_run_id"] if isinstance(dep_row, dict) else dep_row[0])
+                        p_hash = str(dep_row["result_hash"] if isinstance(dep_row, dict) else dep_row[1])
+                        conn.execute(
+                            "INSERT INTO autonomy_dependencies(consumer_run_id,producer_run_id,result_hash,consumed_turn) "
+                            "VALUES(%s,%s,%s,0) ON CONFLICT DO NOTHING",
+                            (resumed_run_id, p_id, p_hash),
+                        )
+                        resumed_result_refs.append({"run_id": p_id, "digest": p_hash})
                     deadline = conn.execute(
                         "SELECT deadline_at FROM autonomy_root_budgets WHERE root_run_id=%s",
                         (str(resumed_run_id),),
@@ -3065,7 +3274,7 @@ class PostgresAutonomyService:
                         (str(resumed_run_id), json.dumps({
                             "project_id": project_id, "task_id": resumed_task_id, "run_id": str(resumed_run_id),
                             "root_run_id": str(resumed_run_id), "parent_run_id": None,
-                            "deadline_at": deadline, "depth": 0, "turn": 0, "result_refs": [],
+                            "deadline_at": deadline, "depth": 0, "turn": 0, "result_refs": resumed_result_refs,
                         })),
                     )
                     updated_interaction["status"] = "resumed"
@@ -3641,10 +3850,10 @@ class PostgresAutonomyService:
             )
             base_matches = (task.base_commit is None or base_commit == task.base_commit)
             if budget["commission"] is None:
-                unattended_feature_ok = (
-                    os.environ.get("AUTONOMY_ALLOW_UNATTENDED_FEATURE_ENGINEERING") == "1"
-                    and branch not in {"main", "master"}
-                )
+                row_policy = row["route_policy"]
+                if isinstance(row_policy, str):
+                    row_policy = json.loads(row_policy)
+                unattended_feature_ok = is_unattended_feature_branch(branch, row_policy)
                 if (not (unattended_feature_ok or privileged_ok)
                         or ENGINEERING not in task.allowed_actions
                         or (repository, branch) != (task.repository, task.branch)
@@ -4458,12 +4667,6 @@ class PostgresAutonomyService:
             # timestamp. Use the server observation time rather than leaving
             # an active run indistinguishable from one that never started.
             started_at=datetime.now(timezone.utc)
-        if state == "failed" and failure is None:
-            failure = {
-                "phase": "native_execution",
-                "code": "native_status_failed",
-                "detail": "Run transitioned to failed without a structured turn failure receipt.",
-            }
         from .autonomy_budgets import RootBudgetGuard
         with self.connect() as conn:
             _root,budget,run=RootBudgetGuard.lock_root(conn,run_id)
@@ -4472,7 +4675,14 @@ class PostgresAutonomyService:
                 # Hatchet can report a late success after cancellation closed
                 # logical admission. Only cleanup reconciliation may finalize it.
                 return
-            cur = conn.execute("UPDATE autonomy_runs SET state=%s,started_at=COALESCE(started_at,%s),finished_at=%s,dispatch_seq=COALESCE(dispatch_seq,%s),failure=COALESCE(%s,failure) WHERE run_id=%s AND native_run_id=%s",
+            if state == "failed" and (not isinstance(failure, dict) or not failure):
+                failure = self._default_failed_payload(
+                    run_id, conn=conn, phase="native_execution", code="native_status_failed",
+                    detail="Run transitioned to failed without a structured turn failure receipt.",
+                )
+            if state == "failed" and finished_at is None:
+                finished_at = datetime.now(timezone.utc)
+            cur = conn.execute("UPDATE autonomy_runs SET state=%s,started_at=COALESCE(started_at,%s),finished_at=COALESCE(%s,finished_at),dispatch_seq=COALESCE(dispatch_seq,%s),failure=COALESCE(%s,failure) WHERE run_id=%s AND native_run_id=%s",
                                (state,started_at,finished_at,dispatch_seq,json.dumps(failure) if failure else None,run_id,native_run_id))
             if getattr(cur,"rowcount",1) != 1:
                 raise GatewayError("conflict","native binding does not match logical run")
@@ -4602,7 +4812,7 @@ class PostgresAutonomyService:
             failure = None
             if terminal in {"failed", "blocked"}:
                 failure = {"phase": "domain_outcome", "code": "task_reported_" + terminal,
-                           "detail": (task_output.get("blocker") or task_output["summary"])[:2000],
+                           "detail": (task_output.get("blocker") or task_output.get("summary") or f"Task reported {terminal}")[:2000],
                            "receipt_hash": receipt_hash}
             conn.execute("UPDATE autonomy_runs SET state=%s,finished_at=now(),receipt_hash=%s,failure=%s WHERE run_id=%s",
                          (terminal_state,receipt_hash,json.dumps(failure) if failure else None,run_id))

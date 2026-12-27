@@ -25,6 +25,43 @@ LUNA = "gpt-6-luna"
 CODEX_COMMISSION_MODELS = frozenset({"gpt-6-sol", LUNA})
 CODEX_PROVIDER_DESTINATIONS = ("chatgpt.com:443", "api.openai.com:443", "auth.openai.com:443")
 PRIVATE_BROKER_URL = "https://127.0.0.1:30889/broker/mcp"
+DEFAULT_PROTECTED_BRANCHES = frozenset({"main", "master"})
+
+
+def normalize_branch_name(branch: object) -> str:
+    """Normalize a git branch reference (strip leading slashes and refs/heads/, lowercase)."""
+    if not isinstance(branch, str):
+        return ""
+    value = branch.strip()
+    while value.startswith("/"):
+        value = value[1:]
+    if value.lower().startswith("refs/heads/"):
+        value = value[len("refs/heads/"):]
+    return value.strip().lower()
+
+
+def is_protected_branch(branch: object, policy: dict | None = None) -> bool:
+    """Fail-closed check against default (main/master) and policy-configured protected branches."""
+    normalized = normalize_branch_name(branch)
+    if not normalized:
+        return True
+    protected = set(DEFAULT_PROTECTED_BRANCHES)
+    if isinstance(policy, dict):
+        extra = policy.get("protected_branches")
+        if isinstance(extra, (list, tuple, set, frozenset)):
+            for item in extra:
+                norm_item = normalize_branch_name(item)
+                if norm_item:
+                    protected.add(norm_item)
+    return normalized in protected
+
+
+def is_unattended_feature_branch(branch: object, policy: dict | None = None) -> bool:
+    """Return True only when unattended feature engineering is enabled for a non-protected branch."""
+    return (
+        os.environ.get("AUTONOMY_ALLOW_UNATTENDED_FEATURE_ENGINEERING") == "1"
+        and not is_protected_branch(branch, policy)
+    )
 
 
 class StrictModel(BaseModel):
@@ -84,8 +121,7 @@ def signing_bytes(commission: Commission) -> bytes:
 
 
 def reject_unsigned_protected_task(actions, policy, *, branch=None):
-    if (os.environ.get("AUTONOMY_ALLOW_UNATTENDED_FEATURE_ENGINEERING") == "1"
-            and isinstance(branch, str) and branch and branch not in {"main", "master"}):
+    if is_unattended_feature_branch(branch, policy):
         return
     if "commission_owner_public_key" in policy or {ENGINEERING, PUBLISH}.intersection(actions):
         raise GatewayError("forbidden", "an owner-signed commission is required")

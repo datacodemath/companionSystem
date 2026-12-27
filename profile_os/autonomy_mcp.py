@@ -76,6 +76,7 @@ AUTONOMY_TOOLS = [
                           "approval": {"type": "object", "properties": {
                               "commission": {"type": "object"}, "signature": ID},
                               "required": ["commission", "signature"], "additionalProperties": False},
+                          "depends_on": {"type": "array", "maxItems": 16, "items": UUID_STR, "uniqueItems": True},
                           "request_key": KEY, "expected_version": {"type": "integer", "minimum": 1}},
           ["project_id", "persona", "task", "request_key"], "Durably admit an authorized root task and return immediately."),
     _tool("spawn_subtask", {"parent_run_id": ID, "persona": ID, "task": TASK_SCHEMA,
@@ -170,7 +171,7 @@ class AutonomyService(Protocol):
                   persona: str | None = None) -> None: ...
     def submit_task(self, principal_id: str, project_id: str, persona: str,
                     task: TaskInput, request_key: str, expected_version: int | None,
-                    *, approval: dict | None = None) -> dict: ...
+                    *, approval: dict | None = None, depends_on: list[str] | None = None) -> dict: ...
     def spawn_subtask(self, principal_id: str, parent_run_id: str, persona: str,
                       task: TaskInput, depends_on: list[str], request_key: str,
                       turn_capability: str | None, caller_session_id: str | None) -> dict: ...
@@ -251,9 +252,14 @@ class AutonomyMCPGateway:
                     principal_id, args["project_id"], getattr(args["task"], "objective", "")
                 )
                 self.service.authorize(principal_id, args["project_id"], "submit", args["persona"])
+            extra_submit_kwargs: dict[str, Any] = {}
+            if "approval" in args:
+                extra_submit_kwargs["approval"] = args["approval"]
+            if "depends_on" in args and "depends_on" in inspect.signature(self.service.submit_task).parameters:
+                extra_submit_kwargs["depends_on"] = args["depends_on"]
             return self.service.submit_task(principal_id, args["project_id"], args["persona"],
                                             args["task"], args["request_key"], args.get("expected_version"),
-                                            **({"approval": args["approval"]} if "approval" in args else {}))
+                                            **extra_submit_kwargs)
         if name == "spawn_subtask":
             if not args["task"].parent_id:
                 raise GatewayError("invalid_input", "child TaskInput.parent_id is required")
