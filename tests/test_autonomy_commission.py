@@ -194,3 +194,22 @@ def test_broker_cannot_write_global_checkpoints_and_pins_checkpoint_reads():
     with pytest.raises(GatewayError, match="outside this commission"):
         gateway.call("worker", "get_project", {"project_id": "garden", "version": 4}, *caller)
     assert gateway.call("worker", "get_project", {"project_id": "garden"}, *caller)["version"] == 3
+
+
+def test_legacy_project_routes_only_restrict_explicitly_strict_projects():
+    from profile_os.autonomy_store import PostgresAutonomyService
+
+    root, policy, data, owner = example()
+    policy["allowed_routes"] = policy["allowed_routes"][:1]
+    child = child_of(root)
+    approval = signed(data, owner)
+    for overrides in ({}, {"strict_routes": False}, {"allowed_routes": None}):
+        current = {**policy, **overrides}
+        assert PostgresAutonomyService._resolve_route(child, current) == child
+        verify(root, current, approval)
+
+    policy["strict_routes"] = True
+    with pytest.raises(GatewayError, match="not approved"):
+        PostgresAutonomyService._resolve_route(child, policy)
+    with pytest.raises(GatewayError, match="absent from project policy"):
+        verify(root, policy, approval)

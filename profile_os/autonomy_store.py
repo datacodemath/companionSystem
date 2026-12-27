@@ -33,6 +33,7 @@ from .autonomy_commission import (CODEX_PROVIDER_DESTINATIONS, DELEGATE, ENGINEE
 
 _LOGGER = logging.getLogger(__name__)
 from .autonomy_interaction import (
+    project_allows_route,
     build_decision_payload,
     build_pause_payload,
     default_grant_operations,
@@ -533,7 +534,9 @@ class PostgresAutonomyService:
         for persona in personas:
             if not project_service.is_member(project_id,persona):
                 raise GatewayError("forbidden","approved persona is not a project member")
-        if not route_policy.get("default_model") or not route_policy.get("default_reasoning_effort") or not route_policy.get("allowed_routes"):
+        defaults = {"model": route_policy.get("default_model"),
+                    "reasoning_effort": route_policy.get("default_reasoning_effort")}
+        if not all(defaults.values()) or not project_allows_route(route_policy, defaults):
             raise GatewayError("invalid_input","approved model/effort route policy is required")
         with self.connect() as conn:
             row=conn.execute("SELECT objective,environment,route_policy FROM autonomy_projects WHERE project_id=%s",(project_id,)).fetchone()
@@ -642,8 +645,8 @@ class PostgresAutonomyService:
     def _resolve_route(task: Any, policy: dict[str,Any]) -> Any:
         model=task.model or policy.get("default_model")
         effort=task.reasoning_effort or policy.get("default_reasoning_effort")
-        allowed=policy.get("allowed_routes",[])
-        if not model or not effort or {"model":model,"reasoning_effort":effort} not in allowed:
+        route = {"model": model, "reasoning_effort": effort}
+        if not model or not effort or not project_allows_route(policy, route):
             raise GatewayError("forbidden","requested model/effort route is not approved for this project")
         return task.__class__.model_validate({**task.model_dump(mode="json"),"model":model,"reasoning_effort":effort})
 
@@ -3974,7 +3977,7 @@ class PostgresAutonomyService:
             observed={"model":model,"reasoning_effort":reasoning_effort}
             runtime_routes=proof.get("runtime_routes") if isinstance(proof,dict) else None
             if (observed!={"model":task.get("model"),"reasoning_effort":task.get("reasoning_effort")}
-                or observed not in policy.get("allowed_routes",[]) or not isinstance(runtime_routes,list)
+                or not project_allows_route(policy, observed) or not isinstance(runtime_routes,list)
                 or observed not in runtime_routes):
                 raise GatewayError("forbidden","effective provider route is not the approved task route")
             conn.execute("UPDATE autonomy_attempts SET provider_session_id=%s,effective_route=%s,effective_route_verified=true,hydration_proof=COALESCE(hydration_proof,'{}'::jsonb) || jsonb_build_object('provider_route',%s::jsonb) WHERE attempt_id=%s AND provider_started=true",

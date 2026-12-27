@@ -26,6 +26,13 @@ _DEFAULT_OPERATIONS = [
 DEFAULT_COMPANIONS_TOTP_UNLOCK_URL = "http://127.0.0.1:8000/code/unlock"
 
 
+def project_allows_route(policy: dict, route: dict) -> bool:
+    """Legacy route lists are advisory unless the project explicitly opts in."""
+    strict = policy.get("strict_routes", False)
+    routes = policy.get("allowed_routes")
+    return strict is False or (strict is True and isinstance(routes, list) and route in routes)
+
+
 def default_project_route_policy() -> dict[str, Any]:
     """Sensible default route policy for auto-provisioned owner projects."""
     return {
@@ -33,18 +40,6 @@ def default_project_route_policy() -> dict[str, Any]:
         "default_reasoning_effort": "low",
         "strict_routes": False,
         "open_companions": True,
-        "allowed_routes": [
-            {"model": "gpt-6-luna", "reasoning_effort": "low"},
-            {"model": "gpt-6-luna", "reasoning_effort": "medium"},
-            {"model": "gpt-6-luna", "reasoning_effort": "high"},
-            {"model": "gpt-6-luna", "reasoning_effort": "max"},
-            {"model": "gpt-6.2-sol", "reasoning_effort": "low"},
-            {"model": "gpt-6.2-sol", "reasoning_effort": "medium"},
-            {"model": "gpt-6.2-sol", "reasoning_effort": "high"},
-            {"model": "gemini-4-neon-low", "reasoning_effort": "low"},
-            {"model": "gemini-4-neon-medium", "reasoning_effort": "medium"},
-            {"model": "gemini-4-neon-high", "reasoning_effort": "high"},
-        ],
         "profile_modes": {
             "hilo": "workbench",
             "limo": "workbench",

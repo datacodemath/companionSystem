@@ -13,6 +13,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
+from .autonomy_interaction import project_allows_route
 from .autonomy_mcp import GatewayError
 
 
@@ -158,7 +159,7 @@ def authorize_task(commission, policy, persona, task):
     route = {"model": task.model, "reasoning_effort": task.reasoning_effort}
     if (role is None or role.model not in CODEX_COMMISSION_MODELS
             or route != {"model": role.model, "reasoning_effort": role.reasoning_effort}
-            or route not in policy.get("allowed_routes", [])
+            or not project_allows_route(policy, route)
             or policy.get("profile_modes", {}).get(persona) != "workbench"
             or task.hydration_mode != "workbench"):
         raise GatewayError("forbidden", "task route or role exceeds the commission")
@@ -210,8 +211,8 @@ def verify_root(approval, *, policy, project_id, environment, project_version, p
         # trusted worker. This commission template covers the pinned repo only.
         if (role_id == "trace" or role.model not in CODEX_COMMISSION_MODELS
                 or policy.get("profile_modes", {}).get(role_id) != "workbench"
-                or {"model": role.model, "reasoning_effort": role.reasoning_effort}
-                not in policy.get("allowed_routes", [])):
+                or not project_allows_route(policy, {
+                    "model": role.model, "reasoning_effort": role.reasoning_effort})):
             raise GatewayError("forbidden", "commission cannot grant a role or route absent from project policy")
         if (not set(role.delegates_to).issubset(commission.roles)
                 or (role.engineering and (role.model != LUNA or role.delegates_to))):
