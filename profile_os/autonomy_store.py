@@ -643,8 +643,9 @@ class PostgresAutonomyService:
 
     @staticmethod
     def _resolve_route(task: Any, policy: dict[str,Any]) -> Any:
+        from .autonomy_model_registry import normalize_effort
         model=task.model or policy.get("default_model")
-        effort=task.reasoning_effort or policy.get("default_reasoning_effort")
+        effort=normalize_effort(task.reasoning_effort or policy.get("default_reasoning_effort"))
         route = {"model": model, "reasoning_effort": effort}
         if not model or not effort or not project_allows_route(policy, route):
             raise GatewayError("forbidden","requested model/effort route is not approved for this project")

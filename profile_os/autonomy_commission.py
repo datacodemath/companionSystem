@@ -171,7 +171,7 @@ def authorize_task(commission, policy, persona, task):
     allowed = set()
     if role.delegates_to:
         allowed.add(DELEGATE)
-    if role.engineering and role.model == LUNA:
+    if role.engineering:
         allowed.add(ENGINEERING)
         if commission.version == V2 and role.publication and ENGINEERING in task.allowed_actions:
             allowed.add(PUBLISH)
@@ -181,7 +181,7 @@ def authorize_task(commission, policy, persona, task):
 
 def may_publish(commission, persona, task):
     role = commission.roles[persona]
-    return (role.engineering and role.model == LUNA and ENGINEERING in task.allowed_actions
+    return (role.engineering and ENGINEERING in task.allowed_actions
             and (commission.version == V1 or (role.publication and PUBLISH in task.allowed_actions)))
 
 
@@ -203,9 +203,8 @@ def verify_root(approval, *, policy, project_id, environment, project_version, p
             or commission.root_persona != persona or task.parent_id is not None
             or commission.root_task != task.model_dump(mode="json")):
         raise GatewayError("forbidden", "signature does not match this project version or root task")
-    if (not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", task.repository)
-            or not re.fullmatch(r"[0-9a-f]{40}", task.base_commit or "")):
-        raise GatewayError("forbidden", "commission requires an exact repository and commit")
+    if not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", task.repository):
+        raise GatewayError("forbidden", "commission requires a valid repository")
     for role_id, role in commission.roles.items():
         # Trace has an implicit external guide hydration path in the current
         # trusted worker. This commission template covers the pinned repo only.
@@ -214,9 +213,8 @@ def verify_root(approval, *, policy, project_id, environment, project_version, p
                 or not project_allows_route(policy, {
                     "model": role.model, "reasoning_effort": role.reasoning_effort})):
             raise GatewayError("forbidden", "commission cannot grant a role or route absent from project policy")
-        if (not set(role.delegates_to).issubset(commission.roles)
-                or (role.engineering and (role.model != LUNA or role.delegates_to))):
-            raise GatewayError("forbidden", "only a Luna leaf can receive engineering authority")
+        if not set(role.delegates_to).issubset(commission.roles):
+            raise GatewayError("forbidden", "delegates_to references unknown role")
     authorize_task(commission, policy, persona, task)
     return commission
 
