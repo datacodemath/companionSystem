@@ -2639,7 +2639,7 @@ class PostgresAutonomyService:
                 failure={**failure,"code":"native_failure_cleanup_unknown",
                     "detail":"The native workflow failed while provider start/cleanup disposition was not proven; no retry is permitted."}
             cur=conn.execute("""UPDATE autonomy_runs
-                SET state=%s,admission_closed=true,finished_at=COALESCE(%s,finished_at,now()),failure=%s
+                SET state=%s,admission_closed=true,finished_at=COALESCE(finished_at,%s,now()),failure=%s
                 WHERE run_id=%s AND native_run_id=%s
                   AND state IN ('accepted','queued','running','waiting','uncertain')""",
                 (state,finished_at,json.dumps(failure),run_id,native_run_id))
@@ -4725,7 +4725,7 @@ class PostgresAutonomyService:
                 )
             explicit_finished = finished_at
             fallback_finished = datetime.now(timezone.utc) if (state == "failed" and finished_at is None) else None
-            cur = conn.execute("UPDATE autonomy_runs SET state=%s,started_at=COALESCE(started_at,%s),finished_at=COALESCE(%s,finished_at,%s),dispatch_seq=COALESCE(dispatch_seq,%s),failure=COALESCE(%s,failure) WHERE run_id=%s AND native_run_id=%s",
+            cur = conn.execute("UPDATE autonomy_runs SET state=%s,started_at=COALESCE(started_at,%s),finished_at=COALESCE(finished_at,%s,%s),dispatch_seq=COALESCE(dispatch_seq,%s),failure=COALESCE(%s,failure) WHERE run_id=%s AND native_run_id=%s",
                                (state,started_at,explicit_finished,fallback_finished,dispatch_seq,json.dumps(failure) if failure else None,run_id,native_run_id))
             if getattr(cur,"rowcount",1) != 1:
                 raise GatewayError("conflict","native binding does not match logical run")

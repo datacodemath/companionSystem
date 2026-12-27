@@ -54,6 +54,7 @@ def normalize_branch_name(branch: object) -> str:
     if (
         not value
         or value.startswith("/")
+        or value.startswith("-")
         or value.endswith("/")
         or "//" in value
         or value.startswith(".")

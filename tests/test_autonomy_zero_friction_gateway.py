@@ -563,8 +563,8 @@ class TestAutonomyInteractionHelpers(unittest.TestCase):
         update_entry = next(((sql, params) for sql, params in captured if "UPDATE autonomy_runs SET state=" in sql), None)
         self.assertIsNotNone(update_entry)
         sql, params = update_entry
-        # SQL MUST check existing finished_at BEFORE fallback observation time
-        self.assertIn("finished_at=COALESCE(%s,finished_at,%s)", sql)
+        # SQL MUST check existing finished_at FIRST (before explicit or fallback observation time)
+        self.assertIn("finished_at=COALESCE(finished_at,%s,%s)", sql)
         state_val, _started, explicit_fin, fallback_fin, _seq, failure_json, _rid, _nid = params
         self.assertEqual(state_val, "failed")
         self.assertIsNone(explicit_fin)
