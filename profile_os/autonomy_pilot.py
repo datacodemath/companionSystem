@@ -464,8 +464,8 @@ def main(argv: list[str] | None = None) -> None:
     port=int(os.environ.get("AUTONOMY_PILOT_PORT", str(PILOT_PORT)))
     cert=os.environ.get("AUTONOMY_PILOT_TLS_CERT", "")
     key=os.environ.get("AUTONOMY_PILOT_TLS_KEY", "")
-    if host!="127.0.0.1" or port!=PILOT_PORT or not Path(cert).is_file() or not Path(key).is_file():
-        raise RuntimeError("pilot must use private loopback port 30889 with mounted TLS leaf files")
+    if host!="127.0.0.1" or port not in {PILOT_PORT, 30891} or not Path(cert).is_file() or not Path(key).is_file():
+        raise RuntimeError("pilot must use private loopback port 30889 (prod) or 30891 (dev) with mounted TLS leaf files")
     app=build_from_env()
     import uvicorn
     uvicorn.run(app,host=host,port=port,ssl_certfile=cert,ssl_keyfile=key,

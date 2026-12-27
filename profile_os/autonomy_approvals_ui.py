@@ -25,7 +25,7 @@ from starlette.responses import HTMLResponse, RedirectResponse
 from .autonomy_mcp import GatewayError
 
 _COMPANIONS_AUTH_URL = os.environ.get("AUTONOMY_COMPANIONS_CODE_AUTH_URL", "http://127.0.0.1:8000/code/auth")
-_ALLOWED_ORIGINS = frozenset({"https://rumbo.datacodemath.com"})
+_ALLOWED_ORIGINS = frozenset({"https://limo.datacodemath.com", "https://rumbo.datacodemath.com"})
 _CSP = (
     "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
     "frame-ancestors 'none'; base-uri 'none'"
