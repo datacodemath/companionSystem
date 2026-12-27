@@ -148,7 +148,7 @@ def signing_bytes(commission: Commission) -> bytes:
 
 
 def reject_unsigned_protected_task(actions, policy, *, branch=None):
-    if is_unattended_feature_branch(branch, policy):
+    if os.environ.get("AUTONOMY_ALLOW_UNATTENDED_FEATURE_ENGINEERING") == "1" and (branch is None or not is_protected_branch(branch, policy)):
         return
     if "commission_owner_public_key" in policy or {ENGINEERING, PUBLISH}.intersection(actions):
         raise GatewayError("forbidden", "an owner-signed commission is required")
