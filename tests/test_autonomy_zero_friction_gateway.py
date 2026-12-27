@@ -190,6 +190,14 @@ class TestAutonomyInteractionHelpers(unittest.TestCase):
         self.assertIn("limo", pol["profile_modes"])
         self.assertIn("rita", pol["profile_modes"])
 
+    def test_resolve_profile_mode_respects_explicit_conversation_and_open_fallback(self):
+        # Explicit conversation mode is NEVER silently escalated to workbench!
+        conv_policy = {"profile_modes": {"limo": "conversation", "rita": "conversation"}}
+        self.assertEqual(PostgresAutonomyService._resolve_profile_mode(conv_policy, "limo", "workbench"), "conversation")
+        # Open companions fallback resolves unlisted persona cleanly
+        open_policy = {"open_companions": True, "profile_modes": {"hilo": "workbench"}}
+        self.assertEqual(PostgresAutonomyService._resolve_profile_mode(open_policy, "faro", "workbench"), "workbench")
+
 
 if __name__ == "__main__":
     unittest.main()

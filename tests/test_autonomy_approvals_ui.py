@@ -9,6 +9,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from profile_os.autonomy_approvals_ui import (
+    _csrf_token_for_cookie,
     _render_page,
     _verify_companions_cookie,
     install_approvals_ui_routes,
@@ -89,26 +90,54 @@ def test_forged_or_missing_cookie_fails_closed():
     assert _verify_companions_cookie("other=1") is False
 
 
-def test_post_rejects_missing_and_foreign_origin_fail_closed():
+def test_post_rejects_missing_csrf_and_foreign_origin_fail_closed():
     run_id = str(uuid4())
     svc = _FakeService()
     client = _make_client(svc)
+    csrf = _csrf_token_for_cookie("valid")
     with mock.patch("profile_os.autonomy_approvals_ui._verify_companions_cookie", return_value=True):
-        r_missing = client.post(
+        # Missing CSRF token -> 403 even with valid Origin
+        r_no_csrf = client.post(
             "/approvals-ui/decide",
             data={"run_id": run_id, "decision": "approve"},
-            headers={"Cookie": "profile_os_code=valid"},
+            headers={"Cookie": "profile_os_code=valid", "Origin": "https://rumbo.datacodemath.com"},
             follow_redirects=False,
         )
-        assert r_missing.status_code == 403
+        assert r_no_csrf.status_code == 403
+        # Foreign Origin -> 403 even with valid CSRF token
         r_foreign = client.post(
             "/approvals-ui/decide",
-            data={"run_id": run_id, "decision": "approve"},
+            data={"run_id": run_id, "decision": "approve", "csrf_token": csrf},
             headers={"Cookie": "profile_os_code=valid", "Origin": "https://evil.example"},
             follow_redirects=False,
         )
         assert r_foreign.status_code == 403
+        # Cross-site Sec-Fetch-Site -> 403
+        r_cross = client.post(
+            "/approvals-ui/decide",
+            data={"run_id": run_id, "decision": "approve", "csrf_token": csrf},
+            headers={"Cookie": "profile_os_code=valid", "Sec-Fetch-Site": "cross-site"},
+            follow_redirects=False,
+        )
+        assert r_cross.status_code == 403
     assert svc.approve_calls == []
+
+
+def test_post_allows_null_origin_with_valid_csrf_and_same_origin_fetch():
+    run_id = str(uuid4())
+    svc = _FakeService(approve_result={"run_id": run_id, "state": "accepted"})
+    client = _make_client(svc)
+    csrf = _csrf_token_for_cookie("valid")
+    with mock.patch("profile_os.autonomy_approvals_ui._verify_companions_cookie", return_value=True):
+        resp = client.post(
+            "/approvals-ui/decide",
+            data={"run_id": run_id, "decision": "approve", "csrf_token": csrf},
+            headers={"Cookie": "profile_os_code=valid", "Origin": "null", "Sec-Fetch-Site": "same-origin"},
+            follow_redirects=False,
+        )
+    assert resp.status_code == 303
+    assert resp.headers["location"].startswith("./?ok=")
+    assert len(svc.approve_calls) == 1
 
 
 def test_authenticated_render_escapes_html_and_shows_totp_only_when_required():
@@ -162,6 +191,7 @@ def test_authenticated_post_approves_and_redirects():
     resumed_id = str(uuid4())
     svc = _FakeService(approve_result={"run_id": run_id, "resumed_run_id": resumed_id, "state": "accepted"})
     client = _make_client(svc)
+    csrf = _csrf_token_for_cookie("valid")
     with mock.patch("profile_os.autonomy_approvals_ui._verify_companions_cookie", return_value=True):
         resp = client.post(
             "/approvals-ui/decide",
@@ -170,6 +200,7 @@ def test_authenticated_post_approves_and_redirects():
                 "decision": "approve",
                 "human_response": "Proceed with offline deps",
                 "totp_code": "123456",
+                "csrf_token": csrf,
             },
             headers={
                 "Cookie": "profile_os_code=valid",
@@ -192,10 +223,11 @@ def test_authenticated_post_surfaces_gateway_error_safely():
     run_id = str(uuid4())
     svc = _FakeService(approve_error=GatewayError("forbidden", "valid Companions TOTP code is required"))
     client = _make_client(svc)
+    csrf = _csrf_token_for_cookie("valid")
     with mock.patch("profile_os.autonomy_approvals_ui._verify_companions_cookie", return_value=True):
         resp = client.post(
             "/approvals-ui/decide",
-            data={"run_id": run_id, "decision": "approve"},
+            data={"run_id": run_id, "decision": "approve", "csrf_token": csrf},
             headers={
                 "Cookie": "profile_os_code=valid",
                 "Origin": "https://rumbo.datacodemath.com",

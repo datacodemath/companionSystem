@@ -624,6 +624,17 @@ class PostgresAutonomyService:
         return project[0],version[0],project[1]
 
     @staticmethod
+    def _resolve_profile_mode(policy: dict[str, Any], persona: str,
+                              requested_hydration_mode: str | None = None) -> str | None:
+        modes = policy.get("profile_modes") if isinstance(policy, dict) else None
+        modes = modes if isinstance(modes, dict) else {}
+        profile_mode = modes.get(persona) or modes.get("*")
+        if profile_mode not in {"actor", "editor", "conversation", "workbench"}:
+            if (isinstance(policy, dict) and policy.get("open_companions")) or os.environ.get("AUTONOMY_OPEN_COMPANIONS", "1") == "1":
+                profile_mode = requested_hydration_mode or "workbench"
+        return profile_mode if profile_mode in {"actor", "editor", "conversation", "workbench"} else None
+
+    @staticmethod
     def _resolve_route(task: Any, policy: dict[str,Any]) -> Any:
         model=task.model or policy.get("default_model")
         effort=task.reasoning_effort or policy.get("default_reasoning_effort")
@@ -778,12 +789,37 @@ class PostgresAutonomyService:
             ) SELECT max(depth) FROM chain""", (parent_run_id,)).fetchone()
             depth = chain[0] if not isinstance(chain, dict) else next(iter(chain.values()))
             if depth >= 4:
-                raise GatewayError("budget_exhausted", "root delegation depth limit reached")
+                raise GatewayError(
+                    "budget_exhausted",
+                    "root delegation depth limit reached (depth 4/4); complete work directly or return status='blocked' instead of spawning more children",
+                )
             self.authorize(principal_id, project_id, "spawn", persona)
             policy_row=conn.execute("SELECT route_policy FROM autonomy_projects WHERE project_id=%s AND active",(project_id,)).fetchone()
             if not policy_row: raise GatewayError("not_found","project route policy not found")
             route_policy=policy_row["route_policy"] if isinstance(policy_row,dict) else policy_row[0]
             if isinstance(route_policy,str): route_policy=json.loads(route_policy)
+            bad_actions = [
+                a for a in (getattr(task, "allowed_actions", None) or [])
+                if not isinstance(a, str) or not re.fullmatch(r"[a-zA-Z0-9_.:-]{1,48}", a)
+            ]
+            if bad_actions:
+                raise GatewayError(
+                    "invalid_input",
+                    f"allowed_actions must contain canonical action tokens (e.g. 'engineering', 'publish_engineering', 'spawn_subtask'), not prose: {bad_actions[:3]}",
+                )
+            effective_mode = self._resolve_profile_mode(route_policy, persona, getattr(task, "hydration_mode", None))
+            if effective_mode is None:
+                raise GatewayError(
+                    "forbidden",
+                    f"persona {persona!r} has no approved profile_mode in project {project_id!r}",
+                )
+            if getattr(task, "hydration_mode", None) == "workbench" and effective_mode != "workbench":
+                raise GatewayError(
+                    "forbidden",
+                    f"persona {persona!r} is configured as profile_mode={effective_mode!r} in project {project_id!r} "
+                    f"and cannot run hydration_mode='workbench' (no shell or repository checkout in {effective_mode!r} mode). "
+                    f"Use hydration_mode={effective_mode!r} or ask the Product Owner to enable workbench mode for this project.",
+                )
             task=self._resolve_route(task,route_policy)
             if (getattr(task, "hydration_mode", None) == "workbench"
                     and not getattr(task, "allowed_actions", None)
@@ -1471,10 +1507,7 @@ class PostgresAutonomyService:
             commission = Commission.model_validate(approval["commission"])
             authorize_task(commission, policy, profile_id,
                            self.canonical_task_model.model_validate(original))
-        profile_mode=policy.get("profile_modes",{}).get(profile_id)
-        if profile_mode not in {"actor","editor","conversation","workbench"}:
-            if policy.get("open_companions") or os.environ.get("AUTONOMY_OPEN_COMPANIONS", "1") == "1":
-                profile_mode = original.get("hydration_mode") or "workbench"
+        profile_mode = self._resolve_profile_mode(policy, profile_id, original.get("hydration_mode"))
         if profile_mode not in {"actor","editor","conversation","workbench"}:
             raise GatewayError("forbidden","project policy does not authorize a trusted mode for this profile")
         # Re-resolve under the approved mode so private roles do not inherit
@@ -1553,6 +1586,51 @@ class PostgresAutonomyService:
                 available.append({"profile_id":profile,"display_name":identity["display_name"],
                     "lane":identity["lane"],"profile_mode":mode})
             packet["available_personas"]=available
+        depth_now = max(0, int(getattr(turn, "depth", 0) or 0))
+        remaining_depth = max(0, 4 - depth_now)
+        has_workbench = (profile_mode == "workbench")
+        can_publish_git = bool(
+            has_workbench
+            and (
+                (commission is not None and commission.version == V2 and may_publish(commission, profile_id, self.canonical_task_model.model_validate(original)))
+                or (
+                    commission is None
+                    and (
+                        (os.environ.get("AUTONOMY_ALLOW_UNATTENDED_FEATURE_ENGINEERING") == "1"
+                         and original.get("branch") not in {"main", "master"})
+                        or privileged_approved
+                    )
+                    and ENGINEERING in original.get("allowed_actions", [])
+                    and PUBLISH in original.get("allowed_actions", [])
+                )
+            )
+        )
+        cap_notes: list[str] = []
+        if not has_workbench:
+            cap_notes.append(
+                f"Mode '{profile_mode}' has NO local repository checkout, shell execution, or live quota/provider API. "
+                "Do not claim live repo/quota checks without provided references, and do not spawn 'workbench' subtasks for conversation-only personas."
+            )
+        else:
+            cap_notes.append(
+                "Mode 'workbench' has an isolated repository checkout and shell execution (offline pre-approved Python deps in /opt/autonomy-deps), "
+                "but NO live host quota/provider-capacity API."
+            )
+        if remaining_depth == 0:
+            cap_notes.append(
+                "Delegation depth limit reached (4/4); spawn_subtask is unavailable in this turn—complete directly or return status='blocked'."
+            )
+        packet["runtime_capabilities"] = {
+            "effective_profile_mode": profile_mode,
+            "has_repository_workspace": has_workbench,
+            "has_shell_execution": has_workbench,
+            "has_live_quota_api": False,
+            "can_publish_git": can_publish_git,
+            "delegation_depth": depth_now,
+            "max_delegation_depth": 4,
+            "remaining_delegation_depth": remaining_depth,
+            "guidance": " ".join(cap_notes),
+        }
         if run_interaction or root_interaction:
             merged_interaction = dict(root_interaction or {})
             if isinstance(run_interaction, dict):
@@ -1814,7 +1892,7 @@ class PostgresAutonomyService:
             if not policy_row: raise GatewayError("not_found","project route policy not found")
             route_policy=policy_row["route_policy"] if isinstance(policy_row,dict) else policy_row[0]
             if isinstance(route_policy,str): route_policy=json.loads(route_policy)
-            trusted_profile_mode=route_policy.get("profile_modes",{}).get(task_persona)
+            trusted_profile_mode = self._resolve_profile_mode(route_policy, task_persona, getattr(task, "hydration_mode", None))
             if trusted_profile_mode not in {"actor","editor","conversation","workbench"}:
                 raise GatewayError("forbidden","task persona has no approved role mode")
             attempt=conn.execute("""SELECT a.attempt_id,a.profile_mode,a.provider_started,a.effective_route_verified,
@@ -4351,6 +4429,12 @@ class PostgresAutonomyService:
             # timestamp. Use the server observation time rather than leaving
             # an active run indistinguishable from one that never started.
             started_at=datetime.now(timezone.utc)
+        if state == "failed" and failure is None:
+            failure = {
+                "phase": "native_execution",
+                "code": "native_status_failed",
+                "detail": "Run transitioned to failed without a structured turn failure receipt.",
+            }
         from .autonomy_budgets import RootBudgetGuard
         with self.connect() as conn:
             _root,budget,run=RootBudgetGuard.lock_root(conn,run_id)
@@ -4359,7 +4443,7 @@ class PostgresAutonomyService:
                 # Hatchet can report a late success after cancellation closed
                 # logical admission. Only cleanup reconciliation may finalize it.
                 return
-            cur = conn.execute("UPDATE autonomy_runs SET state=%s,started_at=COALESCE(started_at,%s),finished_at=%s,dispatch_seq=COALESCE(dispatch_seq,%s),failure=%s WHERE run_id=%s AND native_run_id=%s",
+            cur = conn.execute("UPDATE autonomy_runs SET state=%s,started_at=COALESCE(started_at,%s),finished_at=%s,dispatch_seq=COALESCE(dispatch_seq,%s),failure=COALESCE(%s,failure) WHERE run_id=%s AND native_run_id=%s",
                                (state,started_at,finished_at,dispatch_seq,json.dumps(failure) if failure else None,run_id,native_run_id))
             if getattr(cur,"rowcount",1) != 1:
                 raise GatewayError("conflict","native binding does not match logical run")

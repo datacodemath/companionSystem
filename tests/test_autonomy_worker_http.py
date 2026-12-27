@@ -329,3 +329,32 @@ def test_release_pin_read_timeout_is_classified_as_retryable_read_failure():
         assert error.value.code=="unavailable"
     finally:
         client.close()
+
+
+def test_worker_rpc_preserves_specific_gateway_error_detail():
+    app = FastAPI()
+    class RejectingService(Service):
+        def load_turn_task(self, value):
+            raise GatewayError("forbidden", "attempt role mode does not match the approved project role")
+    service = RejectingService()
+    grant = WorkerGrant("pilot", "worker-owner", frozenset({"project"}), frozenset({"load_turn_task"}))
+    install_worker_routes(app, service=service, settings=None,
+        grants={("pilot", "provider"): grant}, canonical_task_model=models.TaskInput,
+        canonical_output_model=models.TaskOutput,
+        binding_matcher=lambda _, token: SimpleNamespace(route="pilot", worker_id="provider") if token == "worker-only" else None)
+    with TestClient(app) as client:
+        resp = client.post("/autonomy-worker/load_turn_task", json=packet(), headers={"Authorization": "Bearer worker-only"})
+    assert resp.status_code == 403
+    assert resp.json()["error"]["detail"] == "attempt role mode does not match the approved project role"
+
+    def respond(_req):
+        return httpx.Response(403, json={"error": {"code": "forbidden", "detail": "specific denial reason"}})
+    wclient = WorkerGatewayClient("https://127.0.0.1:30889", "worker-only",
+        canonical_task_model=models.TaskInput, transport=httpx.MockTransport(respond))
+    try:
+        with pytest.raises(GatewayError) as err:
+            wclient.get_release_pins(run_id="run")
+        assert err.value.code == "forbidden"
+        assert err.value.detail == "specific denial reason"
+    finally:
+        wclient.close()

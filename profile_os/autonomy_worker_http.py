@@ -163,7 +163,8 @@ def install_worker_routes(app, *, service, settings, grants, canonical_task_mode
                 result = {"task": pack(result[0]), "profile": result[1]}
             return JSONResponse({"result": pack(result)})
         except GatewayError as exc:
-            return JSONResponse({"error": {"code": exc.code, "detail": "worker request rejected"}}, status_code=403 if exc.code == "forbidden" else 409)
+            safe_detail = (exc.detail or "worker request rejected").strip()[:400]
+            return JSONResponse({"error": {"code": exc.code, "detail": safe_detail}}, status_code=403 if exc.code == "forbidden" else 409)
         except (ValueError, KeyError, TypeError):
             return JSONResponse({"error": {"code": "invalid_input", "detail": "invalid worker packet"}}, status_code=400)
         except Exception:
@@ -208,7 +209,9 @@ class WorkerGatewayClient:
         if response.status_code >= 500 and operation not in READS:
             raise GatewayError("indeterminate", "worker write acknowledgement requires reconciliation")
         if response.status_code != 200 or "error" in document:
-            raise GatewayError(document.get("error", {}).get("code", "unavailable"), "worker request rejected")
+            err = document.get("error") if isinstance(document.get("error"), dict) else {}
+            detail = str(err.get("detail") or "worker request rejected").strip()[:400]
+            raise GatewayError(err.get("code", "unavailable"), detail)
         return document["result"]
 
     def load_turn_task(self, value):

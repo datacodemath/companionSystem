@@ -7,6 +7,8 @@ on every request (fail-closed, zero static shared secrets).
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import html
 import json
 import os
@@ -48,12 +50,22 @@ def _verify_companions_cookie(cookie_header: str | None) -> bool:
         return False
 
 
+def _csrf_token_for_cookie(cookie_value: str | None) -> str:
+    if not cookie_value:
+        return ""
+    return hmac.new(
+        cookie_value.encode("utf-8"),
+        b"autonomy-approvals-csrf-v1",
+        hashlib.sha256,
+    ).hexdigest()
+
+
 def _security_headers() -> dict[str, str]:
     return {
         "Content-Security-Policy": _CSP,
         "X-Content-Type-Options": "nosniff",
         "X-Frame-Options": "DENY",
-        "Referrer-Policy": "no-referrer",
+        "Referrer-Policy": "same-origin",
         "Cache-Control": "no-store",
     }
 
@@ -91,6 +103,7 @@ def _render_page(
     pending: list[dict[str, Any]],
     recent: list[dict[str, Any]],
     *,
+    csrf_token: str = "",
     flash_ok: str | None = None,
     flash_err: str | None = None,
 ) -> str:
@@ -147,6 +160,7 @@ def _render_page(
               {rem_block}
               <form method="post" action="decide">
                 <input type="hidden" name="run_id" value="{esc(rid)}">
+                <input type="hidden" name="csrf_token" value="{esc(csrf_token)}">
                 <label class="lbl">Respuesta o instrucción para el companion (opcional)</label>
                 <textarea name="human_response" rows="3" placeholder="Ej.: Continúa con las pruebas disponibles y publica el avance..."></textarea>
                 {totp_input}
@@ -250,9 +264,11 @@ def install_approvals_ui_routes(app: Any, *, service: Any, owner_principal: str)
         if not await run_in_threadpool(_verify_companions_cookie, request.headers.get("cookie")):
             return RedirectResponse(url="/code/login", status_code=303, headers=_security_headers())
         pending, recent = await run_in_threadpool(_load_approvals_state, service)
+        csrf_token = _csrf_token_for_cookie(request.cookies.get("profile_os_code"))
         page = _render_page(
             pending,
             recent,
+            csrf_token=csrf_token,
             flash_ok=request.query_params.get("ok"),
             flash_err=request.query_params.get("err"),
         )
@@ -262,9 +278,16 @@ def install_approvals_ui_routes(app: Any, *, service: Any, owner_principal: str)
         if not await run_in_threadpool(_verify_companions_cookie, request.headers.get("cookie")):
             return RedirectResponse(url="/code/login", status_code=303, headers=_security_headers())
         origin = request.headers.get("origin")
-        if origin not in _ALLOWED_ORIGINS:
+        if origin and origin != "null" and origin not in _ALLOWED_ORIGINS:
             return HTMLResponse("Forbidden origin", status_code=403, headers=_security_headers())
+        sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        if sec_fetch_site and sec_fetch_site not in {"same-origin", "none"}:
+            return HTMLResponse("Forbidden cross-site request", status_code=403, headers=_security_headers())
         form = await request.form()
+        expected_csrf = _csrf_token_for_cookie(request.cookies.get("profile_os_code"))
+        submitted_csrf = str(form.get("csrf_token") or "").strip()
+        if not expected_csrf or not submitted_csrf or not hmac.compare_digest(expected_csrf, submitted_csrf):
+            return HTMLResponse("Invalid or missing CSRF token — please reload the page", status_code=403, headers=_security_headers())
         raw_run_id = str(form.get("run_id") or "").strip()
         decision = str(form.get("decision") or "").strip()
         human_response = str(form.get("human_response") or "").strip() or None
