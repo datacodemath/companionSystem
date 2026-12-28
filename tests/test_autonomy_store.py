@@ -2293,6 +2293,15 @@ def test_unverified_attempt_accepts_only_exact_unknown_usage_placeholder(service
             with connect() as conn:
                 assert conn.execute("select count(*) n from autonomy_usage where invocation_id=%s",
                                     (row_call["invocation_id"],)).fetchone()["n"] == 1
+            if suffix == "agy-ok":
+                filters = {
+                    "project_id": "garden", "run_id": att["run_id"],
+                    "group_by": ["provider", "run_id"],
+                }
+                groups = svc.get_metrics("owner", provider="agy", **filters)["groups"]
+                assert groups[0]["key"] == {"provider": "agy", "run_id": att["run_id"]}
+                assert groups[0]["metrics"]["invocations"] == 1
+                assert svc.get_metrics("owner", provider="openai", **filters) == {"groups": []}
         else:
             with pytest.raises(GatewayError):
                 svc.append_attempt_usage(att, [row_call], receipt_hash=dig, receipt_body_b64=b64)

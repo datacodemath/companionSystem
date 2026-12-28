@@ -80,3 +80,28 @@ Rita mantendrá por cambio la garantía afectada, alcance, evidencia, protecció
 9. Diseñar la economía del presupuesto semanal.
 
 La implementación posterior se prevé con Sol Low y auditoría independiente de Rita.
+
+## Panel de telemetría y cuota
+
+El panel `Telemetry & Quota` se abre desde Aprobaciones y Pausas. Usa la
+sesión TOTP existente y el permiso `metrics` del proyecto. Los filtros de
+proyecto, tarea y run muestran hasta 50 runs y sus intentos. El MCP permite
+agrupar las métricas por `run_id` además de las dimensiones existentes.
+
+Para incorporar observaciones de Yoga, el gateway lee el archivo JSON local
+configurado en `AUTONOMY_YOGA_TELEMETRY_FILE`. El exportador autorizado de Yoga
+debe normalizar la salida de `agy usage --json` y de
+`quota_extract.py report --timeout 30` y entregar el archivo de forma atómica.
+El gateway solo necesita acceso de lectura al archivo de observaciones.
+
+- `quota` contiene objetos con `source` (el comando completo), `pool`,
+  `window`, `observed_at` (ISO 8601 con zona horaria) y `remaining_pct`
+  (0–100 o `null`). El panel muestra la observación más reciente de cada
+  combinación de pool y ventana y conserva su fecha de recogida.
+- `external_usage` contiene observaciones explícitas de uso externo con
+  `source`, `pool`, `observed_at`, `tokens_in` y `tokens_out` (enteros
+  no negativos o `null`). Sus IDs de tarea y run se muestran como desconocidos.
+  Los saldos de cuenta por sí solos no generan registros de uso externo.
+
+Sin un archivo utilizable, los saldos aparecen como desconocidos y el panel
+sigue mostrando las fases y el consumo de los recibos del proyecto.

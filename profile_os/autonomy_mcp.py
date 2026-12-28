@@ -95,7 +95,7 @@ AUTONOMY_TOOLS = [
                             "request_key": KEY, "when": WHEN},
           ["project_id", "persona", "task", "request_key", "when"], "Create a native Hatchet one-time or UTC cron trigger."),
     _tool("get_metrics", {"project_id": ID, "run_id": ID, "task_id": ID, "model": ID,
-                          "provider": ID, "group_by": {"type": "array", "items": {"enum": ["task_id", "project_id", "model", "provider"]}, "uniqueItems": True}},
+                          "provider": ID, "group_by": {"type": "array", "items": {"enum": ["task_id", "run_id", "project_id", "model", "provider"]}, "uniqueItems": True}},
           ["project_id"], "Read project-scoped execution and provider metrics."),
     _tool("approve_run", {"run_id": UUID_STR, "request_key": KEY,
                           "decision": {"type": "string", "enum": ["approve", "reject"]},

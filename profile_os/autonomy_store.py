@@ -3516,37 +3516,58 @@ class PostgresAutonomyService:
         return binding
 
     def get_metrics(self, principal_id: str, **filters: Any) -> dict:
-        from .autonomy_metrics import aggregate_usage, receipt_duration_metric
+        from .autonomy_metrics import aggregate_usage, observed_usage_provider, receipt_duration_metric
 
         project_id = filters["project_id"]
         self.authorize(principal_id, project_id, "metrics")
-        where=["u.project_id=%s"]; params:[Any]=[project_id]
-        for key in ("run_id","task_id","model","provider"):
+        where = ["project_id=%s"]
+        params = [project_id]
+        for key in ("run_id", "task_id"):
             if filters.get(key) is not None:
-                where.append(f"u.{key}=%s"); params.append(filters[key])
+                where.append(f"{key}=%s")
+                params.append(filters[key])
+        run_limit = filters.get("_recent_run_limit")
+        limit_sql = " LIMIT %s" if run_limit is not None else ""
         with self.connect() as conn:
-            usage_rows=conn.execute("SELECT u.* FROM autonomy_usage u WHERE " + " AND ".join(where) + " ORDER BY u.observed_at,u.invocation_id",params).fetchall()
-            usage_bound_rows=conn.execute("SELECT DISTINCT u.attempt_id FROM autonomy_usage u JOIN autonomy_runs r USING(run_id) WHERE r.project_id=%s" + (" AND u.run_id=%s" if filters.get("run_id") else "") + (" AND u.run_id IN (SELECT run_id FROM autonomy_runs WHERE task_id=%s)" if filters.get("task_id") else ""),
-                                         tuple([project_id]+([filters["run_id"]] if filters.get("run_id") else [])+([filters["task_id"]] if filters.get("task_id") else []))).fetchall()
-            run_rows=conn.execute("SELECT run_id,task_id,project_id,state,accepted_at,finished_at FROM autonomy_runs WHERE project_id=%s" + (" AND run_id=%s" if filters.get("run_id") else "") + (" AND task_id=%s" if filters.get("task_id") else ""),
-                                  tuple([project_id]+([filters["run_id"]] if filters.get("run_id") else [])+([filters["task_id"]] if filters.get("task_id") else []))).fetchall()
-            attempts=conn.execute("SELECT a.*,r.task_id,r.project_id,COALESCE(a.started_at,r.accepted_at) AS claim_observed_at,ar.body AS receipt_body FROM autonomy_attempts a JOIN autonomy_runs r USING(run_id) LEFT JOIN autonomy_attempt_receipts ar USING(attempt_id) WHERE r.project_id=%s" + (" AND a.run_id=%s" if filters.get("run_id") else "") + (" AND a.run_id IN (SELECT run_id FROM autonomy_runs WHERE task_id=%s)" if filters.get("task_id") else ""),
-                                  tuple([project_id]+([filters["run_id"]] if filters.get("run_id") else [])+([filters["task_id"]] if filters.get("task_id") else []))).fetchall()
-        raw=[self._row_dict(row) for row in usage_rows]
-        usage_bound_attempts={str(row["attempt_id"] if isinstance(row,dict) else row[0]) for row in usage_bound_rows}
+            run_rows = conn.execute(
+                "SELECT run_id,task_id,project_id,state,accepted_at,started_at,finished_at "
+                "FROM autonomy_runs WHERE " + " AND ".join(where)
+                + " ORDER BY accepted_at DESC,run_id" + limit_sql,
+                params if run_limit is None else [*params, run_limit],
+            ).fetchall()
+            run_ids = [str(row["run_id"]) for row in run_rows]
+            usage_rows = conn.execute(
+                """SELECT u.* FROM autonomy_usage u
+                   WHERE u.project_id=%s AND u.run_id=ANY(%s::uuid[])
+                   ORDER BY u.observed_at,u.invocation_id""", (project_id, run_ids),
+            ).fetchall()
+            attempts = conn.execute(
+                """SELECT a.*,r.task_id,r.project_id,
+                          COALESCE(a.started_at,r.accepted_at) AS claim_observed_at,
+                          ar.body AS receipt_body
+                   FROM autonomy_attempts a JOIN autonomy_runs r USING(run_id)
+                   LEFT JOIN autonomy_attempt_receipts ar USING(attempt_id)
+                   WHERE r.project_id=%s AND a.run_id=ANY(%s::uuid[])
+                   ORDER BY a.turn,a.attempt_no""", (project_id, run_ids),
+            ).fetchall()
+        attempts = [self._row_dict(row) for row in attempts]
+        attempt_by_id = {str(row["attempt_id"]): row for row in attempts}
+        raw = [self._row_dict(row) for row in usage_rows]
+        usage_bound_attempts = {str(row["attempt_id"]) for row in raw}
         for item in raw:
-            for key in ("tokens_in","tokens_out","cost_usd","quota"):
-                if isinstance(item.get(key),str): item[key]=json.loads(item[key])
+            for key in ("tokens_in", "tokens_out", "cost_usd", "quota"):
+                if isinstance(item.get(key), str):
+                    item[key] = json.loads(item[key])
+            attempt = attempt_by_id.get(str(item["attempt_id"]), {})
+            item["provider"] = observed_usage_provider(item, attempt)
         # A provider-started attempt can crash before it produces any raw
         # receipt.  Expose one deterministic, local unknown claim so metrics
         # remain truthful without inventing a provider/model or billable cost.
         # This is a derived projection only: once receipt-bound usage exists,
         # the claim disappears and cannot double-count the reconciled rows.
-        for row in map(self._row_dict, attempts):
+        for row in attempts:
             attempt_id=str(row["attempt_id"])
-            if (row.get("provider_started") is not True or attempt_id in usage_bound_attempts
-                    or (filters.get("provider") is not None and filters.get("provider") != "unknown")
-                    or (filters.get("model") is not None and filters.get("model") != "unknown")):
+            if row.get("provider_started") is not True or attempt_id in usage_bound_attempts:
                 continue
             unavailable=lambda reason: {"value":None,"unavailable":True,"reason":reason,
                                         "source":"gateway_unknown_launch_claim"}
@@ -3557,6 +3578,10 @@ class PostgresAutonomyService:
                 "cost_usd":unavailable("incomplete"),"quota":[{"quota_bucket":None,"unit":None,
                     "window_start":None,"window_end":None,"consumed":unavailable("shared_window")}],
                 "source":"gateway_unknown_launch_claim","price_version":None})
+        raw = [
+            row for row in raw
+            if all(filters.get(key) in (None, row[key]) for key in ("provider", "model"))
+        ]
         if "group_by" in filters:
             try: groups=aggregate_usage(raw,filters.get("group_by") or [])
             except ValueError as exc: raise GatewayError("invalid_input",str(exc)) from exc
@@ -3564,7 +3589,7 @@ class PostgresAutonomyService:
         by_attempt={}
         for row in raw: by_attempt.setdefault(str(row["attempt_id"]),[]).append(row)
         attempt_items=[]
-        for row in map(self._row_dict,attempts):
+        for row in attempts:
             duration_seconds=None
             receipt_body=row.get("receipt_body")
             if receipt_body is not None:
@@ -3580,6 +3605,9 @@ class PostgresAutonomyService:
                 "hydration_mode":row.get("hydration_mode"),"sandbox_id":row.get("sandbox_id"),
                 "provider_session_id":row.get("provider_session_id"),"provider_started":row.get("provider_started"),
                 "provider_kind":row.get("provider_kind"),"receipt_hash":row.get("receipt_hash"),
+                "turn":row["turn"],"attempt_no":row["attempt_no"],
+                "cleanup_state":row.get("cleanup_state"),
+                "started_at":row.get("started_at"),"finished_at":row.get("finished_at"),
                 "effective_route_verified":row.get("effective_route_verified"),"duration_ms":duration,
                 "usage":by_attempt.get(str(row["attempt_id"]),[])})
         by_run: dict[str,list[dict]]={}
@@ -3588,7 +3616,9 @@ class PostgresAutonomyService:
         for row in map(self._row_dict,run_rows):
             rid=str(row["run_id"])
             runs.append({"run_id":rid,"task_id":row["task_id"],"project_id":row["project_id"],
-                         "state":row["state"],"duration_ms":self._elapsed(row.get("accepted_at"),row.get("finished_at")),
+                         "state":row["state"],"accepted_at":row["accepted_at"],
+                         "started_at":row["started_at"],"finished_at":row["finished_at"],
+                         "duration_ms":self._elapsed(row.get("accepted_at"),row.get("finished_at")),
                          "attempts":by_run.get(rid,[])})
         return {"runs":runs}
 

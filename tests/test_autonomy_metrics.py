@@ -3,7 +3,7 @@ from itertools import permutations
 
 import pytest
 
-from profile_os.autonomy_metrics import aggregate_usage, receipt_duration_metric
+from profile_os.autonomy_metrics import aggregate_usage, observed_usage_provider, receipt_duration_metric
 
 
 def known(value):
@@ -73,3 +73,18 @@ def test_receipt_monotonic_duration_normalization_and_missing_evidence():
         "value": None, "unavailable": True, "reason": "incomplete"}
     assert receipt_duration_metric(-1) == {
         "value": None, "unavailable": True, "reason": "incomplete"}
+
+def test_legacy_agy_provider_depends_on_executor_or_verified_route():
+    agy = {"provider": "openai", "source": "agy_executor_usage_unavailable"}
+    codex = {"provider": "openai", "source": "codex_rollout"}
+    attempt = {"effective_route": "gemini-helium/low", "effective_route_verified": True}
+    assert observed_usage_provider(agy, attempt) == "google"
+    assert observed_usage_provider(agy, {**attempt, "effective_route_verified": False}) == "agy"
+    assert observed_usage_provider(codex, {}) == "openai"
+    assert agy["provider"] == "openai"
+
+
+def test_usage_can_group_by_run_id():
+    a, b = calls()
+    groups = aggregate_usage([dict(a, run_id="first"), dict(b, run_id="second")], ["run_id"])
+    assert [group["key"] for group in groups] == [{"run_id": "first"}, {"run_id": "second"}]

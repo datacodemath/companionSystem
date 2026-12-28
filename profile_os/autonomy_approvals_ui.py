@@ -241,7 +241,7 @@ def _render_page(
     <header>
       <div>
         <h1>Autonomy · Aprobaciones y Pausas</h1>
-        <p class="sub">Protegido con tu sesión TOTP de Companions · <a href="">Actualizar</a> · <a href="/code/visualizer/">Panel Visualizer</a></p>
+        <p class="sub">Protegido con tu sesión TOTP de Companions · <a href="">Actualizar</a> · <a href="/code/visualizer/">Panel Visualizer</a> · <a href="telemetry">Telemetry &amp; Quota</a></p>
       </div>
       <span class="pill">{len(pending)} pendiente(s)</span>
     </header>
@@ -316,6 +316,36 @@ def install_approvals_ui_routes(app: Any, *, service: Any, owner_principal: str)
             from urllib.parse import quote_plus
             return RedirectResponse(url=f"./?err={quote_plus(exc.detail)}", status_code=303, headers=_security_headers())
 
+    async def telemetry_index(request: StarletteRequest):
+        from .autonomy_telemetry_panel import load_yoga_observations, render_panel
+
+        headers = _security_headers()
+        if not await run_in_threadpool(_verify_companions_cookie, request.headers.get("cookie")):
+            return RedirectResponse(url="/code/login", status_code=303, headers=headers)
+        project_id = request.query_params.get("project_id", "").strip()
+        task_id = request.query_params.get("task_id", "").strip()
+        run_id = request.query_params.get("run_id", "").strip()
+        metrics = {}
+        try:
+            if max(len(project_id), len(task_id)) > 200:
+                raise ValueError
+            if run_id:
+                run_id = str(UUID(run_id))
+            if project_id:
+                metrics = await run_in_threadpool(
+                    service.get_metrics, owner_principal, project_id=project_id,
+                    task_id=task_id or None, run_id=run_id or None, _recent_run_limit=50,
+                )
+        except ValueError:
+            return HTMLResponse("Invalid telemetry filter", status_code=400, headers=headers)
+        except GatewayError:
+            return HTMLResponse("Telemetry unavailable for this project", status_code=403, headers=headers)
+        quota, external = await run_in_threadpool(load_yoga_observations)
+        return HTMLResponse(
+            render_panel(project_id, task_id, run_id, metrics, quota, external), headers=headers,
+        )
+
     app.add_api_route("/approvals-ui", approvals_index, methods=["GET"])
     app.add_api_route("/approvals-ui/", approvals_index, methods=["GET"])
     app.add_api_route("/approvals-ui/decide", approvals_decide, methods=["POST"])
+    app.add_api_route("/approvals-ui/telemetry", telemetry_index, methods=["GET"])
