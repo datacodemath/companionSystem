@@ -171,13 +171,18 @@ def render_panel(
             pct_label = "—"
             bar_html = '<div class="bar-bg"></div>'
         obs = _short_dt(row.get("observed_at"))
+        rst_dt = _timestamp(row.get("reset_at"))
+        if rst_dt is not None:
+            rst_txt = f"Resets {rst_dt.strftime('%b %d %H:%M')} UTC"
+        else:
+            rst_txt = "Reset —"
         return (
             f'<div class="qcard">'
             f'  <div class="qtop"><span class="qpool">{esc(str(row.get("pool")))}</span>'
             f'  <span class="qwin">{esc(str(row.get("window")))}</span></div>'
             f'  <div class="qpct">{pct_label} <span class="qsub">remaining</span></div>'
             f'  {bar_html}'
-            f'  <div class="qmeta">Snapshot {esc(obs)} UTC</div>'
+            f'  <div class="qmeta">{esc(rst_txt)} · seen {esc(obs)}</div>'
             f'</div>'
         )
 
