@@ -70,10 +70,32 @@ def _security_headers() -> dict[str, str]:
     }
 
 
-def _load_approvals_state(service: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def _load_approvals_state(service: Any, *, show_all: bool = False) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     with service.connect() as conn:
+        stale_filter = "" if show_all else """
+                 AND NOT r.admission_closed
+                 AND NOT EXISTS (
+                     SELECT 1 FROM autonomy_runs root
+                     WHERE root.run_id = r.root_run_id
+                       AND root.state IN ('cancelled', 'failed', 'succeeded')
+                 )
+                 AND NOT (
+                     r.schedule_id IS NOT NULL AND EXISTS (
+                         SELECT 1 FROM autonomy_runs newer
+                         WHERE newer.schedule_id = r.schedule_id
+                           AND newer.accepted_at > r.accepted_at
+                     )
+                 )
+                 AND NOT EXISTS (
+                     SELECT 1 FROM autonomy_runs newer
+                     WHERE newer.project_id = r.project_id
+                       AND newer.run_id <> r.run_id
+                       AND newer.accepted_at > r.accepted_at
+                       AND regexp_replace(newer.task_id, '(-r[0-9]+|-resumed-[0-9a-f]+)+$', '')
+                         = regexp_replace(r.task_id, '(-r[0-9]+|-resumed-[0-9a-f]+)+$', '')
+                 )"""
         pending_rows = conn.execute(
-            """SELECT r.run_id::text AS run_id, r.project_id, r.task_id, r.state,
+            f"""SELECT r.run_id::text AS run_id, r.project_id, r.task_id, r.state,
                       r.accepted_at, r.failure, r.human_interaction,
                       t.persona,
                       t.canonical_input->>'repository' AS repository,
@@ -81,7 +103,7 @@ def _load_approvals_state(service: Any) -> tuple[list[dict[str, Any]], list[dict
                       t.canonical_input->>'objective' AS objective
                FROM autonomy_runs r
                JOIN autonomy_tasks t USING(task_id, project_id)
-               WHERE r.state = 'awaiting_approval'
+               WHERE r.state = 'awaiting_approval'{stale_filter}
                ORDER BY r.accepted_at DESC
                LIMIT 50"""
         ).fetchall()
@@ -241,7 +263,7 @@ def _render_page(
     <header>
       <div>
         <h1>Autonomy · Aprobaciones y Pausas</h1>
-        <p class="sub">Protegido con tu sesión TOTP de Companions · <a href="">Actualizar</a> · <a href="/code/visualizer/">Panel Visualizer</a></p>
+        <p class="sub">Protegido con tu sesión TOTP de Companions · <a href="">Actualizar</a> · <a href="/code/visualizer/">Panel Visualizer</a> · <a href="telemetry">Telemetry &amp; Quota</a></p>
       </div>
       <span class="pill">{len(pending)} pendiente(s)</span>
     </header>
@@ -261,10 +283,11 @@ def install_approvals_ui_routes(app: Any, *, service: Any, owner_principal: str)
     """Install /approvals-ui/ and /approvals-ui/decide on the private gateway app."""
 
     async def approvals_index(request: StarletteRequest):
-        if not await run_in_threadpool(_verify_companions_cookie, request.headers.get("cookie")):
-            return RedirectResponse(url="/code/login", status_code=303, headers=_security_headers())
-        pending, recent = await run_in_threadpool(_load_approvals_state, service)
-        csrf_token = _csrf_token_for_cookie(request.cookies.get("profile_os_code"))
+        if (request.headers.get("x-authed-user") or "").strip().lower() != "andres" and not await run_in_threadpool(_verify_companions_cookie, request.headers.get("cookie")):
+            return RedirectResponse(url="https://rumbo.datacodemath.com/sso/login", status_code=303, headers=_security_headers())
+        show_all = request.query_params.get('show_all', '') == '1'
+        pending, recent = await run_in_threadpool(_load_approvals_state, service, show_all=show_all)
+        csrf_token = _csrf_token_for_cookie((request.cookies.get("dcm_sso") or request.cookies.get("profile_os_code")))
         page = _render_page(
             pending,
             recent,
@@ -275,8 +298,8 @@ def install_approvals_ui_routes(app: Any, *, service: Any, owner_principal: str)
         return HTMLResponse(page, headers=_security_headers())
 
     async def approvals_decide(request: StarletteRequest):
-        if not await run_in_threadpool(_verify_companions_cookie, request.headers.get("cookie")):
-            return RedirectResponse(url="/code/login", status_code=303, headers=_security_headers())
+        if (request.headers.get("x-authed-user") or "").strip().lower() != "andres" and not await run_in_threadpool(_verify_companions_cookie, request.headers.get("cookie")):
+            return RedirectResponse(url="https://rumbo.datacodemath.com/sso/login", status_code=303, headers=_security_headers())
         origin = request.headers.get("origin")
         if origin and origin != "null" and origin not in _ALLOWED_ORIGINS:
             return HTMLResponse("Forbidden origin", status_code=403, headers=_security_headers())
@@ -284,7 +307,7 @@ def install_approvals_ui_routes(app: Any, *, service: Any, owner_principal: str)
         if sec_fetch_site and sec_fetch_site not in {"same-origin", "none"}:
             return HTMLResponse("Forbidden cross-site request", status_code=403, headers=_security_headers())
         form = await request.form()
-        expected_csrf = _csrf_token_for_cookie(request.cookies.get("profile_os_code"))
+        expected_csrf = _csrf_token_for_cookie((request.cookies.get("dcm_sso") or request.cookies.get("profile_os_code")))
         submitted_csrf = str(form.get("csrf_token") or "").strip()
         if not expected_csrf or not submitted_csrf or not hmac.compare_digest(expected_csrf, submitted_csrf):
             return HTMLResponse("Invalid or missing CSRF token — please reload the page", status_code=403, headers=_security_headers())
@@ -316,6 +339,104 @@ def install_approvals_ui_routes(app: Any, *, service: Any, owner_principal: str)
             from urllib.parse import quote_plus
             return RedirectResponse(url=f"./?err={quote_plus(exc.detail)}", status_code=303, headers=_security_headers())
 
+    async def telemetry_index(request: StarletteRequest):
+        from uuid import UUID
+        from .autonomy_telemetry_panel import load_yoga_observations, render_panel
+
+        headers = _security_headers()
+        if (request.headers.get("x-authed-user") or "").strip().lower() != "andres" and not await run_in_threadpool(_verify_companions_cookie, request.headers.get("cookie")):
+            return RedirectResponse(url="https://rumbo.datacodemath.com/sso/login", status_code=303, headers=headers)
+        project_id = request.query_params.get("project_id", "").strip()
+        task_id = request.query_params.get("task_id", "").strip()
+        run_id = request.query_params.get("run_id", "").strip()
+        try:
+            if max(len(project_id), len(task_id)) > 200:
+                raise ValueError
+            if run_id:
+                run_id = str(UUID(run_id))
+        except ValueError:
+            return HTMLResponse("Invalid telemetry filter", status_code=400, headers=headers)
+
+        def _load_rich_metrics():
+            with service.connect() as conn:
+                proj_rows = conn.execute(
+                    "SELECT DISTINCT project_id FROM autonomy_runs ORDER BY project_id"
+                ).fetchall()
+                projects = [r["project_id"] if isinstance(r, dict) else r[0] for r in proj_rows]
+                wheres = []
+                params = []
+                if project_id:
+                    wheres.append("r.project_id = %s")
+                    params.append(project_id)
+                if task_id:
+                    wheres.append("r.task_id ILIKE %s")
+                    params.append(f"%{task_id}%")
+                if run_id:
+                    wheres.append("r.run_id = %s::uuid")
+                    params.append(run_id)
+                where_sql = ("WHERE " + " AND ".join(wheres)) if wheres else ""
+                rows = conn.execute(
+                    f"""SELECT r.run_id::text AS run_id,
+                              r.parent_run_id::text AS parent_run_id,
+                              r.root_run_id::text AS root_run_id,
+                              r.project_id,
+                              r.task_id,
+                              r.state,
+                              r.accepted_at,
+                              r.started_at,
+                              r.finished_at,
+                              COALESCE(u.model, t.canonical_input->>'model') AS model,
+                              u.tokens_in,
+                              u.tokens_out
+                       FROM autonomy_runs r
+                       LEFT JOIN autonomy_tasks t ON t.project_id = r.project_id AND t.task_id = r.task_id
+                       LEFT JOIN (
+                           SELECT run_id,
+                                  MAX(model) FILTER (WHERE model IS NOT NULL AND model <> 'unknown') AS model,
+                                  SUM(CASE WHEN (tokens_in->>'unavailable') = 'false' THEN (tokens_in->>'value')::bigint ELSE 0 END) AS tokens_in,
+                                  SUM(CASE WHEN (tokens_out->>'unavailable') = 'false' THEN (tokens_out->>'value')::bigint ELSE 0 END) AS tokens_out
+                           FROM autonomy_usage
+                           GROUP BY run_id
+                       ) u ON u.run_id = r.run_id
+                       {where_sql}
+                       ORDER BY r.accepted_at DESC
+                       LIMIT 120""",
+                    tuple(params),
+                ).fetchall()
+                pool_rows = conn.execute(
+                    """SELECT model,
+                              SUM(CASE WHEN (tokens_in->>'unavailable') = 'false' THEN (tokens_in->>'value')::bigint ELSE 0 END)
+                            + SUM(CASE WHEN (tokens_out->>'unavailable') = 'false' THEN (tokens_out->>'value')::bigint ELSE 0 END) AS tot
+                       FROM autonomy_usage
+                       WHERE observed_at >= now() - interval '7 days'
+                       GROUP BY model"""
+                ).fetchall()
+                pool_weekly = {}
+                for pr in pool_rows:
+                    m = str((pr["model"] if isinstance(pr, dict) else pr[0]) or "").lower()
+                    t = int((pr["tot"] if isinstance(pr, dict) else pr[1]) or 0)
+                    if m.startswith("gemini"):
+                        pk = "Gemini Models"
+                    elif m.startswith("claude"):
+                        pk = "Claude and GPT models"
+                    elif m.startswith("gpt-") or "codex" in m or "luna" in m or "sol" in m:
+                        pk = "OpenAI Codex / Luna (Plus)"
+                    else:
+                        pk = "other"
+                    pool_weekly[pk] = pool_weekly.get(pk, 0) + t
+            return projects, {"runs": [dict(r) for r in rows]}, pool_weekly
+
+        projects, metrics, pool_weekly = await run_in_threadpool(_load_rich_metrics)
+        quota, external = await run_in_threadpool(load_yoga_observations)
+        return HTMLResponse(
+            render_panel(
+                project_id, task_id, run_id, metrics, quota, external,
+                projects=projects, pool_weekly_tokens=pool_weekly,
+            ),
+            headers=headers,
+        )
+
     app.add_api_route("/approvals-ui", approvals_index, methods=["GET"])
     app.add_api_route("/approvals-ui/", approvals_index, methods=["GET"])
     app.add_api_route("/approvals-ui/decide", approvals_decide, methods=["POST"])
+    app.add_api_route("/approvals-ui/telemetry", telemetry_index, methods=["GET"])
