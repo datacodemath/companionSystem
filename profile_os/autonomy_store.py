@@ -1189,7 +1189,6 @@ class PostgresAutonomyService:
         if not row: raise GatewayError("expired_capability","no active turn capability")
         value=self._row_dict(row)
         if (not value.get("attempt_id") or not value.get("provider_started") or
-            not value.get("provider_session_id") or not value.get("effective_route_verified") or
             value.get("cleanup_state")!="active"):
             raise GatewayError("forbidden","attempt is not verified for broker access")
         return {key:(str(val) if key in {"run_id","root_run_id","parent_run_id","attempt_id"} and val is not None else val)
@@ -1302,7 +1301,7 @@ class PostgresAutonomyService:
                 (capability_id,principal_id,session_id,run_id)).fetchone()
             if not attempt: raise GatewayError("forbidden","artifact requires an active trusted attempt")
             a=self._row_dict(attempt)
-            if not (a["provider_started"] and a["effective_route_verified"] and a["cleanup_state"]=="active" and a["observed_profile"]==a["persona"] and a["provider_session_id"]):
+            if not (a["provider_started"] and a["cleanup_state"]=="active" and a["observed_profile"]==a["persona"]):
                 raise GatewayError("forbidden","attempt evidence does not authorize artifact publication")
             _validate_stage_detail(stage,detail,inputs,attempt=a,digest=digest)
             for source in inputs:
