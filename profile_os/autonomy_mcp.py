@@ -59,6 +59,15 @@ ID = {"type": "string", "minLength": 1}
 UUID_STR = {"type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"}
 KEY = {"type": "string", "minLength": 1, "maxLength": 128}
 STATE = {"enum": ["accepted", "queued", "running", "waiting", "awaiting_approval", "succeeded", "partial", "blocked", "failed", "cancelling", "cancelled", "uncertain"]}
+ROUTING_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "mode": {"enum": ["exact", "equivalent", "category"]},
+        "category": {"type": "string", "minLength": 1, "maxLength": 32},
+    },
+    "required": ["mode"],
+    "additionalProperties": False,
+}
 WHEN = {"oneOf": [
     {"type": "object", "properties": {"at": {"type": "string", "format": "date-time", "pattern": "Z$"}}, "required": ["at"], "additionalProperties": False},
     {"type": "object", "properties": {"cron": {"type": "string", "minLength": 1}, "timezone": {"const": "UTC"}}, "required": ["cron", "timezone"], "additionalProperties": False},
@@ -72,7 +81,7 @@ def _tool(name: str, properties: dict[str, Any], required: list[str], descriptio
 
 
 AUTONOMY_TOOLS = [
-    _tool("submit_task", {"project_id": ID, "persona": ID, "task": TASK_SCHEMA,
+    _tool("submit_task", {"project_id": ID, "persona": ID, "task": TASK_SCHEMA, "routing": ROUTING_SCHEMA,
                           "approval": {"type": "object", "properties": {
                               "commission": {"type": "object"}, "signature": ID},
                               "required": ["commission", "signature"], "additionalProperties": False},
@@ -80,6 +89,7 @@ AUTONOMY_TOOLS = [
                           "request_key": KEY, "expected_version": {"type": "integer", "minimum": 1}},
           ["project_id", "persona", "task", "request_key"], "Durably admit an authorized root task and return immediately."),
     _tool("spawn_subtask", {"parent_run_id": ID, "persona": ID, "task": TASK_SCHEMA,
+                            "routing": ROUTING_SCHEMA, "delegate": {"type": "boolean"},
                             "depends_on": {"type": "array", "items": ID, "uniqueItems": True},
                             "handoff_refs":{"type":"array","maxItems":8,"uniqueItems":True,"items":{"type":"string","pattern":"^[0-9a-f]{64}$"}},
                             "request_key": KEY},
@@ -158,10 +168,17 @@ _VALIDATORS = {t["name"]: Draft202012Validator(t["inputSchema"]) for t in AUTONO
 class GatewayError(Exception):
     """Safe typed error suitable for MCP structured output."""
 
-    def __init__(self, code: str, detail: str):
+    def __init__(self, code: str, detail: str, *, routing: dict[str, Any] | None = None):
         super().__init__(detail)
         self.code = code
         self.detail = detail
+        self.routing = routing
+
+    def to_dict(self) -> dict[str, Any]:
+        error: dict[str, Any] = {"code": self.code, "detail": self.detail}
+        if self.routing is not None:
+            error["routing"] = self.routing
+        return error
 
 
 class AutonomyService(Protocol):
@@ -171,10 +188,12 @@ class AutonomyService(Protocol):
                   persona: str | None = None) -> None: ...
     def submit_task(self, principal_id: str, project_id: str, persona: str,
                     task: TaskInput, request_key: str, expected_version: int | None,
-                    *, approval: dict | None = None, depends_on: list[str] | None = None) -> dict: ...
+                    *, approval: dict | None = None, depends_on: list[str] | None = None,
+                    routing: dict | None = None) -> dict: ...
     def spawn_subtask(self, principal_id: str, parent_run_id: str, persona: str,
                       task: TaskInput, depends_on: list[str], request_key: str,
-                      turn_capability: str | None, caller_session_id: str | None) -> dict: ...
+                      turn_capability: str | None, caller_session_id: str | None, *,
+                      routing: dict | None = None, delegate: bool = True) -> dict: ...
     def get_run_status(self, principal_id: str, run_id: str) -> dict: ...
     def list_runs(self, principal_id: str, **filters: Any) -> dict: ...
     def get_result(self, principal_id: str, run_id: str, digest: str | None,
@@ -253,6 +272,8 @@ class AutonomyMCPGateway:
                 )
                 self.service.authorize(principal_id, args["project_id"], "submit", args["persona"])
             extra_submit_kwargs: dict[str, Any] = {}
+            if "routing" in args:
+                extra_submit_kwargs["routing"] = args["routing"]
             if "approval" in args:
                 extra_submit_kwargs["approval"] = args["approval"]
             if "depends_on" in args and "depends_on" in inspect.signature(self.service.submit_task).parameters:
@@ -271,10 +292,12 @@ class AutonomyMCPGateway:
                           if session_bound else self.turn_capability(principal_id,args["parent_run_id"]))
             if capability is None:
                 raise GatewayError("expired_capability", "no active turn capability for this parent")
+            spawn_kwargs = {key: args[key] for key in ("routing", "delegate") if key in args}
             return self.service.spawn_subtask(principal_id,args["parent_run_id"],args["persona"],
                 args["task"],args["depends_on"],args["request_key"],capability,
                 **({"caller_session_id":caller_session_id} if session_bound else {}),
-                **({"handoff_refs":args.get("handoff_refs",[])} if "handoff_refs" in inspect.signature(self.service.spawn_subtask).parameters else {}))
+                **({"handoff_refs":args.get("handoff_refs",[])} if "handoff_refs" in inspect.signature(self.service.spawn_subtask).parameters else {}),
+                **spawn_kwargs)
         if name == "schedule_task":
             if args["task"].parent_id is not None:
                 raise GatewayError("invalid_input", "scheduled TaskInput.parent_id must be null")

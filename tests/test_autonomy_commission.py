@@ -21,12 +21,13 @@ TaskInput = run_path(os.environ.get(
 ))["TaskInput"]
 
 
-def example(*, now=None):
+def example(*, now=None, engineering_root=False):
     now = now or datetime.now(timezone.utc)
     root = TaskInput(task_id="signed-review-001", objective="Confirm the baseline",
         deliverable="Reviewable patch and tests", acceptance_criteria=["Tests pass"],
         repository="example/fixture", branch="review/fixture", base_commit="a" * 40,
-        model="gpt-6-sol", reasoning_effort="low", allowed_actions=["spawn_subtask"],
+        model="gpt-6-sol", reasoning_effort="low",
+        allowed_actions=["spawn_subtask", "engineering"] if engineering_root else ["spawn_subtask"],
         constraints=["Keep the prior revision recoverable"])
     engineer = {"model": "gpt-6-luna", "reasoning_effort": "low"}
     manager = {"model": root.model, "reasoning_effort": root.reasoning_effort}
@@ -43,7 +44,7 @@ def example(*, now=None):
         "deadline_utc": (now + timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "max_tasks": 2, "max_provider_turns": 2,
         "roles": {
-            "coordinator": {**manager, "engineering": False, "delegates_to": ["builder"]},
+            "coordinator": {**manager, "engineering": engineering_root, "delegates_to": ["builder"]},
             "builder": {**engineer, "engineering": True, "delegates_to": []},
             "other": {**manager, "engineering": False, "delegates_to": []},
         },
@@ -71,10 +72,17 @@ def child_of(parent, **overrides):
     })
 
 
-def test_signed_manager_can_delegate_exact_luna_leaf_and_page_shows_effective_scope():
+def test_signed_manager_can_delegate_only_effective_authority():
     root, policy, data, owner = example()
     approval = verify(root, policy, signed(data, owner))
-    authorize_child(approval, policy, "coordinator", root, "builder", child_of(root))
+    with pytest.raises(GatewayError, match="parent"):
+        authorize_child(approval, policy, "coordinator", root, "builder", child_of(root))
+    engineering_root = root.model_copy(update={"allowed_actions": ["spawn_subtask", "engineering"]})
+    data["root_task"] = engineering_root.model_dump(mode="json")
+    data["roles"]["coordinator"]["engineering"] = True
+    engineering_approval = verify(engineering_root, policy, signed(data, owner))
+    authorize_child(engineering_approval, policy, "coordinator", engineering_root, "builder",
+                    child_of(engineering_root))
     page = authorization_page(approval)
     for text in (root.objective, root.deliverable, root.repository, root.base_commit,
                  approval.deadline_utc, "2 provider turns", "gpt-6-luna", "Trusted publication"):
@@ -146,7 +154,7 @@ def test_commission_does_not_opt_in_an_agy_route():
     ({}, "other"),
 ])
 def test_child_cannot_exceed_approved_parent_target_role_or_operations(overrides, persona):
-    root, policy, data, owner = example()
+    root, policy, data, owner = example(engineering_root=True)
     with pytest.raises(GatewayError, match="exceed"):
         authorize_child(verify(root, policy, signed(data, owner)), policy,
                         "coordinator", root, persona, child_of(root, **overrides))

@@ -27,7 +27,16 @@ Una puntuación corresponde al esfuerzo evaluado. Cuando falte evidencia para un
 - **Equivalente.** Preferir la combinación solicitada y permitir otra de inteligencia comparable. Ejemplo de aceptación propuesto: Luna Max agotado puede pasar a Helium Low si el registro confirma la equivalencia.
 - **Por categoría.** Elegir una combinación apta según capacidades, disponibilidad, presupuesto y coste de oportunidad.
 
-Resolver categorías y alias antes del despacho. Registrar petición, decisión, motivo de sustitución y ejecución observada. Quedan por decidir la tolerancia de equivalencia y el comportamiento predeterminado de una petición sin modalidad explícita.
+Resolver categorías y alias antes del despacho. Registrar petición, decisión, motivo de sustitución y ejecución observada. La implementación usa selección exacta por defecto y la tolerancia de 3 puntos del registro. En
+`submit_task` y `spawn_subtask`, envía `routing: {"mode": "equivalent"}` para aceptar una
+sustitución o `routing: {"mode": "category", "category": "media-alta"}` sin modelo ni
+esfuerzo para elegir por categoría. La política del proyecto debe declarar
+`available_pools` para permitir estas opciones. La lista refleja la configuración
+del proyecto. La confirmación del cupo y de la ejecución efectiva sigue en el ejecutor.
+Un error de ruta exacta puede incluir `error.routing.fallback_hint` con una
+alternativa elegible y el parámetro para reintentar. Las comisiones firmadas conservan
+su ruta exacta. La ingeniería sigue vinculada al ejecutor Codex mientras el paquete
+de ejecución autorice únicamente sus destinos.
 
 ## 3. Ciclo de la raíz
 
@@ -44,6 +53,14 @@ Probar árboles anidados, reintentos, cancelación y dos raíces competidoras. V
 ## 5. Permisos
 
 La raíz hereda la autoridad del proyecto. Cada hijo hereda los permisos efectivos del padre y puede recibir restricciones adicionales, transitivas. El caso habitual «hazlo tú» se expresa con `delegate: false`. Ningún descendiente recupera un permiso retirado. Autonomy aplica estas reglas al admitir y ejecutar, con independencia del modelo.
+En `spawn_subtask`, omitir `task.allowed_actions` hereda los permisos del padre.
+Una lista explícita los limita y `delegate: false` retira `spawn_subtask` del hijo.
+La matriz firmada sigue limitando el rol de cada hijo.
+
+La política `protected_branches` aplica a todo el proyecto.
+`protected_branches_by_repo` añade patrones por repositorio, por ejemplo
+`{"datacodemath/companionSystem": ["inner-garden-*"]}`. Los patrones se
+aplican a nombres de rama normalizados, incluidos los refs bajo `refs/heads/`.
 
 Conservar la trazabilidad hasta la raíz, las restricciones de la comisión firmada y el ámbito de proyecto. Verificar que la sustitución de modelo conserva la autoridad efectiva y respeta los límites deliberados sobre proveedores y destino de datos.
 

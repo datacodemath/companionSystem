@@ -102,6 +102,9 @@ def test_signed_commission_reuses_root_budget_launch_fence_and_subtree_cancel(
     svc, connect, _ = service
     _, policy, data, key = example()
     root = CanonicalTaskInput.model_validate(data["root_task"])
+    root = root.model_copy(update={"allowed_actions": ["spawn_subtask", "engineering"]})
+    data["root_task"] = root.model_dump(mode="json")
+    data["roles"]["coordinator"]["engineering"] = True
     with connect() as conn:
         conn.execute("UPDATE autonomy_projects SET route_policy=%s WHERE project_id='garden'",
                      (json.dumps(policy),))
@@ -136,7 +139,7 @@ def test_signed_commission_reuses_root_budget_launch_fence_and_subtree_cancel(
     })
     packet = envelope["authorized_packet"]
     assert envelope["admitted"] and envelope["project_version_read"] == 1
-    assert packet["commission"]["engineering"] is False
+    assert packet["commission"]["engineering"] is True
     assert packet["commission"]["child_routes"]["builder"]["model"] == "gpt-6-luna"
     assert [item["profile_id"] for item in packet["available_personas"]] == ["builder"]
     svc.verify_turn_capability = lambda *_: {"capability_id": "cap-1", "turn_id": 0}
@@ -237,9 +240,55 @@ def test_signed_commission_reuses_root_budget_launch_fence_and_subtree_cancel(
     assert svc.get_project("owner", "garden", 1)["version"] == 1
 
 
-def admit(svc, key="key", task_id="root", objective="write"):
-    parsed=CanonicalTaskInput.model_validate({**task(task_id),"objective":objective})
+def admit(svc, key="key", task_id="root", objective="write", *, may_delegate=False):
+    parsed=CanonicalTaskInput.model_validate({
+        **task(task_id), "objective": objective,
+        "allowed_actions": ["spawn_subtask"] if may_delegate else [],
+    })
     return svc.submit_task("owner","garden","trace",parsed,key,1)
+
+
+
+def test_child_dispatch_persists_narrowed_authority_and_blocks_grandchild(service):
+    svc, connect, _ = service
+    root_task = CanonicalTaskInput.model_validate({
+        **task("permission-root"), "allowed_actions": ["spawn_subtask", "read_reference"],
+    })
+    root = svc.submit_task("owner", "garden", "trace", root_task, "permission-root", 1)
+    svc.verify_turn_capability = lambda *_: {"capability_id": "test-cap", "turn_id": 0}
+    with connect() as conn:
+        conn.execute("UPDATE autonomy_runs SET state='running' WHERE run_id=%s", (root["run_id"],))
+        conn.execute(
+            "UPDATE autonomy_projects SET route_policy=route_policy || %s::jsonb WHERE project_id='garden'",
+            (json.dumps({"available_pools": ["agy_gemini"]}),),
+        )
+    child_task = CanonicalTaskInput.model_validate({
+        **task("permission-child", root_task.task_id), "model": "gpt-6-luna", "reasoning_effort": "max",
+        "hydration_mode": "conversation",
+        "allowed_actions": ["spawn_subtask", "read_reference"],
+    })
+    unauthorized = child_task.model_copy(update={"allowed_actions": ["publish_engineering"]})
+    with pytest.raises(GatewayError, match="parent's authority"):
+        svc.spawn_subtask("owner", root["run_id"], "trace", unauthorized, [], "permission-child", "valid",
+                          delegate=False)
+    with pytest.raises(GatewayError) as exact:
+        svc.spawn_subtask("owner", root["run_id"], "trace", child_task, [], "permission-child", "valid",
+                          delegate=False)
+    assert exact.value.routing["fallback_hint"]["routing"] == {"mode": "equivalent"}
+    child = svc.spawn_subtask("owner", root["run_id"], "trace", child_task, [], "permission-child", "valid",
+                              routing={"mode": "equivalent"}, delegate=False)
+    with connect() as conn:
+        saved = conn.execute("SELECT canonical_input FROM autonomy_tasks WHERE task_id=%s",
+                             (child_task.task_id,)).fetchone()["canonical_input"]
+        conn.execute("UPDATE autonomy_runs SET state='running' WHERE run_id=%s", (child["run_id"],))
+    assert saved["allowed_actions"] == ["read_reference"]
+    assert saved["model"] == child["routing"]["resolved"]["runtime_id"] == "gemini-helium"
+    assert saved["reasoning_effort"] == "low"
+    grandchild = CanonicalTaskInput.model_validate({
+        **task("permission-grandchild", child_task.task_id), "allowed_actions": ["spawn_subtask"],
+    })
+    with pytest.raises(GatewayError, match="parent task has no spawn_subtask permission"):
+        svc.spawn_subtask("owner", child["run_id"], "trace", grandchild, [], "permission-grandchild", "valid")
 
 
 def bound_usage_receipt(calls,session_id="session"):
@@ -321,7 +370,7 @@ def test_artifact_evidence_projection_uses_attempt_identity_and_exact_artifact_b
 def test_committed_partial_turn_delivers_only_explicit_handoff_artifacts(service):
     from types import SimpleNamespace
     svc,connect,_=service
-    root=admit(svc)
+    root=admit(svc, may_delegate=True)
     svc.verify_turn_capability=lambda principal,parent,token:{"capability_id":"cap-1","turn_id":1} \
         if (principal,parent,token)==("owner",root["run_id"],"valid") else None
     with connect() as conn:
@@ -1694,7 +1743,7 @@ def test_committed_cas_loser_replay_preserves_empty_child_result_with_staged_bro
     svc,connect,_=service
     live=PostgresAutonomyService(connect,canonical_task_model=CanonicalTaskInput,
         canonical_output_model=_MODULE.TaskOutput,fixture_receipts_allowed=False)
-    run=admit(svc,"committed-cas-replay")
+    run=admit(svc,"committed-cas-replay",may_delegate=True)
     activity_id="native-cas-loser-activity"
     coordinator_id="native-cas-loser-coordinator"
     attempt_id=str(uuid.uuid5(uuid.NAMESPACE_URL,f"autonomy-attempt:{activity_id}"))
@@ -3263,7 +3312,7 @@ def test_zero_attempt_cancelling_child_fails_closed_when_native_not_terminal_or_
 def _stage_native_dispatch_child(svc, connect):
     from types import SimpleNamespace
 
-    root = admit(svc)
+    root = admit(svc, may_delegate=True)
     svc._record_root_binding(root["run_id"], "parent-coordinator")
     with connect() as conn:
         conn.execute("UPDATE autonomy_runs SET state='running' WHERE run_id=%s", (root["run_id"],))

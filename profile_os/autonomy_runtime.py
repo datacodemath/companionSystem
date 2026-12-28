@@ -8,6 +8,7 @@ existing implementation, while autonomy_project_grants are the explicit bridge.
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import logging
 import os
@@ -16,7 +17,7 @@ import uuid
 from typing import Any
 
 from fastapi import FastAPI, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from .autonomy_mcp import (
@@ -151,12 +152,15 @@ def _create_autonomy_mcp_app(
                 )
                 return _rpc_result(request_id, _tool_result(value))
             except GatewayError as exc:
+                content = exc.detail
+                if exc.routing and exc.routing.get("fallback_hint"):
+                    content += "\nFallback hint: " + json.dumps(exc.routing["fallback_hint"])
                 return _rpc_result(
                     request_id,
                     {
-                        "content": [{"type": "text", "text": exc.detail}],
+                        "content": [{"type": "text", "text": content}],
                         "isError": True,
-                        "structuredContent": {"error": {"code": exc.code, "detail": exc.detail}},
+                        "structuredContent": {"error": exc.to_dict()},
                     },
                 )
             except (KeyError, TypeError, ValueError) as exc:
@@ -278,11 +282,31 @@ def _create_autonomy_mcp_app(
                     "not_found": 404,
                     "conflict": 409,
                     "invalid_input": 400,
+                    "route_unavailable": 409,
                 }
-                return JSONResponse(
-                    {"error": {"code": exc.code, "detail": exc.detail}},
-                    status_code=status_map.get(exc.code, 400),
-                )
+                status = status_map.get(exc.code, 400)
+                if exc.routing and "text/html" in request.headers.get("accept", ""):
+                    hint = exc.routing.get("fallback_hint")
+                    alternative = ""
+                    if hint:
+                        candidate = hint["candidate"]
+                        model = html.escape(candidate["model"])
+                        effort = html.escape(candidate["effort"])
+                        alternative = (
+                            f"<p>Eligible equivalent: <strong>{model} / {effort}</strong>. "
+                            "To allow substitution, retry with equivalent routing.</p>"
+                        )
+                    payload = html.escape(json.dumps(exc.to_dict(), indent=2))
+                    return HTMLResponse(
+                        '<!doctype html><html lang="en"><meta charset="utf-8">'
+                        '<title>Autonomy route unavailable</title>'
+                        f"<h1>Autonomy route unavailable</h1><p>{html.escape(exc.detail)}</p>"
+                        f"{alternative}<details><summary>Routing details</summary><pre>{payload}</pre></details>",
+                        status_code=status,
+                        headers={"Cache-Control": "no-store", "Vary": "Accept",
+                                 "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'"},
+                    )
+                return JSONResponse({"error": exc.to_dict()}, status_code=status)
             except (KeyError, TypeError, ValueError) as exc:
                 return JSONResponse(
                     {"error": {"code": "invalid_input", "detail": str(exc)}},

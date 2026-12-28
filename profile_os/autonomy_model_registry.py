@@ -9,9 +9,10 @@ Implements Sections 1, 2, and 5 of docs/autonomy/PLAN-DE-ENRUTAMIENTO.md:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Literal
+from typing import Any, Callable, Iterable, Literal
 
 RoutingMode = Literal["exact", "equivalent", "category"]
+MODEL_ALIASES = {"mid": "gpt-6.2-sol"}
 
 EFFORT_ALIASES: dict[str, str] = {
     "min": "minimal",
@@ -83,6 +84,8 @@ class RouteDecision:
                     "executor": self.resolved.executor,
                     "intelligence_index": self.resolved.intelligence_index,
                     "category": self.resolved.category,
+                    "source": self.resolved.source,
+                    "observed_at": self.resolved.observed_at,
                 }
                 if self.resolved is not None
                 else None
@@ -92,6 +95,10 @@ class RouteDecision:
             "reason": self.reason,
             "blocked": self.blocked,
         }
+
+
+def normalize_model(model: str | None) -> str | None:
+    return MODEL_ALIASES.get(model, model)
 
 
 def normalize_effort(effort: str | None) -> str | None:
@@ -128,6 +135,15 @@ def classify_intelligence_index(score: float | None) -> str:
 
 DEFAULT_REGISTRY: tuple[ModelEffortEntry, ...] = (
     # OpenAI / Codex pool
+    ModelEffortEntry(
+        model="gpt-6-luna",
+        effort="low",
+        provider="openai",
+        runtime_id="gpt-6-luna",
+        pool="openai_codex",
+        executor="codex",
+        capabilities=frozenset({"reasoning", "coding", "engineering", "orchestration"}),
+    ),
     ModelEffortEntry(
         model="gpt-6-luna",
         effort="max",
@@ -221,7 +237,7 @@ DEFAULT_REGISTRY: tuple[ModelEffortEntry, ...] = (
         model="gemini-neon",
         effort="low",
         provider="google",
-        runtime_id="gemini-neon",
+        runtime_id="gemini-4-neon-low",
         pool="agy_gemini",
         executor="agy",
         intelligence_index=43.0,
@@ -255,8 +271,9 @@ class ModelRegistry:
 
     def lookup(self, model: str, effort: str) -> ModelEffortEntry | None:
         norm_effort = normalize_effort(effort)
+        norm_model = normalize_model(model)
         for entry in self._entries:
-            if entry.model == model and entry.effort == norm_effort:
+            if norm_model in {entry.model, entry.runtime_id} and entry.effort == norm_effort:
                 return entry
         return None
 
@@ -270,6 +287,7 @@ class ModelRegistry:
         required_capabilities: Iterable[str] = (),
         available_pools: Iterable[str] | None = None,
         equivalence_tolerance: float = 3.0,
+        route_allowed: Callable[[ModelEffortEntry], bool] | None = None,
     ) -> RouteDecision:
         norm_effort = normalize_effort(effort)
         norm_category = normalize_category(category)
@@ -286,7 +304,7 @@ class ModelRegistry:
         def is_usable(entry: ModelEffortEntry) -> bool:
             if avail is not None and entry.pool not in avail:
                 return False
-            return req_caps.issubset(entry.capabilities)
+            return req_caps.issubset(entry.capabilities) and (route_allowed is None or route_allowed(entry))
 
         if mode == "category":
             if not norm_category:

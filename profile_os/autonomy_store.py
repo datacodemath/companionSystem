@@ -26,10 +26,12 @@ from .autonomy_maintenance import (
 )
 from .autonomy_mcp import GatewayError, TaskInput
 from .autonomy_checkpoint import CommitTurnOutcome, proposal_hash
+from .autonomy_dispatch import select_dispatch_route
+from .autonomy_model_registry import inherit_permissions
 from .autonomy_commission import (CODEX_PROVIDER_DESTINATIONS, DELEGATE, ENGINEERING, PUBLISH, V2, may_publish,
                                   PRIVATE_BROKER_URL, Commission, authorize_child,
                                   authorize_task, is_unattended_feature_branch,
-                                  reject_unsigned_protected_task, verify_root)
+                                  reject_unsigned_protected_task, role_actions, verify_root)
 
 _LOGGER = logging.getLogger(__name__)
 from .autonomy_interaction import (
@@ -642,14 +644,9 @@ class PostgresAutonomyService:
         return profile_mode if profile_mode in {"actor", "editor", "conversation", "workbench"} else None
 
     @staticmethod
-    def _resolve_route(task: Any, policy: dict[str,Any]) -> Any:
-        from .autonomy_model_registry import normalize_effort
-        model=task.model or policy.get("default_model")
-        effort=normalize_effort(task.reasoning_effort or policy.get("default_reasoning_effort"))
-        route = {"model": model, "reasoning_effort": effort}
-        if not model or not effort or not project_allows_route(policy, route):
-            raise GatewayError("forbidden","requested model/effort route is not approved for this project")
-        return task.__class__.model_validate({**task.model_dump(mode="json"),"model":model,"reasoning_effort":effort})
+    def _resolve_route(task: Any, policy: dict[str, Any]) -> Any:
+        resolved, _ = select_dispatch_route(task, policy)
+        return resolved
 
     @staticmethod
     def _command(conn: Any, principal: str, operation: str, key: str, payload_hash: str) -> dict | None:
@@ -790,7 +787,7 @@ class PostgresAutonomyService:
 
     def submit_task(self, principal_id: str, project_id: str, persona: str, task: TaskInput,
                     request_key: str, expected_version: int | None, *, approval: dict | None = None,
-                    depends_on: list[str] | None = None) -> dict:
+                    depends_on: list[str] | None = None, routing: dict | None = None) -> dict:
         dep_list = list(depends_on or [])
         if dep_list:
             if len(dep_list) > 16 or len(dep_list) != len(set(dep_list)):
@@ -816,6 +813,8 @@ class PostgresAutonomyService:
                    "expected_version": expected_version}
         if approval is not None:
             payload["approval"] = approval
+        if routing is not None:
+            payload["routing"] = routing
         if dep_list:
             payload["depends_on"] = dep_list
         digest = canonical_hash(payload)
@@ -829,16 +828,16 @@ class PostgresAutonomyService:
             environment, version, route_policy = self._active_project(conn, project_id)
             if expected_version is not None and expected_version != version:
                 raise GatewayError("conflict", f"expected project version {expected_version}; current version is {version}")
-            task=self._resolve_route(task,route_policy)
-            if (getattr(task, "hydration_mode", None) == "workbench"
-                    and not getattr(task, "allowed_actions", None)
-                    and is_unattended_feature_branch(getattr(task, "branch", None), route_policy)):
-                task = task.__class__.model_validate({**task.model_dump(mode="json"), "allowed_actions": [ENGINEERING, PUBLISH]})
+            if (approval is None and task.hydration_mode == "workbench"
+                    and not task.allowed_actions
+                    and is_unattended_feature_branch(task.branch, route_policy, repository=task.repository)):
+                task = task.model_copy(update={"allowed_actions": [ENGINEERING, PUBLISH]})
+            task, route_decision = select_dispatch_route(task, route_policy, routing, signed=approval is not None)
             commission = None
             awaiting_approval_reason = None
             if approval is None:
                 try:
-                    reject_unsigned_protected_task(task.allowed_actions, route_policy, branch=task.branch)
+                    reject_unsigned_protected_task(task.allowed_actions, route_policy, branch=task.branch, repository=task.repository)
                 except GatewayError as exc:
                     if exc.code != "forbidden":
                         raise
@@ -894,7 +893,7 @@ class PostgresAutonomyService:
                     (json.dumps(approval), commission.deadline, commission.max_tasks,
                      commission.max_provider_turns, str(run_id)))
             deadline=conn.execute("SELECT deadline_at FROM autonomy_root_budgets WHERE root_run_id=%s",(str(run_id),)).fetchone()["deadline_at"].isoformat()
-            response = {"run_id": str(run_id), "task_id": task_id, "project_id": project_id, "state": initial_state}
+            response = {"run_id": str(run_id), "task_id": task_id, "project_id": project_id, "state": initial_state, "routing": route_decision}
             if awaiting_approval_reason:
                 response["approval_reason"] = awaiting_approval_reason
                 response["requires_totp"] = True
@@ -909,7 +908,8 @@ class PostgresAutonomyService:
 
     def spawn_subtask(self, principal_id: str, parent_run_id: str, persona: str, task: TaskInput,
                       depends_on: list[str], request_key: str, turn_capability: str | None,
-                      caller_session_id: str | None = None, handoff_refs: list[str] | None = None) -> dict:
+                      caller_session_id: str | None = None, handoff_refs: list[str] | None = None,
+                      *, routing: dict | None = None, delegate: bool = True) -> dict:
         if not turn_capability:
             raise GatewayError("expired_capability", "active turn capability required")
         capability = self._check_turn_capability(principal_id,parent_run_id,turn_capability,caller_session_id)
@@ -920,6 +920,13 @@ class PostgresAutonomyService:
                 or any(not isinstance(ref,str) or not re.fullmatch(r"[0-9a-f]{64}",ref) for ref in handoff_refs)):
             raise GatewayError("invalid_input","partial-turn handoff references must be up to eight unique SHA-256 digests")
         payload = {"parent_run_id": parent_run_id, "persona": persona, "task": task.model_dump(mode="json"), "depends_on": depends_on,"handoff_refs":handoff_refs}
+        requested_actions = task.allowed_actions if "allowed_actions" in task.model_fields_set else None
+        if requested_actions is None:
+            payload["inherit_actions"] = True
+        if not delegate:
+            payload["delegate"] = False
+        if routing is not None:
+            payload["routing"] = routing
         digest = canonical_hash(payload)
         with self.connect() as conn:
             fence = read_fence(conn, lock="shared")
@@ -938,6 +945,13 @@ class PostgresAutonomyService:
             project_id, root_run_id, _ptask, state, version, parent_task_id, admission_closed = row
             if state not in {"running", "waiting"} or admission_closed or task.parent_id != parent_task_id:
                 raise GatewayError("forbidden", "parent task or active run does not match")
+            parent_task = conn.execute(
+                "SELECT canonical_input,persona FROM autonomy_tasks WHERE task_id=%s AND project_id=%s",
+                (parent_task_id, project_id),
+            ).fetchone()
+            parent_input = task.__class__.model_validate(parent_task["canonical_input"])
+            if DELEGATE not in parent_input.allowed_actions:
+                raise GatewayError("forbidden", "parent task has no spawn_subtask permission")
             conn.execute("SELECT run_id FROM autonomy_runs WHERE run_id=%s FOR UPDATE", (root_run_id,))
             task_count = conn.execute("SELECT count(*) FROM autonomy_runs WHERE root_run_id=%s", (root_run_id,)).fetchone()
             total = task_count[0] if not isinstance(task_count, dict) else next(iter(task_count.values()))
@@ -980,30 +994,36 @@ class PostgresAutonomyService:
                     f"and cannot run hydration_mode='workbench' (no shell or repository checkout in {effective_mode!r} mode). "
                     f"Use hydration_mode={effective_mode!r} or ask the Product Owner to enable workbench mode for this project.",
                 )
-            task=self._resolve_route(task,route_policy)
-            if (getattr(task, "hydration_mode", None) == "workbench"
-                    and not getattr(task, "allowed_actions", None)
-                    and is_unattended_feature_branch(getattr(task, "branch", None), route_policy)):
-                task = task.__class__.model_validate({**task.model_dump(mode="json"), "allowed_actions": [ENGINEERING, PUBLISH]})
+            inherited = inherit_permissions(parent_input.allowed_actions, requested_actions, delegate=delegate)
+            if requested_actions is not None:
+                withheld = set(requested_actions).difference(inherited)
+                if not delegate:
+                    withheld.discard(DELEGATE)
+                if withheld:
+                    raise GatewayError("forbidden", "requested actions exceed the parent's authority")
             approval=conn.execute("SELECT commission FROM autonomy_root_budgets WHERE root_run_id=%s",
                                   (root_run_id,)).fetchone()["commission"]
+            commission = Commission.model_validate(approval["commission"]) if approval is not None else None
+            if commission is not None and requested_actions is None:
+                role = commission.roles.get(persona)
+                if role is None:
+                    raise GatewayError("forbidden", "child role is outside the commission")
+                inherited = inherit_permissions(inherited, role_actions(commission, role, inherited))
+            task = task.model_copy(update={"allowed_actions": inherited})
+            task, route_decision = select_dispatch_route(task, route_policy, routing, signed=commission is not None)
             root_hi_row = conn.execute(
                 "SELECT human_interaction FROM autonomy_runs WHERE run_id=%s", (root_run_id,)
             ).fetchone()
             root_hi = (root_hi_row["human_interaction"] if isinstance(root_hi_row, dict) else root_hi_row[0]) if root_hi_row else None
             if isinstance(root_hi, str):
                 root_hi = json.loads(root_hi)
-            if approval is None:
+            if commission is None:
                 if not is_privileged_approved(
                     root_hi, repository=getattr(task, "repository", None), branch=getattr(task, "branch", None)
                 ):
-                    reject_unsigned_protected_task(task.allowed_actions, route_policy, branch=task.branch)
+                    reject_unsigned_protected_task(task.allowed_actions, route_policy, branch=task.branch, repository=task.repository)
             else:
-                commission = Commission.model_validate(approval["commission"])
-                parent_task = conn.execute("SELECT canonical_input,persona FROM autonomy_tasks WHERE task_id=%s",
-                                           (parent_task_id,)).fetchone()
-                authorize_child(commission, route_policy, parent_task["persona"],
-                    task.__class__.model_validate(parent_task["canonical_input"]), persona, task)
+                authorize_child(commission, route_policy, parent_task["persona"], parent_input, persona, task)
             approved_handoffs=[]
             if handoff_refs:
                 with self.connect() as verify_conn:
@@ -1045,7 +1065,7 @@ class PostgresAutonomyService:
                     raise GatewayError("dependency_failed", "dependency must be a successful result in this project")
                 conn.execute("INSERT INTO autonomy_dependencies(consumer_run_id,producer_run_id,result_hash,consumed_turn) VALUES(%s,%s,%s,%s)",
                              (child_run_id, dep, receipt, capability.get("turn_id", 0)))
-            response = {"run_id": str(child_run_id), "task_id": task.task_id, "project_id": project_id, "state": "accepted"}
+            response = {"run_id": str(child_run_id), "task_id": task.task_id, "project_id": project_id, "state": "accepted", "routing": route_decision}
             conn.execute("INSERT INTO autonomy_commands(principal_id,operation,request_key,payload_hash,run_id,binding_state,response) VALUES(%s,'spawn_subtask',%s,%s,%s,'accepted',%s)",
                          (principal_id, request_key, digest, child_run_id, json.dumps(response)))
             # Child coordinator sees this intent after the enclosing turn's durable commit.
@@ -1708,7 +1728,8 @@ class PostgresAutonomyService:
         commission = None
         if approval is None:
             if not privileged_approved:
-                reject_unsigned_protected_task(original.get("allowed_actions", []), policy, branch=original.get("branch"))
+                reject_unsigned_protected_task(original.get("allowed_actions", []), policy,
+                                               branch=original.get("branch"), repository=original.get("repository"))
         else:
             commission = Commission.model_validate(approval["commission"])
             authorize_task(commission, policy, profile_id,
@@ -1737,6 +1758,7 @@ class PostgresAutonomyService:
         refreshed_version=(refreshed_version["project_version_read"]
                            if isinstance(refreshed_version,dict)
                            else refreshed_version[0]) if refreshed_version else row["project_version_read"]
+        has_delegate_grant = DELEGATE in original.get("allowed_actions", [])
         if profile_mode in {"conversation","workbench"}:
             try: catalog=load_public_companion_catalog()
             except (OSError,ValueError,json.JSONDecodeError) as exc:
@@ -1749,7 +1771,7 @@ class PostgresAutonomyService:
             eligible = profile_modes
             if commission is not None:
                 role = commission.roles[profile_id]
-                eligible = role.delegates_to if DELEGATE in original["allowed_actions"] else []
+                eligible = role.delegates_to if has_delegate_grant else []
                 packet["commission"] = {
                     "root_task_id": commission.root_task["task_id"],
                     "deadline_utc": commission.deadline_utc,
@@ -1769,7 +1791,7 @@ class PostgresAutonomyService:
                         commission, profile_id, self.canonical_task_model.model_validate(original))
                     for child in eligible:
                         packet["commission"]["child_routes"][child]["publication"] = commission.roles[child].publication
-            elif ((is_unattended_feature_branch(task.branch, policy)
+            elif ((is_unattended_feature_branch(task.branch, policy, repository=task.repository)
                    and ENGINEERING in original.get("allowed_actions", []))
                   or (privileged_approved and ENGINEERING in original.get("allowed_actions", []))):
                 packet["commission"] = {
@@ -1801,7 +1823,7 @@ class PostgresAutonomyService:
                 or (
                     commission is None
                     and (
-                        is_unattended_feature_branch(original.get("branch"), policy)
+                        is_unattended_feature_branch(original.get("branch"), policy, repository=original.get("repository"))
                         or privileged_approved
                     )
                     and ENGINEERING in original.get("allowed_actions", [])
@@ -1820,7 +1842,11 @@ class PostgresAutonomyService:
                 "Mode 'workbench' has an isolated repository checkout and shell execution (offline pre-approved Python deps in /opt/autonomy-deps), "
                 "but NO live host quota/provider-capacity API."
             )
-        if remaining_depth == 0:
+        can_delegate = has_delegate_grant and remaining_depth > 0
+        if not has_delegate_grant:
+            remaining_depth = 0
+            cap_notes.append("This task has no spawn_subtask permission.")
+        elif remaining_depth == 0:
             cap_notes.append(
                 "Delegation depth limit reached (4/4); spawn_subtask is unavailable in this turn—complete directly or return status='blocked'."
             )
@@ -1830,6 +1856,7 @@ class PostgresAutonomyService:
             "has_shell_execution": has_workbench,
             "has_live_quota_api": False,
             "can_publish_git": can_publish_git,
+            "can_delegate": can_delegate,
             "delegation_depth": depth_now,
             "max_delegation_depth": 4,
             "remaining_delegation_depth": remaining_depth,
@@ -3434,7 +3461,7 @@ class PostgresAutonomyService:
             self._lock_command(conn,principal_id,"schedule_task",request_key)
             _,version,route_policy=self._active_project(conn,project_id)
             task=self._resolve_route(task,route_policy)
-            reject_unsigned_protected_task(task.allowed_actions, route_policy)
+            reject_unsigned_protected_task(task.allowed_actions, route_policy, branch=task.branch, repository=task.repository)
             payload["task"]=task.model_dump(mode="json")
             existing = conn.execute("SELECT schedule_id,native_trigger_id,enabled,next_fire_at,task_template,when_spec,project_id,persona FROM autonomy_schedules WHERE principal_id=%s AND request_key=%s FOR UPDATE", (principal_id,request_key)).fetchone()
             if existing:
@@ -3490,7 +3517,7 @@ class PostgresAutonomyService:
             task_id=f"schedule-{run_id}"
             task=parsed.__class__.model_validate({**parsed.model_dump(mode="json"),"task_id":task_id,"parent_id":None})
             task=self._resolve_route(task,policy)
-            reject_unsigned_protected_task(task.allowed_actions, policy)
+            reject_unsigned_protected_task(task.allowed_actions, policy, branch=task.branch, repository=task.repository)
             task_json=task.model_dump(mode="json")
             conn.execute("INSERT INTO autonomy_tasks(task_id,project_id,parent_task_id,persona,canonical_input,canonical_input_hash) VALUES(%s,%s,NULL,%s,%s,%s)",(task_id,s["project_id"],s["persona"],json.dumps(task_json),canonical_hash(task_json)))
             conn.execute("INSERT INTO autonomy_runs(run_id,task_id,project_id,root_run_id,project_version_read,state,origin,schedule_id,occurrence_at) VALUES(%s,%s,%s,%s,%s,'accepted','schedule',%s,%s)",(run_id,task_id,s["project_id"],run_id,version,schedule_id,occurrence))
@@ -3834,16 +3861,25 @@ class PostgresAutonomyService:
             if not row: raise GatewayError("forbidden","provider attempt has no root-budget admission")
             run_id=str(row["run_id"])
             _, budget = RootBudgetGuard._lock(conn,run_id)
-            binding = conn.execute("""SELECT t.canonical_input,t.persona,p.route_policy
+            binding = conn.execute("""SELECT t.canonical_input,t.persona,p.route_policy,r.human_interaction,
+                       root.human_interaction AS root_human_interaction
                 FROM autonomy_runs r JOIN autonomy_tasks t USING(task_id,project_id)
-                JOIN autonomy_projects p USING(project_id) WHERE r.run_id=%s AND p.active""",
+                JOIN autonomy_runs root ON root.run_id=r.root_run_id
+                JOIN autonomy_projects p ON p.project_id=r.project_id WHERE r.run_id=%s AND p.active""",
                 (run_id,)).fetchone()
             if not binding:
                 raise GatewayError("forbidden", "provider launch has no active project policy")
             approval = budget["commission"]
             if approval is None:
-                reject_unsigned_protected_task(binding["canonical_input"].get("allowed_actions", []),
-                                         binding["route_policy"])
+                canonical = binding["canonical_input"]
+                target = {"branch": canonical.get("branch"), "repository": canonical.get("repository")}
+                decisions = (binding["human_interaction"], binding["root_human_interaction"])
+                if not any(is_privileged_approved(decision, **target) for decision in decisions):
+                    reject_unsigned_protected_task(canonical.get("allowed_actions", []),
+                                                   binding["route_policy"], **target)
+                route = {"model": canonical.get("model"), "reasoning_effort": canonical.get("reasoning_effort")}
+                if not project_allows_route(binding["route_policy"], route):
+                    raise GatewayError("forbidden", "provider route is no longer approved for this project")
             else:
                 authorize_task(Commission.model_validate(approval["commission"]),
                                binding["route_policy"], binding["persona"],
@@ -3900,9 +3936,9 @@ class PostgresAutonomyService:
                 row_policy = row["route_policy"]
                 if isinstance(row_policy, str):
                     row_policy = json.loads(row_policy)
-                unattended_feature_ok = is_unattended_feature_branch(branch, row_policy)
+                unattended_feature_ok = is_unattended_feature_branch(branch, row_policy, repository=repository)
                 if (not (unattended_feature_ok or privileged_ok)
-                        or ENGINEERING not in task.allowed_actions
+                        or not {ENGINEERING, PUBLISH}.issubset(task.allowed_actions)
                         or (repository, branch) != (task.repository, task.branch)
                         or not base_matches):
                     raise GatewayError("forbidden", "publication requires an active signed engineering attempt")

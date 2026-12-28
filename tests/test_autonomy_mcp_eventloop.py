@@ -107,3 +107,40 @@ def test_turn_token_auth_lookup_does_not_starve_health_request(tmp_path, monkeyp
         assert_health_served_while_call_waits(
             client, started, release, request,
             {"Authorization": "Bearer synthetic-turn-token", "Accept": "application/json"})
+
+
+def test_route_error_exposes_same_hint_to_browser_and_model(tmp_path, monkeypatch):
+    from profile_os.autonomy_mcp import GatewayError
+
+    hint = {"routing": {"mode": "equivalent"},
+            "candidate": {"model": "gemini-helium", "effort": "low"},
+            "reason": "equivalent_substitution"}
+    route_error = GatewayError("route_unavailable", "Exact route unavailable",
+                               routing={"mode": "exact", "blocked": True, "fallback_hint": hint})
+
+    class Gateway:
+        def call(self, *_args):
+            raise route_error
+
+    caller = AuthenticatedCaller(principal_id="fixture-owner", auth_method="test")
+    monkeypatch.setattr(mcp_server, "_authenticate_mcp_caller", lambda *_args: (None, caller))
+    app = _create_autonomy_mcp_app(
+        settings=MCPSettings(auth_required=True, oauth_signing_key="synthetic-test-key",
+                             closeout_code_state_file=str(tmp_path / "closeout.sqlite3")),
+        gateway=Gateway(),
+    )
+    with TestClient(app) as client:
+        request = rpc("tools/call", {"name": "submit_task", "arguments": {}})
+        result = client.post("/mcp", json=request).json()["result"]
+        assert result["isError"]
+        assert result["structuredContent"]["error"]["routing"]["fallback_hint"] == hint
+        assert "gemini-helium" in result["content"][0]["text"]
+
+        payload = {"tool": "submit_task"}
+        api = client.post("/mcp/autonomy", json=payload)
+        assert api.status_code == 409
+        assert api.json()["error"]["routing"]["fallback_hint"] == hint
+        browser = client.post("/mcp/autonomy", json=payload, headers={"Accept": "text/html"})
+        assert browser.status_code == 409
+        assert "gemini-helium / low" in browser.text
+        assert "<details>" in browser.text

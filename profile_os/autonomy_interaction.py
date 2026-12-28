@@ -16,6 +16,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from .autonomy_model_registry import normalize_effort, normalize_model
+
 
 _PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _COMPANION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -30,7 +32,17 @@ def project_allows_route(policy: dict, route: dict) -> bool:
     """Legacy route lists are advisory unless the project explicitly opts in."""
     strict = policy.get("strict_routes", False)
     routes = policy.get("allowed_routes")
-    return strict is False or (strict is True and isinstance(routes, list) and route in routes)
+    if strict is False:
+        return True
+    if strict is not True or not isinstance(routes, list):
+        return False
+    return any(
+        isinstance(candidate, dict) and set(candidate) == {"model", "reasoning_effort"}
+        and isinstance(candidate["model"], str) and isinstance(candidate["reasoning_effort"], str)
+        and normalize_model(candidate["model"]) == normalize_model(route["model"])
+        and normalize_effort(candidate["reasoning_effort"]) == normalize_effort(route["reasoning_effort"])
+        for candidate in routes
+    )
 
 
 def default_project_route_policy() -> dict[str, Any]:

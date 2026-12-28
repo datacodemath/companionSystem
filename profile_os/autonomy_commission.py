@@ -7,10 +7,9 @@ import json
 import os
 import re
 from datetime import datetime, timedelta, timezone
+from fnmatch import fnmatchcase
 from typing import Literal
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 from .autonomy_interaction import project_allows_route
@@ -67,27 +66,49 @@ def normalize_branch_name(branch: object) -> str:
     return value
 
 
-def is_protected_branch(branch: object, policy: dict | None = None) -> bool:
-    """Fail-closed check against default (main/master) and policy-configured protected branches."""
+def _repository_policy_key(repository: str) -> str:
+    value = repository.casefold().rstrip("/")
+    for prefix in ("https://github.com/", "ssh://git@github.com/", "git@github.com:"):
+        if value.startswith(prefix):
+            return value.removeprefix(prefix).removesuffix(".git")
+    return value.removesuffix(".git")
+
+
+def is_protected_branch(
+    branch: object, policy: dict | None = None, *, repository: str | None = None,
+) -> bool:
+    """Match normalized refs against global and repository-scoped protections."""
     normalized = normalize_branch_name(branch)
-    if not normalized:
+    if not normalized or normalized in DEFAULT_PROTECTED_BRANCHES:
         return True
-    protected = set(DEFAULT_PROTECTED_BRANCHES)
-    if isinstance(policy, dict):
-        extra = policy.get("protected_branches")
-        if isinstance(extra, (list, tuple, set, frozenset)):
-            for item in extra:
-                norm_item = normalize_branch_name(item)
-                if norm_item:
-                    protected.add(norm_item)
-    return normalized in protected
+    policy = policy or {}
+    groups = [policy.get("protected_branches")]
+    by_repo = policy.get("protected_branches_by_repo")
+    if repository and isinstance(by_repo, dict):
+        repo_key = _repository_policy_key(repository)
+        groups.extend(patterns for repo, patterns in by_repo.items()
+                      if _repository_policy_key(repo) == repo_key)
+    for group in groups:
+        if not isinstance(group, (list, tuple, set, frozenset)):
+            continue
+        for pattern in group:
+            if not isinstance(pattern, str):
+                continue
+            # Validate the ref structure independently of the glob tokens.
+            if normalize_branch_name(pattern.replace("*", "x").replace("?", "x")):
+                glob = pattern.lower().removeprefix("refs/heads/")
+                if fnmatchcase(normalized, glob):
+                    return True
+    return False
 
 
-def is_unattended_feature_branch(branch: object, policy: dict | None = None) -> bool:
+def is_unattended_feature_branch(
+    branch: object, policy: dict | None = None, *, repository: str | None = None,
+) -> bool:
     """Return True only when unattended feature engineering is enabled for a non-protected branch."""
     return (
         os.environ.get("AUTONOMY_ALLOW_UNATTENDED_FEATURE_ENGINEERING") == "1"
-        and not is_protected_branch(branch, policy)
+        and not is_protected_branch(branch, policy, repository=repository)
     )
 
 
@@ -147,8 +168,8 @@ def signing_bytes(commission: Commission) -> bytes:
     return b"datacodemath/autonomy/commission/" + domain + b"\n" + canonical.encode("utf-8")
 
 
-def reject_unsigned_protected_task(actions, policy, *, branch=None):
-    if os.environ.get("AUTONOMY_ALLOW_UNATTENDED_FEATURE_ENGINEERING") == "1" and (branch is None or not is_protected_branch(branch, policy)):
+def reject_unsigned_protected_task(actions, policy, *, branch=None, repository=None):
+    if is_unattended_feature_branch(branch, policy, repository=repository):
         return
     if "commission_owner_public_key" in policy or {ENGINEERING, PUBLISH}.intersection(actions):
         raise GatewayError("forbidden", "an owner-signed commission is required")
@@ -168,15 +189,19 @@ def authorize_task(commission, policy, persona, task):
             or not set(root["constraints"]).issubset(task.constraints)
             or task.time_limit_minutes > root["time_limit_minutes"]):
         raise GatewayError("forbidden", "task target, constraints or duration exceeds the commission")
+    if not set(task.allowed_actions).issubset(role_actions(commission, role, task.allowed_actions)):
+        raise GatewayError("forbidden", "requested actions exceed the role's authority")
+
+
+def role_actions(commission, role, requested_actions):
     allowed = set()
     if role.delegates_to:
         allowed.add(DELEGATE)
     if role.engineering:
         allowed.add(ENGINEERING)
-        if commission.version == V2 and role.publication and ENGINEERING in task.allowed_actions:
+        if commission.version == V2 and role.publication and ENGINEERING in requested_actions:
             allowed.add(PUBLISH)
-    if not set(task.allowed_actions).issubset(allowed):
-        raise GatewayError("forbidden", "requested actions exceed the role's authority")
+    return allowed
 
 
 def may_publish(commission, persona, task):
@@ -187,6 +212,11 @@ def may_publish(commission, persona, task):
 
 def verify_root(approval, *, policy, project_id, environment, project_version, persona, task, now=None):
     """Intersect the signature with resolved project/task policy at admission."""
+    try:
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    except ImportError as exc:
+        raise GatewayError("unavailable", "commission signature verifier is unavailable") from exc
     try:
         commission = Commission.model_validate(approval["commission"])
         key = base64.b64decode(policy["commission_owner_public_key"], validate=True)
@@ -222,6 +252,7 @@ def verify_root(approval, *, policy, project_id, environment, project_version, p
 def authorize_child(commission, policy, parent_role, parent, persona, child):
     authorize_task(commission, policy, parent_role, parent)
     if (DELEGATE not in parent.allowed_actions or persona not in commission.roles[parent_role].delegates_to
+            or not set(child.allowed_actions).issubset(parent.allowed_actions)
             or child.parent_id != parent.task_id
             or child.time_limit_minutes > parent.time_limit_minutes
             or not set(parent.constraints).issubset(child.constraints)):
