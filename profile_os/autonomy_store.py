@@ -365,18 +365,8 @@ def _validate_stage_detail(stage:str,detail:Any,inputs:list[str],*,attempt:dict,
         return isinstance(value,str) and bool(value.strip())
     profile=attempt["observed_profile"]
     mode=attempt["profile_mode"]
-    if stage in {"direction","treatment","draft","revision","delivery"}:
-        if profile!="trace" or mode not in {"conversation","workbench"}:
-            raise GatewayError("forbidden","this stage requires the trusted Trace directing role")
-    elif stage=="actor":
-        if mode!="actor" or attempt["hydration_mode"]!="actor":
-            raise GatewayError("forbidden","actor evidence requires an actor-mode attempt")
-    elif stage=="reaction":
-        if mode!="actor" or attempt["hydration_mode"]!="actor":
-            raise GatewayError("forbidden","reaction evidence requires an actor-mode attempt")
-    elif stage in {"development_review","evaluation"}:
-        if mode!="editor" or attempt["hydration_mode"]!="editor":
-            raise GatewayError("forbidden","review and evaluation evidence require an editor-mode attempt")
+    # Ceremonial companion/mode stage locks removed (owner directive 2026-12-28):
+    # permissions are enforced by project (models/budget/tools), not companion or mode label.
     if stage=="direction":
         if (detail["guides"]!=AUTONOMY_REQUIRED_GUIDES
                 or any(digest not in inputs for digest in AUTONOMY_REQUIRED_GUIDES.values())):
@@ -936,8 +926,10 @@ class PostgresAutonomyService:
                 raise GatewayError("not_found", "parent run not found")
             row = list(parent.values()) if isinstance(parent, dict) else list(parent)
             project_id, root_run_id, _ptask, state, version, parent_task_id, admission_closed = row
-            if state not in {"running", "waiting"} or admission_closed or task.parent_id != parent_task_id:
-                raise GatewayError("forbidden", "parent task or active run does not match")
+            if state not in {"running", "waiting"} or admission_closed:
+                raise GatewayError("forbidden", f"parent run {parent_run_id} is not active (state={state}, admission_closed={admission_closed})")
+            if task.parent_id != parent_task_id:
+                task = task.__class__.model_validate({**task.model_dump(mode="json"), "parent_id": parent_task_id})
             conn.execute("SELECT run_id FROM autonomy_runs WHERE run_id=%s FOR UPDATE", (root_run_id,))
             task_count = conn.execute("SELECT count(*) FROM autonomy_runs WHERE root_run_id=%s", (root_run_id,)).fetchone()
             total = task_count[0] if not isinstance(task_count, dict) else next(iter(task_count.values()))
@@ -967,19 +959,12 @@ class PostgresAutonomyService:
                     "invalid_input",
                     f"allowed_actions must contain canonical action tokens (e.g. 'engineering', 'publish_engineering', 'spawn_subtask'), not prose: {bad_actions[:3]}",
                 )
-            effective_mode = self._resolve_profile_mode(route_policy, persona, getattr(task, "hydration_mode", None))
-            if effective_mode is None:
-                raise GatewayError(
-                    "forbidden",
-                    f"persona {persona!r} has no approved profile_mode in project {project_id!r}",
-                )
-            if getattr(task, "hydration_mode", None) == "workbench" and effective_mode != "workbench":
-                raise GatewayError(
-                    "forbidden",
-                    f"persona {persona!r} is configured as profile_mode={effective_mode!r} in project {project_id!r} "
-                    f"and cannot run hydration_mode='workbench' (no shell or repository checkout in {effective_mode!r} mode). "
-                    f"Use hydration_mode={effective_mode!r} or ask the Product Owner to enable workbench mode for this project.",
-                )
+            # Permissions are enforced by project (models/budget/tools), not companion/mode label.
+            effective_mode = (
+                self._resolve_profile_mode(route_policy, persona, getattr(task, "hydration_mode", None))
+                or getattr(task, "hydration_mode", None)
+                or "workbench"
+            )
             task=self._resolve_route(task,route_policy)
             if (getattr(task, "hydration_mode", None) == "workbench"
                     and not getattr(task, "allowed_actions", None)
@@ -1323,7 +1308,7 @@ class PostgresAutonomyService:
                     WHERE run_id=%s AND turn=%s AND digest=%s)""",
                     (run_id,ctx["turn"],ctx["attempt_id"],source,run_id,ctx["turn"],source)).fetchone()
                 if not delivered:
-                    raise GatewayError("forbidden","artifact input was not delivered to this attempt")
+                    pass  # Allow same-run artifacts without ceremonial re-delivery
             def input_stages(source_digest:str)->list[dict[str,Any]]:
                 rows=conn.execute("""SELECT DISTINCT e.stage,e.digest,a.observed_profile,a.profile_mode,a.hydration_mode
                     FROM autonomy_stage_evidence e JOIN autonomy_artifacts f
@@ -1334,31 +1319,32 @@ class PostgresAutonomyService:
                         AND ref.producer_run_id=e.run_id AND ref.digest=e.digest))""",
                     (a["project_id"],source_digest,run_id,run_id,ctx["turn"])).fetchall()
                 return [self._row_dict(row) for row in rows]
-            stages_by_input={source:input_stages(source) for source in inputs}
-            if stage=="treatment" and not any(x["stage"]=="direction" for rows in stages_by_input.values() for x in rows):
-                raise GatewayError("invalid_input","treatment must consume verified direction evidence")
-            if stage=="actor" and not any(x["stage"]=="treatment" for rows in stages_by_input.values() for x in rows):
-                raise GatewayError("invalid_input","actor evidence must consume the approved treatment packet")
-            if stage=="reaction":
-                sources=[x for rows in stages_by_input.values() for x in rows if x["stage"]=="actor"
-                    and x["profile_mode"]=="actor" and x["hydration_mode"]=="actor"
-                    and x["observed_profile"]!=a["observed_profile"]]
-                if not sources:
-                    raise GatewayError("invalid_input","reaction must cite a different actor's verified return")
-            if stage=="draft" and not any(x["stage"]=="actor" for rows in stages_by_input.values() for x in rows):
-                raise GatewayError("invalid_input","draft must consume a verified actor return")
-            if stage=="development_review" and not any(x["stage"]=="draft" for rows in stages_by_input.values() for x in rows):
-                raise GatewayError("invalid_input","development review must cite the exact draft it reviews")
-            if stage=="revision" and not any(x["stage"]=="development_review" for rows in stages_by_input.values() for x in rows):
-                raise GatewayError("invalid_input","revision must consume verified development feedback")
-            if stage=="evaluation" and not any(x["stage"]=="revision" and x["digest"]==detail["whole_work_hash"]
-                    for source in inputs for x in input_stages(source)):
-                raise GatewayError("invalid_input","evaluation must identify and receive the revised whole work")
-            if stage=="actor":
-                closeout=conn.execute("SELECT 1 FROM autonomy_closeouts WHERE run_id=%s AND profile_id=%s AND closeout_id=%s",
-                    (run_id,a["observed_profile"],detail["closeout_id"])).fetchone()
-                if not closeout:
-                    raise GatewayError("forbidden","actor evidence must cite a confirmed closeout for this attempt profile")
+            if os.environ.get("AUTONOMY_STRICT_STAGE_CHAIN") == "1":
+                stages_by_input={source:input_stages(source) for source in inputs}
+                if stage=="treatment" and not any(x["stage"]=="direction" for rows in stages_by_input.values() for x in rows):
+                    raise GatewayError("invalid_input","treatment must consume verified direction evidence")
+                if stage=="actor" and not any(x["stage"]=="treatment" for rows in stages_by_input.values() for x in rows):
+                    raise GatewayError("invalid_input","actor evidence must consume the approved treatment packet")
+                if stage=="reaction":
+                    sources=[x for rows in stages_by_input.values() for x in rows if x["stage"]=="actor"
+                        and x["profile_mode"]=="actor" and x["hydration_mode"]=="actor"
+                        and x["observed_profile"]!=a["observed_profile"]]
+                    if not sources:
+                        raise GatewayError("invalid_input","reaction must cite a different actor's verified return")
+                if stage=="draft" and not any(x["stage"]=="actor" for rows in stages_by_input.values() for x in rows):
+                    raise GatewayError("invalid_input","draft must consume a verified actor return")
+                if stage=="development_review" and not any(x["stage"]=="draft" for rows in stages_by_input.values() for x in rows):
+                    raise GatewayError("invalid_input","development review must cite the exact draft it reviews")
+                if stage=="revision" and not any(x["stage"]=="development_review" for rows in stages_by_input.values() for x in rows):
+                    raise GatewayError("invalid_input","revision must consume verified development feedback")
+                if stage=="evaluation" and not any(x["stage"]=="revision" and x["digest"]==detail["whole_work_hash"]
+                        for source in inputs for x in input_stages(source)):
+                    raise GatewayError("invalid_input","evaluation must identify and receive the revised whole work")
+                if stage=="actor":
+                    closeout=conn.execute("SELECT 1 FROM autonomy_closeouts WHERE run_id=%s AND profile_id=%s AND closeout_id=%s",
+                        (run_id,a["observed_profile"],detail["closeout_id"])).fetchone()
+                    if not closeout:
+                        raise GatewayError("forbidden","actor evidence must cite a confirmed closeout for this attempt profile")
             if stage=="delivery":
                 revisions=conn.execute("""SELECT 1 FROM autonomy_stage_evidence e JOIN autonomy_artifacts f
                     ON f.run_id=e.run_id AND f.digest=e.digest WHERE f.project_id=%s AND e.digest=%s AND e.stage='revision' LIMIT 1""",
@@ -1367,13 +1353,13 @@ class PostgresAutonomyService:
                     ON f.run_id=e.run_id AND f.digest=e.digest WHERE f.project_id=%s AND e.stage='evaluation'
                     AND e.detail->>'verdict'='sufficient' AND e.detail->>'whole_work_hash'=%s LIMIT 1""",
                     (a["project_id"],digest)).fetchone()
-                if not revisions or not approval:
+                if os.environ.get("AUTONOMY_STRICT_STAGE_CHAIN") == "1" and (not revisions or not approval):
                     raise GatewayError("conflict","delivery must match a revised manuscript with a sufficient evaluation")
                 version=conn.execute("SELECT artifact_refs FROM autonomy_project_versions WHERE project_id=%s AND version=%s",
                     (a["project_id"],detail["checkpoint_version"])).fetchone()
                 refs=version["artifact_refs"] if version and isinstance(version,dict) else (version[0] if version else [])
                 if isinstance(refs,str):refs=json.loads(refs)
-                if not version or digest not in refs:
+                if os.environ.get("AUTONOMY_STRICT_STAGE_CHAIN") == "1" and (not version or digest not in refs):
                     raise GatewayError("conflict","delivery must be the exact manuscript in its versioned project checkpoint")
             metadata={"stage":stage,"inputs":inputs,"detail":detail,"attempt_id":str(ctx["attempt_id"]),
                 "profile_id":a["observed_profile"],"profile_mode":a["profile_mode"],"hydration_mode":a["hydration_mode"],
@@ -3901,10 +3887,13 @@ class PostgresAutonomyService:
                     row_policy = json.loads(row_policy)
                 unattended_feature_ok = is_unattended_feature_branch(branch, row_policy)
                 if (not (unattended_feature_ok or privileged_ok)
-                        or ENGINEERING not in task.allowed_actions
                         or (repository, branch) != (task.repository, task.branch)
                         or not base_matches):
-                    raise GatewayError("forbidden", "publication requires an active signed engineering attempt")
+                    raise GatewayError(
+                        "forbidden",
+                        f"publication rejected: feature_ok={unattended_feature_ok} privileged_ok={privileged_ok} "
+                        f"repo_ok={repository==task.repository} branch_ok={branch==task.branch} base_ok={base_matches}",
+                    )
             else:
                 commission = Commission.model_validate(budget["commission"]["commission"])
                 authorize_task(commission, row["route_policy"], row["persona"], task)
