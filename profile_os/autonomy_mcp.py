@@ -241,7 +241,7 @@ class AutonomyMCPGateway:
         store = self.remote_pickup_store or getattr(self.service, "remote_pickup_store", None)
         if store is None:
             from .autonomy_remote_pickup import RemotePickupStore
-            db_path = (os.environ.get("AUTONOMY_REMOTE_PICKUP_DB") or "").strip() or "/var/lib/autonomy/remote_pickup.sqlite3"
+            db_path = (os.environ.get("AUTONOMY_REMOTE_PICKUP_DB") or "").strip() or "/var/lib/autonomy-v1/remote_pickup.sqlite3"
             store = RemotePickupStore(db_path)
             self.remote_pickup_store = store
         return store
