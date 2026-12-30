@@ -4907,7 +4907,7 @@ class PostgresAutonomyService:
                 raise GatewayError("invalid_input","usage invocation identity is missing")
             if row["invocation_id"] in expected_rows:
                 raise GatewayError("conflict","duplicate invocation ID in usage packet")
-            allowed_usage_providers={"openai","google","agy"}
+            allowed_usage_providers={"openai","google","agy","google(web)","claude(web)","muse(web)"}
             if row["provider"] not in allowed_usage_providers or not isinstance(row["model"],str) or not row["model"]:
                 raise GatewayError("forbidden","usage provider/model is not an allowed observed route")
             try:
@@ -4948,7 +4948,7 @@ class PostgresAutonomyService:
                 ("agy_executor_usage_unavailable","agy_executor_usage_unavailable"),
             }
             return (
-                row.get("provider") in {"openai","google","agy"} and row.get("model")=="unknown"
+                row.get("provider") in {"openai","google","agy","google(web)","claude(web)","muse(web)"} and row.get("model")=="unknown"
                 and (row.get("source"),evidence.get("source")) in allowed_placeholder_sources
                 and row.get("price_version") is None
                 and unavailable(row.get("tokens_in"),"incomplete")
