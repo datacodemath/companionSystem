@@ -1806,8 +1806,9 @@ class PostgresAutonomyService:
                 "but NO live host quota/provider-capacity API."
             )
         if remaining_depth == 0:
+            packet["available_personas"] = []
             cap_notes.append(
-                "Delegation depth limit reached (4/4); spawn_subtask is unavailable in this turn—complete directly or return status='blocked'."
+                "DIRECT EXECUTION REQUIRED (depth 4/4): spawn_subtask is disabled in this turn—execute directly with your available tools or return status='blocked'."
             )
         packet["runtime_capabilities"] = {
             "effective_profile_mode": profile_mode,
@@ -1818,6 +1819,8 @@ class PostgresAutonomyService:
             "delegation_depth": depth_now,
             "max_delegation_depth": 4,
             "remaining_delegation_depth": remaining_depth,
+            "can_delegate": remaining_depth > 0,
+            "direct_execution_required": remaining_depth == 0,
             "guidance": " ".join(cap_notes),
         }
         if run_interaction or root_interaction:
