@@ -3501,3 +3501,79 @@ def test_lost_root_native_ack_never_proves_zero_attempt_cancellation(service, ca
                         {"kind": "cancel_run", "state": "uncertain", "attempts": 1}]
         assert not conn.execute("SELECT 1 FROM autonomy_results").fetchone()
         assert not conn.execute("SELECT 1 FROM autonomy_attempts").fetchone()
+
+
+def test_append_attempt_usage_accepts_google_agy_and_effort_suffix_model(service):
+    """Issue #48: accept google/agy provider provenance and {model}-{effort} suffix, fail closed otherwise."""
+    svc, connect, _ = service
+
+    def make_attempt(task_id: str, *, route_model: str, route_effort: str, usage_model: str, provider: str):
+        run = admit(svc, task_id=task_id)
+        now = datetime.now(timezone.utc)
+        aid = str(uuid.uuid4())
+        session = str(uuid.uuid4())
+        svc.begin_attempt_admission(run["run_id"], aid, 0, 1, now=now)
+        svc.record_provider_start(aid, pid=42001, sandbox_id=str(uuid.uuid4()), now=now)
+        svc.record_effective_route(
+            aid, session_id=session, model=route_model, reasoning_effort=route_effort,
+            proof={"runtime_routes": [{"model": route_model, "reasoning_effort": route_effort}], "source": "attempt rollout"},
+        )
+        evidence = {
+            "session_id": session, "index": 0, "model": usage_model,
+            "observed_at": now.isoformat(), "usage": {"input_tokens": 100, "output_tokens": 25},
+            "source": "agy_executor_json_output",
+        }
+        ev_raw = json.dumps(evidence, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+        ev_hash = hashlib.sha256(ev_raw).hexdigest()
+        call = {
+            "invocation_id": hashlib.sha256(f"{aid}:{session}:0".encode()).hexdigest(),
+            "provider": provider, "model": usage_model, "observed_at": now.isoformat(),
+            "tokens_in": {"value": 100, "unavailable": False, "source": "agy_executor_json_output"},
+            "tokens_out": {"value": 25, "unavailable": False, "source": "agy_executor_json_output"},
+            "cost_usd": {"value": None, "unavailable": True, "reason": "not_billable", "source": "google_agy_subscription"},
+            "quota": [{"quota_bucket": None, "unit": None, "window_start": None, "window_end": None,
+                       "consumed": {"value": None, "unavailable": True, "reason": "shared_window",
+                                    "source": "google_agy_shared_subscription"}}],
+            "evidence_hash": ev_hash, "source": "agy_executor_json_output", "price_version": None,
+        }
+        receipt = {
+            "contract_version": "1.0", "execution_id": str(uuid.uuid4()), "input_sha256": "a" * 64,
+            "status": "completed", "session_id": session, "result": "ok", "structured_result": None,
+            "task_outcome": "done", "result_validation": {"status": "not_requested", "schema_sha256": None, "errors": []},
+            "result_is_partial": False, "error": None,
+            "execution_metadata": {
+                "receipt_state": "terminal", "receipt_persisted": True, "provider_started": True,
+                "provider_process_supervised": True, "provider_process_id": 42001, "provider_exit_code": 0,
+                "termination_confirmed": True, "autonomy_usage": [call], "usage_evidence": {ev_hash: evidence},
+            },
+            "requested_session_id": session, "observed_session_id": session,
+        }
+        raw = json.dumps(receipt, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+        digest = hashlib.sha256(raw).hexdigest()
+        b64 = base64.b64encode(raw).decode()
+        svc.finish_provider_attempt(
+            aid, disposition="complete", receipt_hash=digest, receipt_body_b64=b64,
+            finished_at=now, cleanup_state="reaped", domain_status="done",
+        )
+        return {"attempt_id": aid, "run_id": run["run_id"], "task_id": task_id, "project_id": "garden", "receipt_hash": digest}, call, digest, b64
+
+    for task_id, usage_model, provider, should_pass in (
+        ("agy-base-google", "gemini-4-neon", "google", True),
+        ("agy-suffix-agy", "gemini-4-neon-low", "agy", True),
+        ("agy-suffix-openai-legacy", "gemini-4-neon-low", "openai", True),
+        ("agy-wrong-effort", "gemini-4-neon-high", "google", False),
+        ("agy-wrong-model", "gemini-4-carbon-low", "google", False),
+        ("agy-forged-provider", "gemini-4-neon", "evil_provider", False),
+    ):
+        att, call, dig, b64 = make_attempt(task_id, route_model="gemini-4-neon", route_effort="low",
+                                           usage_model=usage_model, provider=provider)
+        if should_pass:
+            svc.append_attempt_usage(att, [call], receipt_hash=dig, receipt_body_b64=b64)
+            svc.append_attempt_usage(att, [call], receipt_hash=dig, receipt_body_b64=b64)
+            with connect() as conn:
+                row = conn.execute("SELECT provider, model FROM autonomy_usage WHERE invocation_id=%s",
+                                   (call["invocation_id"],)).fetchone()
+                assert row == {"provider": provider, "model": usage_model}
+        else:
+            with pytest.raises(GatewayError):
+                svc.append_attempt_usage(att, [call], receipt_hash=dig, receipt_body_b64=b64)

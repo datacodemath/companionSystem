@@ -4907,7 +4907,8 @@ class PostgresAutonomyService:
                 raise GatewayError("invalid_input","usage invocation identity is missing")
             if row["invocation_id"] in expected_rows:
                 raise GatewayError("conflict","duplicate invocation ID in usage packet")
-            if row["provider"]!="openai" or not isinstance(row["model"],str) or not row["model"]:
+            allowed_usage_providers={"openai","google","agy"}
+            if row["provider"] not in allowed_usage_providers or not isinstance(row["model"],str) or not row["model"]:
                 raise GatewayError("forbidden","usage provider/model is not an allowed observed route")
             try:
                 observed_at=datetime.fromisoformat(row["observed_at"].replace("Z","+00:00"))
@@ -4947,7 +4948,7 @@ class PostgresAutonomyService:
                 ("agy_executor_usage_unavailable","agy_executor_usage_unavailable"),
             }
             return (
-                row.get("provider")=="openai" and row.get("model")=="unknown"
+                row.get("provider") in {"openai","google","agy"} and row.get("model")=="unknown"
                 and (row.get("source"),evidence.get("source")) in allowed_placeholder_sources
                 and row.get("price_version") is None
                 and unavailable(row.get("tokens_in"),"incomplete")
@@ -4987,8 +4988,13 @@ class PostgresAutonomyService:
             if route_verified:
                 if receipt.get("session_id")!=binding["provider_session_id"]:
                     raise GatewayError("conflict","usage receipt session differs from the observed provider session")
-                approved_model=binding["effective_route"].rsplit("/",1)[0]
-                if any(row["model"]!=approved_model for row in normalized):
+                approved_parts=binding["effective_route"].rsplit("/",1)
+                approved_model=approved_parts[0]
+                approved_effort=approved_parts[1] if len(approved_parts)==2 else ""
+                allowed_models={approved_model}
+                if approved_effort:
+                    allowed_models.add(f"{approved_model}-{approved_effort}")
+                if any(row["model"] not in allowed_models for row in normalized):
                     raise GatewayError("forbidden","usage model differs from the observed effective route")
             else:
                 exact_unknown=(
