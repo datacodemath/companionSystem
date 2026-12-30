@@ -13,15 +13,26 @@ POOL_LABELS = {
     "google": "agy: Gemini",
     "anthropic": "agy: Claude",
     "openai": "codex: Plus",
+    "google(web)": "web: Gemini",
+    "claude(web)": "web: Claude",
+    "muse(web)": "web: Muse",
 }
 
 WEEKS_PER_MONTH = 30.0 / 7.0
 
 
 def normalize_provider_and_pool(provider: str | None, model: str | None) -> tuple[str, str]:
-    """Normalize provider/pool from model name first to fix mislabeled provider tags."""
+    """Normalize provider/pool from explicit web pickup tag first, then model name."""
     m = (model or "").strip().lower()
     p = (provider or "").strip().lower()
+    if p in {"google(web)", "claude(web)", "muse(web)"}:
+        return p, POOL_LABELS[p]
+    if p in {"gemini", "gemini(web)"}:
+        return "google(web)", POOL_LABELS["google(web)"]
+    if p in {"claude", "claude(web)"}:
+        return "claude(web)", POOL_LABELS["claude(web)"]
+    if p in {"muse", "muse(web)"}:
+        return "muse(web)", POOL_LABELS["muse(web)"]
     if any(tok in m for tok in ("gemini", "orchestrator", "helium", "hydrogen", "carbon", "neon")):
         return "google", POOL_LABELS["google"]
     if "claude" in m or "sonnet" in m or "opus" in m or "haiku" in m:

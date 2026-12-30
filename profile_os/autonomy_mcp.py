@@ -12,6 +12,7 @@ import base64
 import hashlib
 import inspect
 import json
+import os
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -126,6 +127,36 @@ AUTONOMY_TOOLS = [
           "facts":{"type":"string","maxLength":800},"texture":{"type":"string","maxLength":700},
           "exchange":{"type":"string","maxLength":800},"notes":{"type":"string","maxLength":600}},["run_id","profile_id","category"],
           "For an actor session, call first with run_id/profile_id/category only to receive the canonical closeout instructions. Then call again with facts (up to 800 chars), texture (700), exchange (800), and notes (up to 600; empty is allowed). The gateway records the exact canonical receipt."),
+    _tool("enqueue_remote_task", {
+          "project_id": ID,
+          "target_worker": {"enum": ["gemini", "gemini(web)", "google", "google(web)", "claude", "claude(web)", "muse", "muse(web)", "any"]},
+          "persona": ID,
+          "payload": {"type": "object"},
+          "task_id": ID,
+          }, ["project_id", "target_worker", "persona", "payload"],
+          "Enqueue a pull-based remote pickup task for external web workers (google(web)/gemini, claude(web)/claude, muse(web)/muse, or any)."),
+    _tool("pickup_remote_task", {
+          "worker_id": {"enum": ["gemini", "gemini(web)", "google", "google(web)", "claude", "claude(web)", "muse", "muse(web)"]},
+          "lease_seconds": {"type": "integer", "minimum": 30, "maximum": 3600},
+          }, ["worker_id"],
+          "Claim the next queued remote pickup task for an external web worker (google(web)/gemini, claude(web)/claude, or muse(web)/muse)."),
+    _tool("heartbeat_remote_task", {
+          "task_id": ID,
+          "worker_id": {"enum": ["gemini", "gemini(web)", "google", "google(web)", "claude", "claude(web)", "muse", "muse(web)"]},
+          "lease_token": ID,
+          "lease_seconds": {"type": "integer", "minimum": 30, "maximum": 3600},
+          }, ["task_id", "worker_id", "lease_token"],
+          "Extend the lease on a claimed remote pickup task."),
+    _tool("deliver_remote_task", {
+          "task_id": ID,
+          "worker_id": {"enum": ["gemini", "gemini(web)", "google", "google(web)", "claude", "claude(web)", "muse", "muse(web)"]},
+          "lease_token": ID,
+          "status": {"enum": ["succeeded", "failed", "blocked"]},
+          "output": {"type": "object"},
+          "usage": {"type": "object"},
+          "artifacts": {"type": "array", "items": {"type": "object"}},
+          }, ["task_id", "worker_id", "lease_token", "status", "output"],
+          "Deliver terminal results and telemetry for a leased remote pickup task."),
 ]
 
 # The detail contract is conditional on the requested artifact stage. These
@@ -150,7 +181,7 @@ _artifact_tool=next(tool for tool in AUTONOMY_TOOLS if tool["name"]=="publish_ar
 _artifact_tool["inputSchema"]["allOf"]=[{"if":{"properties":{"stage":{"const":stage}},"required":["stage"]},
     "then":{"properties":{"detail":schema}}} for stage,schema in _ARTIFACT_DETAIL_SCHEMAS.items()]
 AUTONOMY_TOOL_NAMES = frozenset(t["name"] for t in AUTONOMY_TOOLS)
-BROKER_TOOL_NAMES = frozenset({"spawn_subtask","get_run_status","get_result","get_project","checkpoint_project","read_reference","publish_artifact","closeout"})
+BROKER_TOOL_NAMES = frozenset({"spawn_subtask","get_run_status","get_result","get_project","checkpoint_project","read_reference","publish_artifact","closeout","enqueue_remote_task"})
 BROKER_TOOLS = [tool for tool in AUTONOMY_TOOLS if tool["name"] in BROKER_TOOL_NAMES]
 _VALIDATORS = {t["name"]: Draft202012Validator(t["inputSchema"]) for t in AUTONOMY_TOOLS}
 
@@ -204,6 +235,16 @@ class AutonomyMCPGateway:
     # Capability supplied by trusted per-turn tool broker, never MCP arguments.
     turn_capability: Callable[[str, str, str | None], str | None] = lambda _principal, _parent, _session: None
     broker_only: bool = False
+    remote_pickup_store: Any = None
+
+    def _pickup_store(self) -> Any:
+        store = self.remote_pickup_store or getattr(self.service, "remote_pickup_store", None)
+        if store is None:
+            from .autonomy_remote_pickup import RemotePickupStore
+            db_path = (os.environ.get("AUTONOMY_REMOTE_PICKUP_DB") or "").strip() or "/var/lib/autonomy/remote_pickup.sqlite3"
+            store = RemotePickupStore(db_path)
+            self.remote_pickup_store = store
+        return store
 
     def call(self, principal_id: str, name: str, arguments: dict[str, Any],
              caller_session_id: str | None = None, caller_run_id: str | None = None,
@@ -313,6 +354,51 @@ class AutonomyMCPGateway:
         if name == "closeout":
             closeout={k:v for k,v in args.items() if k not in {"run_id","profile_id","category"}}
             return self.service.closeout(principal_id,args["run_id"],args["profile_id"],args["category"],closeout,caller_session_id,caller_run_id,caller_turn_id,caller_capability_id)
+        if name in {"enqueue_remote_task", "pickup_remote_task", "heartbeat_remote_task", "deliver_remote_task"}:
+            from .autonomy_remote_pickup import RemotePickupError
+            store = self._pickup_store()
+            try:
+                if name == "enqueue_remote_task":
+                    self.service.authorize(principal_id, args["project_id"], "spawn" if self.broker_only else "submit", args["persona"])
+                    if self.broker_only and args["project_id"] != broker_context["project_id"]:
+                        raise GatewayError("forbidden", "project is outside this turn capability")
+                    return store.enqueue(
+                        project_id=args["project_id"],
+                        target_worker=args["target_worker"],
+                        persona=args["persona"],
+                        payload=args["payload"],
+                        task_id=args.get("task_id"),
+                    )
+                if name == "pickup_remote_task":
+                    claimed = store.pickup(
+                        worker_id=args["worker_id"],
+                        lease_seconds=args.get("lease_seconds", 600),
+                    )
+                    return {"task": claimed}
+                if name == "heartbeat_remote_task":
+                    return store.heartbeat(
+                        task_id=args["task_id"],
+                        worker_id=args["worker_id"],
+                        lease_token=args["lease_token"],
+                        lease_seconds=args.get("lease_seconds", 600),
+                    )
+                return store.deliver(
+                    task_id=args["task_id"],
+                    worker_id=args["worker_id"],
+                    lease_token=args["lease_token"],
+                    status=args["status"],
+                    output=args["output"],
+                    usage=args.get("usage"),
+                    artifacts=args.get("artifacts"),
+                )
+            except RemotePickupError as exc:
+                code_map = {
+                    "invalid_request": "invalid_input",
+                    "not_found": "not_found",
+                    "conflict": "conflict",
+                    "lease_invalid": "forbidden",
+                }
+                raise GatewayError(code_map.get(exc.code, "invalid_input"), str(exc)) from exc
         if name == "approve_run":
             return self.service.approve_run(
                 principal_id,

@@ -348,8 +348,15 @@ def create_isolated_gateway_app(*, service: PostgresAutonomyService,
     on the private app and uses the existing Companions worker matcher.
     """
     from .autonomy_approvals_ui import install_approvals_ui_routes
+    from .autonomy_remote_pickup import RemotePickupStore
     from .autonomy_worker_http import install_worker_routes
 
+    if getattr(service, "remote_pickup_store", None) is None:
+        pickup_db = (os.environ.get("AUTONOMY_REMOTE_PICKUP_DB") or "").strip() or "/var/lib/autonomy/remote_pickup.sqlite3"
+        try:
+            service.remote_pickup_store = RemotePickupStore(pickup_db)
+        except OSError:
+            pass
     operator_gateway=build_autonomy_gateway(service,canonical_task_model)
     operator=_create_autonomy_mcp_app(gateway=operator_gateway,settings=settings,
         oauth_state=oauth_state,broker_only=False)

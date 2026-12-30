@@ -20,6 +20,31 @@ from .autonomy_telemetry import normalize_provider_and_pool
 VALID_TERMINAL_STATES = frozenset({"succeeded", "failed", "blocked"})
 DEFAULT_LEASE_SECONDS = 600
 MAX_LEASE_SECONDS = 3600
+REMOTE_PICKUP_WORKERS = frozenset({"google(web)", "claude(web)", "muse(web)"})
+REMOTE_WORKER_ALIASES = {
+    "gemini": "google(web)",
+    "gemini(web)": "google(web)",
+    "google": "google(web)",
+    "google(web)": "google(web)",
+    "claude": "claude(web)",
+    "claude(web)": "claude(web)",
+    "muse": "muse(web)",
+    "muse(web)": "muse(web)",
+}
+
+
+def normalize_remote_worker(value: str | None, *, allow_any: bool = False) -> str:
+    """Map gemini/muse/claude aliases to canonical (web) worker IDs."""
+    raw = (value or "").strip().lower()
+    if allow_any and raw == "any":
+        return "any"
+    if raw in REMOTE_WORKER_ALIASES:
+        return REMOTE_WORKER_ALIASES[raw]
+    allowed = sorted(REMOTE_PICKUP_WORKERS | ({"any"} if allow_any else set()))
+    raise RemotePickupError(
+        "invalid_request",
+        f"unsupported remote worker {value!r}; expected one of {allowed}",
+    )
 
 
 class RemotePickupError(RuntimeError):
@@ -78,6 +103,7 @@ class RemotePickupStore:
     ) -> dict[str, Any]:
         if not project_id or not target_worker or not persona:
             raise RemotePickupError("invalid_request", "project_id, target_worker, and persona are required")
+        canonical_target = normalize_remote_worker(target_worker, allow_any=True)
         tid = task_id or str(uuid4())
         now = time.time()
         with self._tx() as conn:
@@ -88,9 +114,9 @@ class RemotePickupStore:
                 """INSERT INTO remote_tasks(
                     task_id, project_id, target_worker, persona, payload_json, state, created_at, updated_at
                 ) VALUES(?, ?, ?, ?, ?, 'queued', ?, ?)""",
-                (tid, project_id, target_worker, persona, json.dumps(payload), now, now),
+                (tid, project_id, canonical_target, persona, json.dumps(payload), now, now),
             )
-        return {"task_id": tid, "project_id": project_id, "target_worker": target_worker, "state": "queued"}
+        return {"task_id": tid, "project_id": project_id, "target_worker": canonical_target, "persona": persona, "state": "queued"}
 
     def pickup(
         self,
@@ -101,6 +127,7 @@ class RemotePickupStore:
     ) -> dict[str, Any] | None:
         if not worker_id:
             raise RemotePickupError("invalid_request", "worker_id is required")
+        canonical_worker = normalize_remote_worker(worker_id, allow_any=False)
         ttl = max(30, min(int(lease_seconds), MAX_LEASE_SECONDS))
         ts = time.time() if now is None else float(now)
         with self._tx() as conn:
@@ -109,14 +136,14 @@ class RemotePickupStore:
                 """UPDATE remote_tasks
                    SET state = 'queued', claimed_by = NULL, lease_token = NULL,
                        lease_expires_at = NULL, updated_at = ?
-                   WHERE state = 'leased' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?""",
+                   WHERE state = 'leased' AND lease_expires_at IS not NULL AND lease_expires_at <= ?""",
                 (ts, ts),
             )
             row = conn.execute(
                 """SELECT * FROM remote_tasks
                    WHERE state = 'queued' AND target_worker IN (?, 'any')
                    ORDER BY created_at ASC LIMIT 1""",
-                (worker_id,),
+                (canonical_worker,),
             ).fetchone()
             if row is None:
                 return None
@@ -127,14 +154,15 @@ class RemotePickupStore:
                    SET state = 'leased', claimed_by = ?, lease_token = ?,
                        lease_expires_at = ?, updated_at = ?
                    WHERE task_id = ?""",
-                (worker_id, token, expires, ts, row["task_id"]),
+                (canonical_worker, token, expires, ts, row["task_id"]),
             )
             return {
                 "task_id": row["task_id"],
                 "project_id": row["project_id"],
+                "target_worker": row["target_worker"],
                 "persona": row["persona"],
                 "payload": json.loads(row["payload_json"]),
-                "worker_id": worker_id,
+                "worker_id": canonical_worker,
                 "lease_token": token,
                 "lease_expires_at": expires,
             }
@@ -148,6 +176,7 @@ class RemotePickupStore:
         lease_seconds: int = DEFAULT_LEASE_SECONDS,
         now: float | None = None,
     ) -> dict[str, Any]:
+        canonical_worker = normalize_remote_worker(worker_id, allow_any=False)
         ttl = max(30, min(int(lease_seconds), MAX_LEASE_SECONDS))
         ts = time.time() if now is None else float(now)
         with self._tx() as conn:
@@ -156,7 +185,7 @@ class RemotePickupStore:
                 raise RemotePickupError("not_found", "remote task not found")
             if (
                 row["state"] != "leased"
-                or row["claimed_by"] != worker_id
+                or row["claimed_by"] != canonical_worker
                 or not secrets.compare_digest(str(row["lease_token"] or ""), str(lease_token))
                 or (row["lease_expires_at"] is not None and row["lease_expires_at"] <= ts)
             ):
@@ -166,7 +195,7 @@ class RemotePickupStore:
                 "UPDATE remote_tasks SET lease_expires_at = ?, updated_at = ? WHERE task_id = ?",
                 (expires, ts, task_id),
             )
-            return {"task_id": task_id, "worker_id": worker_id, "lease_expires_at": expires}
+            return {"task_id": task_id, "worker_id": canonical_worker, "lease_expires_at": expires}
 
     def deliver(
         self,
@@ -182,9 +211,10 @@ class RemotePickupStore:
     ) -> dict[str, Any]:
         if status not in VALID_TERMINAL_STATES:
             raise RemotePickupError("invalid_request", f"status must be one of {sorted(VALID_TERMINAL_STATES)}")
+        canonical_worker = normalize_remote_worker(worker_id, allow_any=False)
         ts = time.time() if now is None else float(now)
         norm_usage = dict(usage or {})
-        provider, pool = normalize_provider_and_pool(norm_usage.get("provider") or worker_id, norm_usage.get("model"))
+        provider, pool = normalize_provider_and_pool(norm_usage.get("provider") or canonical_worker, norm_usage.get("model"))
         norm_usage["provider"] = provider
         norm_usage["pool"] = pool
 
@@ -194,7 +224,7 @@ class RemotePickupStore:
                 raise RemotePickupError("not_found", "remote task not found")
             if (
                 row["state"] != "leased"
-                or row["claimed_by"] != worker_id
+                or row["claimed_by"] != canonical_worker
                 or not secrets.compare_digest(str(row["lease_token"] or ""), str(lease_token))
                 or (row["lease_expires_at"] is not None and row["lease_expires_at"] <= ts)
             ):
@@ -209,10 +239,51 @@ class RemotePickupStore:
             return {
                 "task_id": task_id,
                 "project_id": row["project_id"],
-                "worker_id": worker_id,
+                "worker_id": canonical_worker,
                 "state": status,
                 "usage": norm_usage,
             }
+
+    def list_tasks(
+        self,
+        *,
+        project_id: str | None = None,
+        target_worker: str | None = None,
+        state: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if project_id:
+            clauses.append("project_id = ?")
+            params.append(project_id)
+        if target_worker:
+            clauses.append("target_worker = ?")
+            params.append(normalize_remote_worker(target_worker, allow_any=True))
+        if state:
+            clauses.append("state = ?")
+            params.append(state)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        lim = max(1, min(int(limit), 200))
+        params.append(lim)
+        with self._tx() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM remote_tasks {where} ORDER BY created_at DESC LIMIT ?",
+                params,
+            ).fetchall()
+        return [
+            {
+                "task_id": row["task_id"],
+                "project_id": row["project_id"],
+                "target_worker": row["target_worker"],
+                "persona": row["persona"],
+                "state": row["state"],
+                "claimed_by": row["claimed_by"],
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+            }
+            for row in rows
+        ]
 
     def get(self, task_id: str) -> dict[str, Any] | None:
         with self._tx() as conn:
