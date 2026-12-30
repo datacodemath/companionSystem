@@ -27,10 +27,17 @@ REMOTE_WORKER_ALIASES = {
     "google": "google(web)",
     "google(web)": "google(web)",
     "claude": "claude(web)",
+    "claude-free": "claude(web)",
     "claude(web)": "claude(web)",
     "muse": "muse(web)",
     "muse(web)": "muse(web)",
 }
+
+
+def worker_match_candidates(canonical_worker: str) -> tuple[str, ...]:
+    """Return canonical + legacy alias tokens that share the same pickup lane."""
+    aliases = [k for k, v in REMOTE_WORKER_ALIASES.items() if v == canonical_worker]
+    return tuple(sorted(set([canonical_worker, *aliases, "any"])))
 
 
 def normalize_remote_worker(value: str | None, *, allow_any: bool = False) -> str:
@@ -139,11 +146,13 @@ class RemotePickupStore:
                    WHERE state = 'leased' AND lease_expires_at IS not NULL AND lease_expires_at <= ?""",
                 (ts, ts),
             )
+            candidates = worker_match_candidates(canonical_worker)
+            placeholders = ", ".join("?" for _ in candidates)
             row = conn.execute(
-                """SELECT * FROM remote_tasks
-                   WHERE state = 'queued' AND target_worker IN (?, 'any')
-                   ORDER BY created_at ASC LIMIT 1""",
-                (canonical_worker,),
+                f"""SELECT * FROM remote_tasks
+                    WHERE state = 'queued' AND target_worker IN ({placeholders})
+                    ORDER BY created_at ASC LIMIT 1""",
+                candidates,
             ).fetchone()
             if row is None:
                 return None

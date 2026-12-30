@@ -352,7 +352,7 @@ def create_isolated_gateway_app(*, service: PostgresAutonomyService,
     from .autonomy_worker_http import install_worker_routes
 
     if getattr(service, "remote_pickup_store", None) is None:
-        pickup_db = (os.environ.get("AUTONOMY_REMOTE_PICKUP_DB") or "").strip() or "/var/lib/autonomy-v1/remote_pickup.sqlite3"
+        pickup_db = (os.environ.get("AUTONOMY_REMOTE_PICKUP_DB") or "").strip() or "/var/lib/autonomy-v1/remote-pickup-dev.sqlite3"
         try:
             service.remote_pickup_store = RemotePickupStore(pickup_db)
         except OSError:
