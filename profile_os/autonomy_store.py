@@ -1270,6 +1270,7 @@ class PostgresAutonomyService:
 
     @staticmethod
     def _validate_companion_file_request(profile_id: str, filename: str | None = None) -> None:
+        from .autonomy_interaction import is_valid_companion_id
         if not is_valid_companion_id(profile_id):
             raise GatewayError("invalid_input", "invalid companion profile_id")
         if filename is not None and (
