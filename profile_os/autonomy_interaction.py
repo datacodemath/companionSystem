@@ -36,7 +36,7 @@ def project_allows_route(policy: dict, route: dict) -> bool:
 def default_project_route_policy() -> dict[str, Any]:
     """Sensible default route policy for auto-provisioned owner projects."""
     return {
-        "default_model": "mid",
+        "default_model": "gpt-6-luna",
         "default_reasoning_effort": "low",
         "strict_routes": False,
         "open_companions": True,

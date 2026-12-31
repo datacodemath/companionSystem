@@ -103,6 +103,46 @@ def normalize_effort(effort: str | None) -> str | None:
     return EFFORT_ALIASES.get(cleaned, cleaned)
 
 
+SUPPORTED_EXECUTOR_PREFIXES: tuple[str, ...] = (
+    "gemini-",
+    "agy/",
+    "gpt-",
+    "o1",
+    "o3",
+    "o4",
+    "codex",
+)
+
+
+def is_supported_executor_model(model: str | None) -> bool:
+    """Return True if model matches a backend prefix accepted by the worker."""
+    if model is None:
+        return False
+    normalized = str(model).strip().lower()
+    return bool(normalized) and normalized.startswith(SUPPORTED_EXECUTOR_PREFIXES)
+
+
+def available_executor_models(entries: Iterable[ModelEffortEntry] | None = None) -> list[str]:
+    """Return unique registry model IDs accepted by the executor backends."""
+    source = DEFAULT_REGISTRY if entries is None else entries
+    seen: list[str] = []
+    for entry in source:
+        if is_supported_executor_model(entry.model) and entry.model not in seen:
+            seen.append(entry.model)
+    return seen
+
+
+def format_unsupported_model_error(model: str | None, entries: Iterable[ModelEffortEntry] | None = None) -> str:
+    """Build an actionable tool error listing available executor models."""
+    models = available_executor_models(entries)
+    return (
+        f"unsupported executor model route: {model!r}. "
+        f"Available models: {', '.join(models)}. "
+        f"Supported prefixes: {', '.join(SUPPORTED_EXECUTOR_PREFIXES)}. "
+        f"Retry with one of these model IDs."
+    )
+
+
 def normalize_category(category: str | None) -> str | None:
     if category is None:
         return None

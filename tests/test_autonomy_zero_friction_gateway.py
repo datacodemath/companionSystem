@@ -191,9 +191,40 @@ class TestAutonomyInteractionHelpers(unittest.TestCase):
     def test_default_policy_is_non_empty_and_allows_workbench(self):
         pol = default_project_route_policy()
         self.assertTrue(pol["open_companions"])
+        self.assertEqual(pol["default_model"], "gpt-6-luna")
         self.assertIn("hilo", pol["profile_modes"])
         self.assertIn("limo", pol["profile_modes"])
         self.assertIn("rita", pol["profile_modes"])
+
+    def test_resolve_route_rejects_unsupported_model_with_available_models(self):
+        from pydantic import BaseModel
+
+        class FakeTask(BaseModel):
+            task_id: str
+            model: str | None = None
+            reasoning_effort: str | None = None
+
+        task = FakeTask(task_id="t-model-check", model="mid", reasoning_effort="low")
+        with self.assertRaises(GatewayError) as ctx:
+            PostgresAutonomyService._resolve_route(task, default_project_route_policy())
+        self.assertEqual(ctx.exception.code, "invalid_input")
+        msg = str(ctx.exception)
+        self.assertIn("unsupported executor model route: 'mid'", msg)
+        self.assertIn("Available models:", msg)
+        self.assertIn("gpt-6-luna", msg)
+        self.assertIn("gemini-neon", msg)
+        self.assertIn("Supported prefixes:", msg)
+
+        # Valid model passes cleanly.
+        ok_task = FakeTask(task_id="t-model-check", model="gemini-neon", reasoning_effort="low")
+        resolved = PostgresAutonomyService._resolve_route(ok_task, default_project_route_policy())
+        self.assertEqual(resolved.model, "gemini-neon")
+        self.assertEqual(resolved.reasoning_effort, "low")
+
+        # Omitted model resolves to project default (now supported).
+        default_task = FakeTask(task_id="t-model-check", model=None, reasoning_effort="low")
+        resolved_default = PostgresAutonomyService._resolve_route(default_task, default_project_route_policy())
+        self.assertEqual(resolved_default.model, "gpt-6-luna")
 
     def test_resolve_profile_mode_respects_explicit_conversation_and_open_fallback(self):
         # Explicit conversation mode is NEVER silently escalated to workbench!

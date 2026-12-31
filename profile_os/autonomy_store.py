@@ -633,12 +633,28 @@ class PostgresAutonomyService:
 
     @staticmethod
     def _resolve_route(task: Any, policy: dict[str,Any]) -> Any:
-        from .autonomy_model_registry import normalize_effort
+        from .autonomy_model_registry import (
+            format_unsupported_model_error,
+            is_supported_executor_model,
+            normalize_effort,
+        )
         model=task.model or policy.get("default_model")
         effort=normalize_effort(task.reasoning_effort or policy.get("default_reasoning_effort"))
+        if not model or not is_supported_executor_model(model):
+            raise GatewayError("invalid_input", format_unsupported_model_error(model))
         route = {"model": model, "reasoning_effort": effort}
-        if not model or not effort or not project_allows_route(policy, route):
-            raise GatewayError("forbidden","requested model/effort route is not approved for this project")
+        if not effort or not project_allows_route(policy, route):
+            allowed = policy.get("allowed_routes")
+            hint = ""
+            if isinstance(allowed, list) and allowed:
+                opts = ", ".join(
+                    f"{r.get('model')} ({r.get('reasoning_effort')})"
+                    for r in allowed
+                    if isinstance(r, dict) and r.get("model")
+                )
+                if opts:
+                    hint = f" Allowed project routes: {opts}."
+            raise GatewayError("forbidden", f"requested model/effort route is not approved for this project.{hint}")
         return task.__class__.model_validate({**task.model_dump(mode="json"),"model":model,"reasoning_effort":effort})
 
     @staticmethod

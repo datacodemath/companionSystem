@@ -39,7 +39,12 @@ TASK_SCHEMA: dict[str, Any] = {
         "task_id": {"type": "string", "minLength": 1},
         "parent_id": {"type": ["string", "null"], "minLength": 1},
         "hydration_mode": {"enum": ["workbench", "conversation"]},
-        "model": {"type": ["string", "null"], "minLength": 1, "maxLength": 128},
+        "model": {
+            "type": ["string", "null"],
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "Explicit executor model ID (prefixes: gemini-, agy/, gpt-, o1, o3, o4, codex). Do not pass tier aliases like 'mid'; omit or pass null to use the project default.",
+        },
         "reasoning_effort": {"type": ["string", "null"], "minLength": 1, "maxLength": 32},
         "objective": {"type": "string", "minLength": 1},
         "context": {"type": "array", "items": {"type": "string"}},
