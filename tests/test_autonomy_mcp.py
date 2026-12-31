@@ -163,3 +163,45 @@ def test_list_projects_and_unscoped_list_runs():
     assert service.calls == [("list_projects", "principal"), ("list_runs", "principal", {})]
 
 
+def test_task_input_validation_error_lists_offending_fields():
+    from pydantic import BaseModel, Field
+
+    class StrictTask(BaseModel):
+        task_id: str
+        parent_id: str | None = None
+        objective: str = Field(min_length=5)
+
+    gateway = AutonomyMCPGateway(Service(), task_input_model=StrictTask)
+    bad = valid_task()
+    bad["objective"] = "hi"
+    with pytest.raises(GatewayError) as exc:
+        gateway.call("principal", "submit_task", {
+            "project_id": "proj",
+            "persona": "trace",
+            "task": bad,
+            "request_key": "req-bad-obj",
+        })
+    assert exc.value.code == "invalid_input"
+    assert "objective" in str(exc.value)
+
+
+def test_spawn_subtask_autofills_parent_id_when_omitted():
+    class CaptureService(Service):
+        def spawn_subtask(self, principal, parent_run_id, persona, child_task, depends_on, request_key, capability, **kwargs):
+            self.calls.append(("spawn", child_task.parent_id, parent_run_id))
+            return {"run_id": "child"}
+
+    service = CaptureService()
+    gateway = AutonomyMCPGateway(service, task_input_model=models.TaskInput, turn_capability=lambda p, r: "cap")
+    child_task = valid_task(parent_id=None)
+    result = gateway.call("principal", "spawn_subtask", {
+        "parent_run_id": "run-parent-123",
+        "persona": "hilo",
+        "task": child_task,
+        "depends_on": [],
+        "request_key": "req-spawn-autofill",
+    })
+    assert result == {"run_id": "child"}
+    assert service.calls == [("spawn", "run-parent-123", "run-parent-123")]
+
+

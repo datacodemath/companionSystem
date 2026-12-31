@@ -285,7 +285,11 @@ class AutonomyMCPGateway:
             try:
                 task = self.task_input_model.model_validate(args["task"])
             except ValidationError as exc:
-                raise GatewayError("invalid_input", "task does not satisfy canonical TaskInput") from exc
+                details = "; ".join(
+                    f"{'.'.join(str(p) for p in err.get('loc', ())) or 'task'}: {err.get('msg', 'invalid')}"
+                    for err in exc.errors()[:5]
+                )
+                raise GatewayError("invalid_input", f"task does not satisfy canonical TaskInput ({details})") from exc
             args["task"] = task
         if name == "submit_task":
             if args["task"].parent_id is not None:
@@ -310,7 +314,7 @@ class AutonomyMCPGateway:
                                             **extra_submit_kwargs)
         if name == "spawn_subtask":
             if not args["task"].parent_id:
-                raise GatewayError("invalid_input", "child TaskInput.parent_id is required")
+                args["task"] = args["task"].model_copy(update={"parent_id": args["parent_run_id"]})
             if self.broker_only and args["parent_run_id"]!=broker_context["run_id"]:
                 raise GatewayError("forbidden", "spawn parent is outside this turn capability")
             signature=inspect.signature(self.turn_capability)
