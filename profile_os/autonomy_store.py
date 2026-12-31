@@ -1268,6 +1268,86 @@ class PostgresAutonomyService:
                 VALUES(%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
                 (context["run_id"],context["turn"],context["attempt_id"],digest,source_run_id))
 
+    @staticmethod
+    def _validate_companion_file_request(profile_id: str, filename: str | None = None) -> None:
+        if not is_valid_companion_id(profile_id):
+            raise GatewayError("invalid_input", "invalid companion profile_id")
+        if filename is not None and (
+            not filename
+            or len(filename) > 255
+            or "/" in filename
+            or "\\" in filename
+            or ".." in filename
+            or "\x00" in filename
+            or filename in {".", ".."}
+        ):
+            raise GatewayError("invalid_input", "filename must be a plain basename with no path separators")
+
+    @staticmethod
+    def _companion_files_api_request(path: str) -> Any:
+        from urllib.error import HTTPError, URLError
+        from urllib.request import Request, urlopen
+
+        base = (os.environ.get("AUTONOMY_COMPANIONS_API_URL") or "http://127.0.0.1:8000").rstrip("/")
+        token = (
+            os.environ.get("AUTONOMY_COMPANIONS_BEARER")
+            or os.environ.get("PROFILE_OS_BACKEND_BEARER")
+            or ""
+        ).strip()
+        if not token:
+            raise GatewayError("unavailable", "companion file store is not configured")
+        req = Request(f"{base}{path}", headers={"Authorization": f"Bearer {token}"}, method="GET")
+        try:
+            with urlopen(req, timeout=10) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except HTTPError as exc:
+            if exc.code == 404:
+                raise GatewayError("not_found", "companion file not found") from exc
+            if exc.code in {401, 403}:
+                raise GatewayError("forbidden", "companion file access denied") from exc
+            raise GatewayError("unavailable", f"companion file store returned HTTP {exc.code}") from exc
+        except (URLError, TimeoutError, json.JSONDecodeError) as exc:
+            raise GatewayError("unavailable", "companion file store is unreachable") from exc
+
+    def list_companion_files(self, profile_id: str) -> dict[str, Any]:
+        self._validate_companion_file_request(profile_id)
+        files_root = (os.environ.get("AUTONOMY_COMPANIONS_FILES_DIR") or "").strip()
+        if files_root:
+            base = Path(files_root).resolve()
+            folder = (base / profile_id / "files").resolve()
+            if not folder.is_relative_to(base):
+                raise GatewayError("forbidden", "invalid companion file path")
+            if not folder.is_dir():
+                return {"profile_id": profile_id, "items": []}
+            items = []
+            for entry in sorted(folder.iterdir(), key=lambda p: p.name):
+                if entry.is_file():
+                    st = entry.stat()
+                    items.append({"filename": entry.name, "size": st.st_size, "updated_at": st.st_mtime})
+            return {"profile_id": profile_id, "items": items}
+        data = self._companion_files_api_request(f"/profiles/{profile_id}/files")
+        return {"profile_id": profile_id, "items": data if isinstance(data, list) else data.get("items", [])}
+
+    def read_companion_file(self, profile_id: str, filename: str) -> dict[str, Any]:
+        self._validate_companion_file_request(profile_id, filename)
+        files_root = (os.environ.get("AUTONOMY_COMPANIONS_FILES_DIR") or "").strip()
+        if files_root:
+            base = Path(files_root).resolve()
+            folder = (base / profile_id / "files").resolve()
+            target = (folder / filename).resolve()
+            if not target.is_relative_to(folder):
+                raise GatewayError("forbidden", "invalid companion file path")
+            if not target.is_file():
+                raise GatewayError("not_found", f"companion file {filename!r} not found")
+            if target.stat().st_size > 2_000_000:
+                raise GatewayError("invalid_input", f"companion file {filename!r} exceeds 2 MB read limit")
+            return {"profile_id": profile_id, "filename": filename, "content": target.read_text(encoding="utf-8")}
+        from urllib.parse import quote
+        data = self._companion_files_api_request(f"/profiles/{profile_id}/files/{quote(filename, safe='')}")
+        if isinstance(data, dict):
+            return {"profile_id": profile_id, **data}
+        raise GatewayError("unavailable", "unexpected companion file response")
+
     def read_reference(self,principal_id:str,run_id:str,digest:str,session_id:str|None,broker_run_id:str|None=None,
                        broker_turn_id:int|None=None,capability_id:str|None=None)->dict[str,Any]:
         context=self.broker_context(principal_id,session_id,broker_run_id,broker_turn_id,capability_id)

@@ -125,6 +125,9 @@ AUTONOMY_TOOLS = [
           "Compare-and-swap a versioned project checkpoint."),
     _tool("read_reference", {"run_id":ID,"digest":{"type":"string","pattern":"^[0-9a-f]{64}$"}},
           ["run_id","digest"],"Read a packet reference authorized for the current turn."),
+    _tool("list_files", {}, [], "List files in the active companion's own Companions file store (read-only)."),
+    _tool("read_file", {"filename": {"type": "string", "minLength": 1, "maxLength": 255}},
+          ["filename"], "Read a single file by name from the active companion's own Companions file store (read-only)."),
     _tool("publish_artifact", {"run_id":ID,"stage":{"enum":["direction","treatment","actor","reaction","draft","development_review","revision","evaluation","delivery"]},
           "body":{"type":"string","minLength":1,"maxLength":2000000},"media_type":{"type":"string","minLength":1,"maxLength":128},
           "inputs":{"type":"array","maxItems":16,"items":{"type":"string","pattern":"^[0-9a-f]{64}$"},"uniqueItems":True},"detail":{"type":"object"}},
@@ -187,7 +190,7 @@ _artifact_tool=next(tool for tool in AUTONOMY_TOOLS if tool["name"]=="publish_ar
 _artifact_tool["inputSchema"]["allOf"]=[{"if":{"properties":{"stage":{"const":stage}},"required":["stage"]},
     "then":{"properties":{"detail":schema}}} for stage,schema in _ARTIFACT_DETAIL_SCHEMAS.items()]
 AUTONOMY_TOOL_NAMES = frozenset(t["name"] for t in AUTONOMY_TOOLS)
-BROKER_TOOL_NAMES = frozenset({"spawn_subtask","get_run_status","get_result","get_project","checkpoint_project","read_reference","publish_artifact","closeout","enqueue_remote_task"})
+BROKER_TOOL_NAMES = frozenset({"spawn_subtask","get_run_status","get_result","get_project","checkpoint_project","read_reference","list_files","read_file","publish_artifact","closeout","enqueue_remote_task"})
 BROKER_TOOLS = [tool for tool in AUTONOMY_TOOLS if tool["name"] in BROKER_TOOL_NAMES]
 _VALIDATORS = {t["name"]: Draft202012Validator(t["inputSchema"]) for t in AUTONOMY_TOOLS}
 
@@ -231,6 +234,8 @@ class AutonomyService(Protocol):
     def broker_context(self, principal_id:str,session_id:str|None)->dict[str,Any]: ...
     def assert_broker_run(self,principal_id:str,session_id:str|None,run_id:str,*,result:bool=False)->None: ...
     def read_reference(self,principal_id:str,run_id:str,digest:str,session_id:str|None)->dict: ...
+    def list_companion_files(self, profile_id: str) -> dict: ...
+    def read_companion_file(self, profile_id: str, filename: str) -> dict: ...
     def publish_artifact(self,principal_id:str,run_id:str,stage:str,body:str,media_type:str,inputs:list[str],detail:dict,session_id:str|None)->dict: ...
     def closeout(self,principal_id:str,run_id:str,profile_id:str,category:str,closeout:dict,session_id:str|None)->dict: ...
 
@@ -273,7 +278,7 @@ class AutonomyMCPGateway:
                     name != "get_run_status" or args.get("run_id") != broker_context["run_id"]):
                 raise GatewayError("forbidden", "own_status capability permits only its bound run status")
             if broker_context.get("commission_bound") and name not in {
-                    "get_run_status", "get_result", "get_project", "read_reference", "spawn_subtask"}:
+                    "get_run_status", "get_result", "get_project", "read_reference", "list_files", "read_file", "spawn_subtask"}:
                 raise GatewayError("forbidden", "commission turns permit only scoped reads and delegation")
             if (name in {"spawn_subtask","get_project","checkpoint_project"}
                     and broker_context.get("profile_mode") not in {"conversation","workbench"}):
@@ -362,6 +367,17 @@ class AutonomyMCPGateway:
             return self.service.get_result(principal_id,args["run_id"],args.get("digest"))
         if name == "read_reference":
             return self.service.read_reference(principal_id,args["run_id"],args["digest"],caller_session_id,caller_run_id,caller_turn_id,caller_capability_id)
+        if name == "list_files":
+            if not self.broker_only or not broker_context:
+                raise GatewayError("forbidden", "list_files is scoped to an active companion broker turn")
+            return self.service.list_companion_files(broker_context["persona"])
+        if name == "read_file":
+            if not self.broker_only or not broker_context:
+                raise GatewayError("forbidden", "read_file is scoped to an active companion broker turn")
+            filename = args["filename"]
+            if "/" in filename or "\\" in filename or ".." in filename or "\x00" in filename or filename in {".", ".."}:
+                raise GatewayError("invalid_input", "filename must be a plain basename with no path separators")
+            return self.service.read_companion_file(broker_context["persona"], filename)
         if name == "publish_artifact":
             return self.service.publish_artifact(principal_id,args["run_id"],args["stage"],args["body"],
                 args["media_type"],args["inputs"],args["detail"],caller_session_id,caller_run_id,caller_turn_id,caller_capability_id)

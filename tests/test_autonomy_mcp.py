@@ -205,3 +205,53 @@ def test_spawn_subtask_autofills_parent_id_when_omitted():
     assert service.calls == [("spawn", "run-parent-123", "run-parent-123")]
 
 
+def test_broker_companion_files_read_only_and_traversal_blocked():
+    from profile_os.autonomy_mcp import BROKER_TOOL_NAMES
+
+    assert "list_files" in BROKER_TOOL_NAMES
+    assert "read_file" in BROKER_TOOL_NAMES
+
+    class FileBrokerService(Service):
+        def broker_context(self, principal, session, run_id, turn_id, cap_id):
+            return {
+                "run_id": "r-trace-1",
+                "project_id": "trace-tv",
+                "persona": "trace",
+                "profile_mode": "conversation",
+                "commission_bound": True,
+            }
+        def list_companion_files(self, profile_id):
+            self.calls.append(("list_files", profile_id))
+            return {"profile_id": profile_id, "items": [{"filename": "muse_audio_features.md"}]}
+        def read_companion_file(self, profile_id, filename):
+            self.calls.append(("read_file", profile_id, filename))
+            return {"profile_id": profile_id, "filename": filename, "content": "# Muse"}
+
+    service = FileBrokerService()
+    broker = AutonomyMCPGateway(service, task_input_model=models.TaskInput, broker_only=True)
+    cap = "a" * 64
+    assert broker.call("p", "list_files", {}, "sess", "r-trace-1", 0, cap) == {
+        "profile_id": "trace",
+        "items": [{"filename": "muse_audio_features.md"}],
+    }
+    assert broker.call("p", "read_file", {"filename": "muse_audio_features.md"}, "sess", "r-trace-1", 0, cap) == {
+        "profile_id": "trace",
+        "filename": "muse_audio_features.md",
+        "content": "# Muse",
+    }
+    assert service.calls == [
+        ("list_files", "trace"),
+        ("read_file", "trace", "muse_audio_features.md"),
+    ]
+
+    for bad_name in ("../SOUL.md", "sub/file.md", "a\\b.md"):
+        with pytest.raises(GatewayError) as exc:
+            broker.call("p", "read_file", {"filename": bad_name}, "sess", "r-trace-1", 0, cap)
+        assert exc.value.code == "invalid_input"
+
+    non_broker = AutonomyMCPGateway(service, task_input_model=models.TaskInput, broker_only=False)
+    with pytest.raises(GatewayError) as exc:
+        non_broker.call("p", "list_files", {})
+    assert exc.value.code == "forbidden"
+
+
